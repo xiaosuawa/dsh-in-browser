@@ -11,7 +11,8 @@
     "dev": "pnpm run worker:assets && pnpm run classic:build && vite",
     "build": "pnpm run worker:assets && pnpm run classic:build && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test"
   },
   "dependencies": {
     "@dshweb/node-runtime": "workspace:*",
