@@ -134,10 +134,23 @@ async function handshake(
   const reader = data.readable.getReader();
   try {
     const rest = await readHandshakeResult(reader, timeoutMs, target);
+    /**
+     * 对端半关闭（读端 EOF）也是"连接结束"。
+     *
+     * capd 的 splice 把 guest 的 FIN 翻成 vsock 的 `shutdown(Write)`：我们读到 EOF，但 vsock
+     * 还要等本端关掉写端才会彻底结束，`data.closed` 这时**不会 settle**。连接池只看
+     * `data.closed` 的话，会把 guest 已经关掉的 keep-alive 一直当成活的借出去（写进去就是
+     * "响应头之前关了（0 B）"）。把 EOF 并进 `closed`，池子就能在 guest 关连接的那一刻
+     * 立即回收，不需要轮询、超时或重试。
+     */
+    let markPeerClosed = (): void => {};
+    const peerClosed = new Promise<void>((resolve) => {
+      markPeerClosed = resolve;
+    });
     return {
-      readable: streamFrom(rest, reader, target),
+      readable: streamFrom(rest, reader, target, markPeerClosed),
       writable: data.writable,
-      closed: data.closed,
+      closed: Promise.race([data.closed, peerClosed]),
       close: () => data.close(),
     };
   } catch (error) {
@@ -196,13 +209,24 @@ async function readHandshakeResult(
  * 两个坑：`pull` 里**不能空手返回**（ReadableStream 在没有 enqueue 的情况下不会再 pull 下一次，
  * 流会永久挂住），所以读到空块要继续读；`cancel` 必须把底层 reader 一起取消，否则 vsock 那头
  * 会一直挂着等我们消费。
+ *
+ * **`onEnd` 是"连接结束"的唯一通知点**：流在空闲时仍有一个挂起的 `pull`（ReadableStream 的
+ * 预读：消费完一块后，队列低于 highWaterMark 会立刻再 pull 一次），所以对端 FIN 一到，这个
+ * 挂起的 `reader.read()` 就会拿到 `done`。池子因此能在空闲期立即知道连接已死。
  */
 function streamFrom(
   leftover: Uint8Array,
   reader: ReadableStreamDefaultReader<Uint8Array>,
   target: string,
+  onEnd: () => void,
 ): ReadableStream<Uint8Array> {
   let pending: Uint8Array = leftover;
+  let ended = false;
+  const markEnded = (): void => {
+    if (ended) return;
+    ended = true;
+    onEnd();
+  };
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
@@ -215,6 +239,7 @@ function streamFrom(
         for (;;) {
           const { done, value } = await reader.read();
           if (done === true) {
+            markEnded();
             controller.close();
             return;
           }
@@ -224,6 +249,7 @@ function streamFrom(
           }
         }
       } catch (error) {
+        markEnded();
         controller.error(
           new Error(
             `capd data plane for ${target} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -232,6 +258,7 @@ function streamFrom(
       }
     },
     cancel() {
+      markEnded();
       return reader.cancel().catch(() => undefined);
     },
   });

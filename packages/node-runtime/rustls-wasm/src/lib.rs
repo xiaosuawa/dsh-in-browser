@@ -6,8 +6,10 @@
 //! - `probe_alloc(len)` / `probe_free(ptr, len)`：JS 准备缓冲用，成对调用。
 //! - `probe_new(host, host_len, alpn, alpn_len, verify) -> 0|1`：`verify == 0` 表示
 //!   `rejectUnauthorized: false`（接受任意证书，仅用于本地测试）。
-//! - `probe_feed(ptr, len)`：喂入 TCP 收到的字节。`0` 成功、`-1` 错误（`probe_error` 取文本）、
-//!   `-2` 对端关闭（close_notify）。
+//! - `probe_feed(ptr, len)`：喂入 TCP 收到的字节。返回 `>= 0` 表示本次**消费的字节数**
+//!   （可能小于 `len`：rustls 的明文缓冲只有 16 KiB，满了要先让 JS `probe_read` 排空）；
+//!   `-1` 错误（`probe_error` 取文本）、`-2` 对端关闭（close_notify）。调用方必须按返回值
+//!   推进剩余输入，不能假设一次吃完。
 //! - `probe_flush(out, cap) -> n` / `probe_read(out, cap) -> n`：把待发送的 TLS 记录 /
 //!   已解密的明文拷给调用方，返回字节数；JS 循环到 0 为止。
 //! - `probe_write(ptr, len) -> 0|非 0`：写入明文。rustls 的 writer 一次只吃 64 KiB
@@ -237,42 +239,71 @@ pub extern "C" fn probe_feed(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: JS 用 `probe_alloc` 准备这段输入。
     let data = unsafe { input_bytes(ptr, len) };
     if data.is_empty() {
-        return -2;
+        return 0;
     }
     with_session(
         |connection| {
-            // rustls 的 `read_tls` 一次只取走它内部缓冲能容纳的部分（约 4 KiB），
-            // 必须循环到取完——否则一个稍大的服务端首包会被悄悄截断，握手永远不走完
-            // （现象：`secureConnect` 不来、也没有任何错误）。与 rustls 的 `complete_io` 同款循环。
+            // rustls 的 deframer 只保留一条 TLS record 的空间（`MAX_WIRE_SIZE`，约 16 KiB），
+            // 明文缓冲也只有 16 KiB（`DEFAULT_RECEIVED_PLAINTEXT_LIMIT`）。所以不能"把
+            // 整段输入喂完再 process"：一个 16 KiB 的输入里可能接着上一条 record 的尾巴，
+            // 一次 process 就可能解出 >16 KiB 明文，下一次 read_tls 直接报
+            // "received plaintext buffer full"。
+            //
+            // 这里做两件事：
+            //   1. 每读一段就 process（deframer 不积压）；
+            //   2. 明文达到 16 KiB 就停手，把**已消费的字节数**返回给 JS；JS 先 pump 明文，
+            //      再从剩余位置继续喂。
+            // 返回值：>=0 = 消费的字节数；-1 = TLS 错误；-2 = 对端 close_notify。
+            let total = data.len();
             let mut cursor = data;
+            let mut peer_closed = false;
+            let mut pending_process = false;
             loop {
                 if cursor.is_empty() {
                     break;
                 }
                 match connection.read_tls(&mut cursor) {
-                    // 0 表示没有更多可读（对端关闭，或内部缓冲已满）：交给下面的
-                    // `process_new_packets` 消化后由调用方继续 `probe_feed`。
-                    Ok(0) => break,
-                    Ok(_) => {}
+                    // 0 = close_notify 之后不再读；仍要 process 一次才能拿到 peer_has_closed。
+                    Ok(0) => {
+                        pending_process = true;
+                        break;
+                    }
+                    Ok(_) => pending_process = true,
                     Err(error) => {
                         set_error(format!("read_tls failed: {error}"));
                         return -1;
                     }
                 }
-            }
-            match connection.process_new_packets() {
-                Ok(state) => {
-                    if state.peer_has_closed() {
-                        PEER_CLOSED.with(|closed| *closed.borrow_mut() = true);
-                        return -2;
+                if pending_process {
+                    match connection.process_new_packets() {
+                        Ok(state) => {
+                            pending_process = false;
+                            peer_closed |= state.peer_has_closed();
+                            if state.plaintext_bytes_to_read() >= 16 * 1024 {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            set_error(format!("{error}"));
+                            return -1;
+                        }
                     }
-                    0
-                }
-                Err(error) => {
-                    set_error(format!("{error}"));
-                    -1
                 }
             }
+            if pending_process {
+                match connection.process_new_packets() {
+                    Ok(state) => peer_closed |= state.peer_has_closed(),
+                    Err(error) => {
+                        set_error(format!("{error}"));
+                        return -1;
+                    }
+                }
+            }
+            if peer_closed {
+                PEER_CLOSED.with(|closed| *closed.borrow_mut() = true);
+                return -2;
+            }
+            (total - cursor.len()) as i32
         },
         -1,
     )

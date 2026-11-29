@@ -70,6 +70,46 @@ test("on() 自动 start；start() 之前的消息排队后补发", async () => {
   assert.deepEqual(received, ["early"]);
 });
 
+test("补发不在 on() 里同步发生：Emscripten pthread glue 形状（先挂转发器、后设 onmessage）", async () => {
+  const native = new NodeMessageChannel();
+  natives.push(native);
+  const receiver = createNodeMessagePort(nodeMessagePortEndpoint(native.port2));
+  const sender = createNodeMessagePort(nodeMessagePortEndpoint(native.port1));
+
+  // 主线程在 worker 模块加载完成之前发出的 pthread 引导消息（cmd:1 建 wasm、cmd:2 跑入口）。
+  sender.postMessage({ cmd: 1 });
+  sender.postMessage({ cmd: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  // sharp-wasm32 的 glue：先挂一个转发到 globalThis.onmessage 的监听……
+  let onmessage = null;
+  const seen = [];
+  receiver.on("message", (value) => onmessage?.({ data: value }));
+  // ……同一轮同步执行的后面才赋值：同步补发会在这两行之间把消息投给 null。
+  onmessage = (event) => seen.push(event.data);
+
+  await waitFor(() => seen.length === 2);
+  assert.deepEqual(seen, [{ cmd: 1 }, { cmd: 2 }]);
+});
+
+test("排队消息在 on() 返回之后才投递，且期间到达的新消息排在队尾", async () => {
+  const native = new NodeMessageChannel();
+  natives.push(native);
+  const receiver = createNodeMessagePort(nodeMessagePortEndpoint(native.port2));
+  const sender = createNodeMessagePort(nodeMessagePortEndpoint(native.port1));
+
+  sender.postMessage("queued-1");
+  sender.postMessage("queued-2");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const received = [];
+  receiver.on("message", (value) => received.push(value));
+  assert.deepEqual(received, [], "on() 必须返回之后才投递（Node 语义）");
+  sender.postMessage("late");
+  await waitFor(() => received.length === 3);
+  assert.deepEqual(received, ["queued-1", "queued-2", "late"]);
+});
+
 test("once 只收一次；off 之后不再收", async () => {
   const { channel } = pair();
   const received = [];

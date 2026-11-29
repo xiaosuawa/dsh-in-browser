@@ -2543,9 +2543,10 @@ const connectPreview: GuestConnect = (port) =>
 const previewPool = new GuestConnectionPool({
   connect: connectPreview,
   maxPerPort: PREVIEW_POOL_MAX_PER_PORT,
-  // 必须**小于** DSH HTTP server 的 keep-alive（它给 `keep-alive: timeout=5`）：池里空闲太久的
-  // 连接会被 guest 端关掉而池子不知道，下一次借出去写请求会"响应头之前就关了（0 B）"——
-  // 桥不自动重试，那就是一次 502。3 s 留 2 s 余量。
+  // 必须**小于** DSH HTTP server 的 keep-alive（它给 `keep-alive: timeout=5`）：空闲太久的
+  // 连接会被 guest 端关掉，下一次借出去写请求会"响应头之前就关了（0 B）"。3 s 留 2 s 余量。
+  // `capd-connect` 把对端 EOF 并进 `closed`，池子通常在这之前就已经把它回收了；这条定时器
+  // 只是兜底（另有借出前的墙钟复核，页面冻结时定时器不可信）。
   idleMs: PREVIEW_POOL_IDLE_MS,
 });
 
@@ -2696,7 +2697,6 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
         ...(body === undefined || body.byteLength === 0 ? {} : { body: new Uint8Array(body) }),
         signal: controller.signal,
         timeoutMs: previewHeadTimeoutMs(method, path),
-        // 预览不是 capability，重试只对幂等/未写出有意义；交给 guestFetch 的默认策略。
       });
       if (cancelled) return;
       // 原始响应头：浏览器 Response 会丢掉 Fetch 规范的禁止头（最关键是 `set-cookie`，

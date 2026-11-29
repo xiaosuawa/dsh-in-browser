@@ -13,7 +13,11 @@ export interface GuestSocket {
   readable: ReadableStream<Uint8Array>;
   writable: WritableStream<Uint8Array>;
   close(): void;
-  /** 连接彻底结束（任一方关闭/复位）时 settle；池用它把"空闲期被对端关掉"的连接移除。 */
+  /**
+   * 连接结束时 settle（任一方关闭/复位，**包括对端的半关闭**）；池用它把"空闲期被对端
+   * 关掉"的连接移除。capd 的 splice 把 guest FIN 翻成 vsock 半关闭，只等整条 vsock
+   * 结束是等不到的，所以 `capd-connect` 把读端 EOF 也并进了这个 promise。
+   */
   readonly closed?: Promise<unknown>;
   /**
    * 池化连接：响应在完整帧边界读完后**交还池子**（不关闭 socket）。
@@ -305,6 +309,10 @@ async function readWithin(
  *
  * 连接由 `connect` 借出：响应在完整帧边界读完后归还池子（池化连接）或关闭（一次性）。
  * `Response.body` 被取消/出错时销毁连接，不归还。
+ *
+ * "空闲 keep-alive 已死"由传输层解决，不在这一层重试：`capd-connect` 把对端半关闭（读端
+ * EOF）并进 `GuestSocket.closed`，池子在 guest 关连接的那一刻就把它移出空闲表；池子借出前
+ * 还会按墙钟复核空闲时长（页面冻结时定时器不可信）。这一层只负责如实报错。
  */
 export async function guestFetch(
   connect: GuestConnect,
@@ -792,6 +800,13 @@ export interface GuestConnectionPoolStats {
   discarded: number;
   /** 空闲超时（或空闲期被对端关掉）而关掉的连接数。 */
   idleClosed: number;
+  /**
+   * 空闲回收定时器还没跑、但墙钟已经超时，借出前被拦下的次数。
+   *
+   * 页面隐藏/冻结时 Worker 的定时器会被节流甚至停摆；guest 的 keep-alive 可不会等我们。
+   * 这个计数 > 0 就说明这条路径真的发生过（不是理论防御）。
+   */
+  staleIdle: number;
   /** 池满等待次数 / 等待超时次数。 */
   waits: number;
   waitTimeouts: number;
@@ -799,6 +814,8 @@ export interface GuestConnectionPoolStats {
 
 interface IdleEntry {
   readonly socket: GuestSocket;
+  /** 归还进池子的时刻（`Date.now()`）；借出前用它复核墙钟空闲时长。 */
+  readonly since: number;
   /** true = 已经从空闲列表移除（借出或销毁），定时器/closed 回调不再处理它。 */
   dead: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
@@ -830,6 +847,10 @@ interface PortState {
  * 被对端关掉 → 移除并关闭；`reset()` 作废全部连接（含借出中的）并放开等待，`stop()` 之后
  * 不再借出。
  *
+ * **空闲期限按墙钟复核**：定时器在隐藏/冻结的页面里会被节流或停摆，只有 `setTimeout` 的
+ * 池会把几分钟前就该关掉的连接当成"刚空闲 3 s"借出去。`connect()` 借出前比较
+ * {@link IdleEntry.since}，超期就地回收，不依赖定时器是否准时。
+ *
  * **`reset()` 必须是"整代作废"**：它之后 VM 已经换了，还挂在外面没归还的租约属于上一代。
  * 如果只是清空闲列表，那些租约的 `total` 会跨代留在计数里（泄漏一次少一格，累计 6 次就
  * 永久报 "connection pool exhausted"，连重启机器都不恢复）。所以每次 reset 递增
@@ -842,6 +863,7 @@ export class GuestConnectionPool {
     released: 0,
     discarded: 0,
     idleClosed: 0,
+    staleIdle: 0,
     waits: 0,
     waitTimeouts: 0,
   };
@@ -872,6 +894,18 @@ export class GuestConnectionPool {
           // 让调用方白跑一趟，所以跳过它继续找。
           if (entry.dead) continue;
           this.detachIdle(entry);
+          // **墙钟复核**：页面隐藏/冻结时定时器会被节流或完全停摆，`capd-connect` 的 EOF
+          // 通知同样跑不了；恢复后排队的事件和请求谁先处理并不保证。这条"看起来空闲 3 s、
+          // 实际已死了几分钟"的连接一旦被借出去，请求写进死连接就是"响应头之前关了（0 B）"
+          // 的 502。定时器只是提示，借出前按墙钟再判一次。
+          const idleFor = Date.now() - entry.since;
+          // 负数 = 系统时钟被往回校过（休眠唤醒常见）：墙钟不可信，按超期处理。
+          if (idleFor < 0 || idleFor >= this.idleMs) {
+            this.stats.idleClosed += 1;
+            this.stats.staleIdle += 1;
+            this.destroy(state, entry.socket);
+            continue;
+          }
           this.stats.reused += 1;
           return this.lease(state, entry.socket, true);
         }
@@ -975,7 +1009,7 @@ export class GuestConnectionPool {
   }
 
   private putIdle(state: PortState, socket: GuestSocket): void {
-    const entry: IdleEntry = { socket, dead: false, timer: undefined };
+    const entry: IdleEntry = { socket, since: Date.now(), dead: false, timer: undefined };
     entry.timer = setTimeout(() => {
       if (entry.dead) return;
       const index = state.idle.indexOf(entry);

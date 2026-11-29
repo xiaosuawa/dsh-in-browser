@@ -182,7 +182,7 @@ DSH 的 RPC（`createWebConnectionRpc` 一次 `fetch` 等最终结果），插�
   （transform、vm-shim、module-loader、image 的 module-index 共用）。
 - `src/fs-local-route.ts`：异步 fs 的本地树路由（别名 + 挂载链祖先），父/子运行时共用；
   **不要**再手写“只判 `/opt/dsh` 前缀”，那会让 `fs.promises` 绕回 capd。
-- fs 栈的模块边界（Stage 1 收口，`src/fs-capd.ts` 现在只是 re-export 的 barrel）：
+- fs 栈的模块边界：
   - `src/fs/semantics.ts`：两条 lane 共用的语义（错误形状/构造器、`stat`/`statv`/`readv` 载荷、
     `PrefetchedFile`、capability 统计）；改 fs 语义先改这里，别在某个 transport 里另写一份。
   - `src/fs/path-resolve.ts`：唯一的路径解析流水线（normalize → cwd → `/proc/self` → 树别名
@@ -479,6 +479,15 @@ rootfs 自带真 bash/bwrap 与 pnpm 10 + 真 npm（装配在 `build/{pnpm,npm}.
    `node-runtime/src/net/capd-tcp.ts`，VM 侧连接器是 `runtime/src/capd-connect.ts`。
    连接池：每端口 12 条、idle 3 s —— idle 必须**小于** guest keep-alive（DSH 回 `timeout=5`），
    否则借出去的是对端已关的连接；池越大越要靠 `borrowed/idle/waiting` 那份报错看清是不是泄漏。
+   **对端半关闭必须并进 `closed`**：capd 的 splice 把 guest 的 FIN 翻成 vsock 的
+   `shutdown(Write)`（guest 可能只是半关，`net.connect` 依赖这条语义），所以裸 vsock 的
+   `closed` 不会 settle；只看它的话，池子会把 guest 已经关掉的 keep-alive 一直当成活的借
+   出去，请求写进去就是"响应头之前关了（0 B）"的 502。`capd-connect` 的 `streamFrom` 在
+   空闲时仍有一个挂起的 `pull`（ReadableStream 预读），读到 EOF 就 `markPeerClosed()`，
+   与 `data.closed` 一起 race 成 `GuestSocket.closed`，池子的 `onClosed` 立即回收。
+   另有一条墙钟复核：页面隐藏/冻结时 `setTimeout` 与 EOF 通知都可能停摆，`connect()` 借出
+   前比较 `since`，超期就地回收（`stats.staleIdle`），不能只信定时器。**桥不按方法特判、
+   也不自动重试**：请求要么在一条确认活着的连接上，要么拿到真实错误。
    **transfer Buffer 前必须独立复制**（`slice()` 是 subarray，会把 64 KiB 池整个传给 VM）。
    **页面必须每 15 s 给 VM 打 `ping`**（`PreviewFetchReply` 与 `PreviewSocketFrame` 都有这一帧）：
    `MessagePort` 对端关闭后 `postMessage` 是静默丢弃，VM 没有别的办法知道消费者已经走了。

@@ -65,6 +65,8 @@ const untransferable = (): Error =>
  * 包装一个端点。
  *
  * 消息在 `on`/`start` 之前不投递（与 Node 一致：先挂监听再 start，或 on 自动 start）。
+ * 补发**不在 `on`/`start` 里同步发生**：`on`/`start` 只把投递排进微任务，排队消息在之后
+ * 的 tick 交给监听方 —— 见 {@link scheduleDrain}。
  */
 export function createNodeMessagePort(
   endpoint: MessagePortEndpoint,
@@ -74,6 +76,8 @@ export function createNodeMessagePort(
   const queued: Array<{ value: unknown; ports: readonly NodeMessagePort[] }> = [];
   let started = false;
   let closed = false;
+  /** 排队消息的投递已排进微任务（保证只排一次，且顺序不被新消息插队）。 */
+  let drainScheduled = false;
   const wrapPort = (native: unknown): NodeMessagePort => {
     if (transfer.wrap === undefined) {
       throw Object.assign(
@@ -87,15 +91,46 @@ export function createNodeMessagePort(
     if (closed) return;
     for (const listener of [...listeners]) listener(value, ports);
   };
-  const flush = (): void => {
+  const drain = (): void => {
+    while (!closed) {
+      const item = queued.shift();
+      if (item === undefined) return;
+      deliver(item.value, item.ports);
+    }
+  };
+  /**
+   * 把排队消息推迟到**当前同步段之后**再投递。
+   *
+   * 为什么不能同步：Node 的 `MessagePort` 从不在 `on("message")`/`start()` 里补发，补发
+   * 发生在之后的 tick。Emscripten 的 pthread glue 依赖这一点——它先挂
+   * `parentPort.on("message", msg => globalThis.onmessage?.(…))`，同一轮同步执行的**后面**
+   * 才给 `self.onmessage` 赋值。同步补发会把 pthread 的 `cmd:1`/`cmd:2` 投给还没赋值的
+   * handler，线程永远起不来（sharp-wasm32 的上传就卡在这里）。
+   */
+  const scheduleDrain = (): void => {
+    if (drainScheduled || closed) return;
+    drainScheduled = true;
+    queueMicrotask(() => {
+      drainScheduled = false;
+      try {
+        drain();
+      } finally {
+        // 监听方抛异常时剩下的消息仍要投递（Node 里一条监听抛错不影响后续消息）。
+        if (!closed && queued.length > 0) scheduleDrain();
+      }
+    });
+  };
+  const begin = (): void => {
     started = true;
-    for (const item of queued.splice(0)) deliver(item.value, item.ports);
+    scheduleDrain();
   };
   endpoint.onMessage((value, ports) => {
     if (closed) return;
     const wrapped = (ports ?? []).map(wrapPort);
-    if (!started) {
+    // 还没 start，或上一批排队消息尚未投递：继续排队，新消息不能插到前面。
+    if (!started || queued.length > 0) {
       queued.push({ value, ports: wrapped });
+      if (started) scheduleDrain();
       return;
     }
     deliver(value, wrapped);
@@ -116,7 +151,7 @@ export function createNodeMessagePort(
     on(event, listener) {
       if (event !== "message") return port;
       listeners.add(listener);
-      if (!started) flush();
+      if (!started) begin();
       return port;
     },
     once(event, listener) {
@@ -134,7 +169,7 @@ export function createNodeMessagePort(
     },
     start() {
       if (closed || started) return;
-      flush();
+      begin();
       endpoint.start();
     },
     close() {

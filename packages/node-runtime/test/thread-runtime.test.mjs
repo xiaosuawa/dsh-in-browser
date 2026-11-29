@@ -11,13 +11,14 @@ import { Worker } from "node:worker_threads";
 import { ThreadHost } from "../src/thread-host.ts";
 
 const FIXTURE = new URL("./lib/thread-runtime-fixture.mjs", import.meta.url);
+const EMSCRIPTEN_FIXTURE = new URL("./lib/thread-emscripten-fixture.mjs", import.meta.url);
 const workers = [];
 after(() => {
   for (const worker of workers) void worker.terminate();
 });
 
-const spawnNodeThread = () => {
-  const worker = new Worker(FIXTURE);
+const spawnNodeThread = (fixture = FIXTURE) => {
+  const worker = new Worker(fixture);
   workers.push(worker);
   const onMessage = new Set();
   const onExit = new Set();
@@ -40,10 +41,10 @@ const spawnNodeThread = () => {
   };
 };
 
-const createHost = () => {
+const createHost = (fixture = FIXTURE) => {
   const logs = [];
   const host = new ThreadHost({
-    spawn: spawnNodeThread,
+    spawn: () => spawnNodeThread(fixture),
     environment: () => ({
       cwd: "/data/work",
       env: { DSH_HOME: "/data/dshhome" },
@@ -159,5 +160,26 @@ test("init 帧可带转移端口（capability transport 的形态），线程侧
   thread.terminate();
   await thread.exited;
   native.port1.close();
+  host.dispose();
+});
+
+test("Emscripten pthread 形状：监听挂上之前发的引导消息不丢（先挂转发器、后设 onmessage）", async () => {
+  // sharp-wasm32 的 glue 就是这个顺序：parentPort.on(...) 之后才给 self.onmessage 赋值。
+  // 若端口在 on() 里同步补发，cmd:1 / cmd:2 会投给还没赋值的 handler，pthread 永远起不来。
+  const { host } = createHost(EMSCRIPTEN_FIXTURE);
+  const thread = host.spawn({
+    filename: "/opt/dsh/node_modules/@img/sharp-wasm32/lib/sharp-wasm32-0.35.5.node.js",
+  });
+  await thread.ready;
+  const received = [];
+  thread.onMessage((data) => received.push(data));
+  // 入口还在“加载”（fixture 里等 50 ms），这两条先到、先进队列。
+  thread.postMessage({ cmd: 1 });
+  thread.postMessage({ cmd: 2 });
+  await waitFor(() => received.length === 2, "pthread bootstrap messages");
+  assert.deepEqual(received, [{ got: { cmd: 1 } }, { got: { cmd: 2 } }]);
+  thread.postMessage("close");
+  const exit = await thread.exited;
+  assert.equal(exit.code, 0);
   host.dispose();
 });

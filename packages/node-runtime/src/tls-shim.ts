@@ -41,6 +41,12 @@ type WasmExports = {
 
 const encoder = new TextEncoder();
 
+/** 每次交给 wasm 的最大字节数：一条 TLS record 的量级，避免一次喂太猛撑爆 rustls 的缓冲。 */
+const FEED_SLICE_BYTES = 16 * 1024;
+/** 队列超过它就先暂停底层 socket，消费端追上后再恢复（避免大响应在 Worker 里无限堆内存）。 */
+const PLAIN_PAUSE_BYTES = 2 * 1024 * 1024;
+const PLAIN_RESUME_BYTES = 512 * 1024;
+
 /** 第一个参数是流（而不是 options）的判定：`new TLSSocket(stream)` 形态。 */
 function isStreamLike(value: unknown): value is DuplexLike {
   if (value === null || typeof value !== "object") return false;
@@ -114,10 +120,15 @@ export function normalizeConnectArgs(input: readonly unknown[]): {
   }
   return { options, callback };
 }
-const trace =
-  (globalThis as { __dshwebTlsTrace?: boolean }).__dshwebTlsTrace === true
-    ? (...args: unknown[]): void => console.error("[tls-trace]", ...args)
-    : (): void => {};
+const trace = (...args: unknown[]): void => {
+  const scope = globalThis as {
+    __dshwebTlsTrace?: boolean;
+    process?: { env?: Record<string, string | undefined> };
+  };
+  if (scope.__dshwebTlsTrace === true || scope.process?.env?.DSHWEB_TLS_TRACE === "1") {
+    console.error("[tls-trace]", ...args);
+  }
+};
 
 /** 没有底层 TCP 句柄的 TLS socket 用的合成 async id（每个 socket 一个，稳定）。 */
 let syntheticAsyncId = 0;
@@ -310,6 +321,19 @@ export function createTlsShim(options: TlsShimOptions): Record<string, unknown> 
     #secure = false;
     /** 握手完成前排队的写（真 Node 的 TLSSocket 也这么缓冲；见 `_write` 的注释）。 */
     #pendingWrites: { chunk: Uint8Array; callback: (error?: Error | null) => void }[] = [];
+    /**
+     * rustls 已解出、还没交给可读缓冲的明文。
+     *
+     * 不能像以前那样在 `#pumpPlain` 里"push 返回 false 就停"：那样 rustls 的
+     * `received_plaintext`（上限 64 KiB）会继续被后续 `#feed` 灌满，下一次 `read_tls`
+     * 直接报 "received plaintext buffer full"，整条连接被销毁（pnpm 的 registry 元数据 /
+     * tarball 就是这样断的）。这里先把 rustls 读空，背压只作用在"往可读缓冲交付"这一段。
+     */
+    #plainQueue: Uint8Array[] = [];
+    #plainQueued = 0;
+    #socketPaused = false;
+    /** 已收到 close_notify：等队列交付完再 push(null)，否则会截断同批到达的明文。 */
+    #ending = false;
     #flushed = false;
     #reading = false;
     #activityRelease: (() => void) | null;
@@ -482,7 +506,15 @@ export function createTlsShim(options: TlsShimOptions): Record<string, unknown> 
       // 空闲池里的 socket 收到数据 = 连接被污染：真 Node 的 freeSocketOnReadGuard 会
       // destroy。必须在解密/推入可读缓冲之前收掉，否则复用时会读到上一条响应的残留字节。
       if (this._handle.reading && this._handle.onread !== null) {
-        this.destroy();
+        this.destroy(
+          Object.assign(
+            new Error(
+              "TLS socket received data while idle in the agent free pool; " +
+                "destroying it instead of leaking the response into the next request",
+            ),
+            { code: "ERR_TLS_IDLE_DATA" },
+          ),
+        );
         return;
       }
       let session: Session;
@@ -492,32 +524,94 @@ export function createTlsShim(options: TlsShimOptions): Record<string, unknown> 
         this.destroy(error instanceof Error ? error : new Error(String(error)));
         return;
       }
-      const allocated = allocWrite(session, chunk);
-      let status: number;
-      try {
-        status = session.exports.probe_feed(allocated.ptr, allocated.len);
-      } finally {
-        allocated.free();
+      // 一个 Wisp DATA 帧最多 64 KiB。`probe_feed` 会在明文缓冲将满时提前返回"消费了多少
+      // 字节"，这里按返回值推进并先 pump 明文；绝不能假设一次调用吃完整段输入。
+      let offset = 0;
+      let stalls = 0;
+      while (offset < chunk.byteLength) {
+        const end = Math.min(offset + FEED_SLICE_BYTES, chunk.byteLength);
+        const slice = chunk.subarray(offset, end);
+        const allocated = allocWrite(session, slice);
+        let status: number;
+        try {
+          status = session.exports.probe_feed(allocated.ptr, allocated.len);
+        } finally {
+          allocated.free();
+        }
+        this.#flushOut();
+        this.#pumpPlain();
+        if (status === -1) {
+          this.authorized = false;
+          this.authorizationError = new Error(this.#errorText());
+          trace("feed-error", this.#sessionName, this.authorizationError.message);
+          this.destroy(this.authorizationError);
+          return;
+        }
+        this.#afterHandshake();
+        if (status === -2) {
+          // 对端 close_notify：明文可能和 CLOSE 同一批到达，必须等队列交付完再 EOF。
+          trace("peer-closed", this.#sessionName, this.#plainQueued);
+          this.#ending = true;
+          this.#flushPlain();
+          return;
+        }
+        if (status === 0) {
+          // 理论上 pump 之后就会推进；连续不推进说明明文缓冲仍满（实现缺陷），
+          // 如实报错而不是把这段字节悄悄丢掉。
+          stalls += 1;
+          if (stalls > 2) {
+            this.destroy(
+              Object.assign(
+                new Error("TLS feed made no progress after draining plaintext (internal error)"),
+                { code: "ERR_TLS_FEED_STALLED" },
+              ),
+            );
+            return;
+          }
+          continue;
+        }
+        stalls = 0;
+        offset += Math.min(status, slice.byteLength);
       }
-      this.#flushOut();
-      this.#pumpPlain();
-      if (status === -1) {
-        this.authorized = false;
-        this.authorizationError = new Error(this.#errorText());
-        this.destroy(this.authorizationError);
-        return;
-      }
-      this.#afterHandshake();
-      if (status === -2) this.push(null);
     }
 
+    /** 把 rustls 里的明文全部搬进 JS 队列；背压（push 返回 false）只影响 `#flushPlain`。 */
     #pumpPlain(): void {
       const session = this.#session;
       if (session === undefined) return;
+      let total = 0;
       for (;;) {
         const bytes = readOut(session, (ptr, cap) => session.exports.probe_read(ptr, cap));
         if (bytes.byteLength === 0) break;
-        if (!this.push(bytes)) break;
+        total += bytes.byteLength;
+        this.#plainQueue.push(bytes);
+        this.#plainQueued += bytes.byteLength;
+      }
+      if (total > 0) trace("pump", this.#sessionName, total, "queue", this.#plainQueued);
+      this.#flushPlain();
+    }
+
+    /** 按可读缓冲的背压交付队列；队列太大时暂停底层 socket，消费端追上后再恢复。 */
+    #flushPlain(): void {
+      while (this.#plainQueue.length > 0) {
+        const chunk = this.#plainQueue[0]!;
+        const accepted = this.push(chunk);
+        this.#plainQueue.shift();
+        this.#plainQueued -= chunk.byteLength;
+        if (!accepted) break;
+      }
+      if (this.#plainQueued >= PLAIN_PAUSE_BYTES && !this.#socketPaused) {
+        (this.#socket as { pause?: () => void }).pause?.();
+        this.#socketPaused = true;
+        trace("pause", this.#sessionName, this.#plainQueued);
+      } else if (this.#socketPaused && this.#plainQueued <= PLAIN_RESUME_BYTES) {
+        (this.#socket as { resume?: () => void }).resume?.();
+        this.#socketPaused = false;
+        trace("resume", this.#sessionName, this.#plainQueued);
+      }
+      if (this.#ending && this.#plainQueue.length === 0) {
+        this.#ending = false;
+        this.push(null);
       }
     }
 

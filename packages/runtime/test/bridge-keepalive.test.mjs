@@ -95,13 +95,35 @@ class FakeConnection {
   }
 
   push(bytes) {
-    if (this.closed || bytes.length === 0) return;
+    if (this.closed || this.peerGone === true || bytes.length === 0) return;
     this.readController.enqueue(bytes);
+  }
+
+  /**
+   * 裸 vsock 的半关闭：guest 关了 socket（FIN），capd 只把读端 EOF 传过来；客户端 readable
+   * 结束，但整条 vsock 还没结束（`closed` 不 settle），之后写进来的请求被 guest 丢弃。
+   *
+   * `capd-connect` 现在把 EOF 也并进 `closed`（见 `halfCloseFromServer`）；这个更底层的
+   * 形状只用来测"池子的定时器也停摆"时墙钟复核能不能兜住。
+   */
+  peerEof() {
+    if (this.closed) return;
+    this.peerGone = true;
+    try {
+      this.readController.close();
+    } catch {}
+  }
+
+  /** `capd-connect` 交给池子的形状：对端 EOF 也并进 `closed`（池子立即回收）。 */
+  halfCloseFromServer() {
+    this.peerEof();
+    this.resolveClosed("closed");
   }
 
   endFromServer() {
     if (this.closed) return;
     this.closed = true;
+    this.peerGone = true;
     try {
       this.readController.close();
     } catch {}
@@ -109,6 +131,7 @@ class FakeConnection {
   }
 
   onClientData(chunk) {
+    if (this.peerGone === true) return;
     this.buffer = concat(this.buffer, chunk);
     this.parse();
   }
@@ -531,6 +554,77 @@ test("空趟：非幂等 POST 在请求完整写出后 0 B 响应 → 报错，�
     assert.equal(server.connectCalls, 1, "桥不替调用方重试 POST");
     const posts = server.requests.filter((request) => request.method === "POST");
     assert.equal(posts.length, 1, "POST 只能被写出去一次");
+  } finally {
+    pool.stop();
+  }
+});
+
+test("对端 EOF 并进 closed：空闲连接在 guest 关掉时立即回收，不等 idleMs", async () => {
+  const { server, pool, connect } = setup({
+    handler: (request, connection) => reply(connection, { body: request.path }),
+  });
+  try {
+    assert.equal(await text(await guestFetch(connect, 43110, GET("/warm"))), "/warm");
+    // capd-connect 交给池子的形状：guest FIN → readable EOF → closed 同时 settle。
+    server.connections[0].halfCloseFromServer();
+    await sleep(10);
+    assert.equal(pool.stats.idleClosed, 1, "EOF 一到就移除，不依赖空闲定时器");
+    assert.equal(await text(await guestFetch(connect, 43110, GET("/after"))), "/after");
+    assert.equal(server.connectCalls, 2, "死连接不能再被借出");
+  } finally {
+    pool.stop();
+  }
+});
+
+test("墙钟：空闲定时器被拖住（页面冻结）时，超期连接借出前被回收", async () => {
+  const { server, pool, connect } = setup({
+    handler: (request, connection) => reply(connection, { body: request.path }),
+    pool: { idleMs: 30 },
+  });
+  try {
+    assert.equal(await text(await guestFetch(connect, 43110, GET("/warm"))), "/warm");
+    assert.equal(server.connectCalls, 1);
+    // 冻结期间 EOF 通知也跑不了：这里只让 readable 结束，closed 保持 pending。
+    server.connections[0].peerEof();
+    // 定时器到期也跑不了，但墙钟继续走。同步忙等保证回收定时器排在当前任务之后。
+    const until = Date.now() + 60;
+    while (Date.now() < until) {
+      // 空转：模拟冻结期间事件循环不派发定时器。
+    }
+    assert.equal(await text(await guestFetch(connect, 43110, GET("/after"))), "/after");
+    assert.equal(server.connectCalls, 2, "超期连接必须回收并新建，不能借出去");
+    assert.equal(pool.stats.staleIdle, 1);
+    assert.equal(pool.stats.reused, 0);
+  } finally {
+    pool.stop();
+  }
+});
+
+test("归还时连接已经半死（慢读正文跨过 guest keep-alive）→ 池子随后立即回收", async () => {
+  const body = new Uint8Array(2048).fill(120);
+  const { server, pool, connect } = setup({
+    handler: (request, connection) => {
+      if (request.path === "/slow") {
+        // 数据先写进缓冲、再 FIN：慢读的客户端仍然能把正文读完，但连接已经死了。
+        connection.push(enc.encode(`HTTP/1.1 200 OK\r\ncontent-length: ${body.length}\r\n\r\n`));
+        connection.push(body);
+        connection.halfCloseFromServer();
+        return;
+      }
+      reply(connection, { body: request.path });
+    },
+  });
+  try {
+    const response = await guestFetch(connect, 43110, GET("/slow"));
+    assert.equal((await response.arrayBuffer()).byteLength, body.length);
+    assert.equal(pool.stats.released, 1, "读完正文后按帧边界归还");
+    await sleep(10);
+    assert.equal(pool.stats.idleClosed, 1, "EOF 已经发生：归还后马上被池子移除");
+    assert.equal(
+      await text(await guestFetch(connect, 43110, { method: "POST", path: "/post" })),
+      "/post",
+    );
+    assert.equal(server.connectCalls, 2, "POST 不能踩上刚归还的死连接");
   } finally {
     pool.stop();
   }

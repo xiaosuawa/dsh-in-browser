@@ -119,6 +119,20 @@ test("capd-connect：握手后的空 chunk 不会把流挂住", async () => {
   assert.equal(await readAll(socket.readable), "payload");
 });
 
+test("capd-connect：对端半关闭（读端 EOF）也算连接结束，closed 不必等 vsock 全关", async () => {
+  const { control } = fakeControl(controlFrame({ token: "t6" }));
+  const data = fakeData(["OK\nbody"]);
+  // 真实的半关闭 vsock：数据面 `closed` 始终 pending，只有读端先见到 EOF。
+  const socket = { ...data.socket, closed: new Promise(() => {}) };
+  const connected = await capdConnect({ control, openData: async () => socket }, 3080);
+  assert.equal(await readAll(connected.readable), "body");
+  const outcome = await Promise.race([
+    connected.closed.then(() => "closed"),
+    new Promise((resolve) => setTimeout(() => resolve("timeout"), 200)),
+  ]);
+  assert.equal(outcome, "closed", "读端 EOF 必须并进 closed，否则池子会把死连接借出去");
+});
+
 test("capd-connect：数据面回 ERR 行时如实报错，并关掉那条连接", async () => {
   const { control } = fakeControl(controlFrame({ token: "t4" }));
   const data = fakeData([

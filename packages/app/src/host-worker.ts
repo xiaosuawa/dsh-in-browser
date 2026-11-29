@@ -101,7 +101,7 @@ scope.addEventListener("message", (event: MessageEvent<unknown>): void => {
   }
 });
 
-// 诊断入口（Stage 0 基线）：Broker 侧 VM 往返样本（含 DSH 子进程与页面 lane）。
+// 诊断入口：Broker 侧 VM 往返样本（含 DSH 子进程与页面 lane）。
 (globalThis as { __dshwebBrokerStats?: () => unknown }).__dshwebBrokerStats = () => ({
   vmRequests: capabilityBrokerStats.vmRequests,
   vmLatency: [...capabilityBrokerStats.vmLatency],
