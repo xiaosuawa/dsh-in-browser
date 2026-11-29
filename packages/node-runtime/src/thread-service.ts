@@ -96,6 +96,10 @@ export function createThreadService(options: ThreadServiceOptions): ThreadServic
       return {
         threadId: thread.threadId,
         port: userLane.remote,
+        // user lane 还没接上时子运行时的 `thread-post`：父侧直接投给线程（线程侧端口会排队）。
+        postMessage: (value) => {
+          thread.postMessage(value);
+        },
         onExit: (listener) => {
           thread.onExit((exit) => listener(exit.code));
         },

@@ -64,7 +64,15 @@ export interface RemoteThreadError {
   readonly message: string;
 }
 
-export type RemoteThreadChildMessage = RemoteThreadSpawnRequest | RemoteThreadTerminateRequest;
+/** 子 → 父：user lane 接上之前，先把一条普通消息交给父侧代发。 */
+export interface RemoteThreadPostRequest {
+  readonly t: "thread-post";
+  readonly reqId: number;
+  readonly value: unknown;
+}
+
+export type RemoteThreadChildMessage =
+  RemoteThreadSpawnRequest | RemoteThreadTerminateRequest | RemoteThreadPostRequest;
 export type RemoteThreadParentMessage =
   RemoteThreadSpawnOk | RemoteThreadSpawnError | RemoteThreadExit | RemoteThreadError;
 
@@ -82,6 +90,13 @@ export interface RemoteThreadHandle {
   readonly threadId: number;
   /** user lane 的一端（会随 ok 帧转移给子运行时）。 */
   readonly port: unknown;
+  /**
+   * 父侧代发一条普通消息（user lane 接上之前用）。
+   *
+   * 为什么必须有：子运行时可能正卡在同步调用里（Emscripten 的 `pthread_create` 就是
+   * 在 wasm 里同步等），`adopt` 那一步永远不会跑到 —— 把消息留在子侧队列里等于永远不投递。
+   */
+  postMessage?(value: unknown): void;
   onExit(listener: (code: number) => void): void;
   onError(listener: (message: string) => void): void;
   terminate(code?: number): void;
@@ -111,6 +126,8 @@ const errorText = (error: unknown): string =>
 export function createRemoteThreadHost(options: RemoteThreadHostOptions): RemoteThreadHost {
   const onLog = options.onLog ?? (() => {});
   const threads = new Map<number, RemoteThreadHandle>();
+  /** reqId → 刚起好的线程：user lane 接上之前，子侧的 `thread-post` 由这里代发。 */
+  const byRequest = new Map<number, RemoteThreadHandle>();
 
   return {
     handleMessage(message) {
@@ -142,8 +159,10 @@ export function createRemoteThreadHost(options: RemoteThreadHostOptions): Remote
             return true;
           }
           threads.set(handle.threadId, handle);
+          byRequest.set(reqId, handle);
           handle.onExit((code) => {
             threads.delete(handle.threadId);
+            byRequest.delete(reqId);
             options.postToChild({
               t: "thread-exit",
               threadId: handle.threadId,
@@ -167,6 +186,19 @@ export function createRemoteThreadHost(options: RemoteThreadHostOptions): Remote
             } satisfies RemoteThreadSpawnOk,
             [handle.port],
           );
+          return true;
+        }
+        case "thread-post": {
+          // user lane 还没接上时的普通消息：父侧直接代发（子运行时可能正卡在同步调用里，
+          // 等不到 adopt，见 RemoteThreadHandle.postMessage 的注释）。
+          const reqId = message.reqId;
+          if (typeof reqId !== "number") return true;
+          const handle = byRequest.get(reqId);
+          if (handle?.postMessage === undefined) {
+            onLog(`[remote-thread] thread-post for unknown request ${String(reqId)} dropped`);
+            return true;
+          }
+          handle.postMessage(message.value);
           return true;
         }
         case "thread-terminate": {
@@ -227,6 +259,7 @@ export interface RemoteWorkerClassOptions {
 
 class RemoteWorkerImpl implements RemoteWorker {
   readonly #channel: RemoteThreadChildChannel;
+  readonly #reqId: number;
   readonly #listeners = new Map<string, Set<(...args: unknown[]) => void>>();
   readonly #pendingMessages: unknown[] = [];
   readonly #pendingOutbound: Array<{ value: unknown; transfer: readonly unknown[] }> = [];
@@ -242,8 +275,9 @@ class RemoteWorkerImpl implements RemoteWorker {
   #activityRelease: (() => void) | null;
   readonly #activity: ActivityTracker | undefined;
 
-  constructor(channel: RemoteThreadChildChannel, activity?: ActivityTracker) {
+  constructor(channel: RemoteThreadChildChannel, reqId: number, activity?: ActivityTracker) {
     this.#channel = channel;
+    this.#reqId = reqId;
     this.#activity = activity;
     this.#activityRelease = activity?.ref("worker") ?? null;
     this.#exited = new Promise((resolve) => {
@@ -306,6 +340,17 @@ class RemoteWorkerImpl implements RemoteWorker {
       throw Object.assign(new Error("Worker has exited"), { code: "ERR_WORKER_EXITED" });
     }
     if (this.#port === null) {
+      // user lane 还没接上（ok 帧要在子运行时的事件循环里才能被处理）。子运行时可能正卡在
+      // 同步调用里，永远等不到 adopt —— 没有 transfer 的消息交给父侧代发；带端口的消息
+      // 只能留在本地队列，等 adopt 时再按序补发。
+      if (transfer.length === 0 && this.#pendingOutbound.length === 0) {
+        this.#channel.postToParent({
+          t: "thread-post",
+          reqId: this.#reqId,
+          value,
+        } satisfies RemoteThreadPostRequest);
+        return;
+      }
       this.#pendingOutbound.push({ value, transfer });
       return;
     }
@@ -437,8 +482,8 @@ export function createRemoteWorkerClass(
       filename: string | URL,
       workerOptions: { workerData?: unknown; name?: string; eval?: boolean } = {},
     ) {
-      const worker = new RemoteWorkerImpl(channel, options.activity);
       const reqId = nextReqId++;
+      const worker = new RemoteWorkerImpl(channel, reqId, options.activity);
       byRequest.set(reqId, worker);
       const isEval = workerOptions.eval === true;
       channel.postToParent({

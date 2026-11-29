@@ -29,7 +29,7 @@ const waitFor = async (predicate, label) => {
   throw new Error(`not reached: ${label}`);
 };
 
-const createRig = () => {
+const createRig = (options = {}) => {
   let childListener = null;
   const spawns = [];
   let exitCb = null;
@@ -37,6 +37,14 @@ const createRig = () => {
   let terminatedCode = null;
   let hostPort = null;
   const lanes = [];
+  /** 父侧代发（`thread-post`）到"线程"的消息（夹具里没有真线程端点，单独记账）。 */
+  const forwardedToThread = [];
+  /** `deferOk`：ok 帧（带 user lane 端口）先攒着，模拟"子运行时还没跑到 adopt"。 */
+  const deferredToChild = [];
+  const postToChild = (message, transfer = []) => {
+    if (options.deferOk === true) deferredToChild.push([message, transfer]);
+    else childListener?.(message, transfer);
+  };
 
   const host = createRemoteThreadHost({
     spawnThread: (request) => {
@@ -48,6 +56,7 @@ const createRig = () => {
       return {
         threadId: 7,
         port: lane.port2,
+        postMessage: (value) => forwardedToThread.push(value),
         onExit: (listener) => {
           exitCb = listener;
         },
@@ -60,7 +69,7 @@ const createRig = () => {
         },
       };
     },
-    postToChild: (message, transfer = []) => childListener?.(message, transfer),
+    postToChild,
   });
 
   const childChannel = {
@@ -81,6 +90,11 @@ const createRig = () => {
     },
     get terminatedCode() {
       return terminatedCode;
+    },
+    forwardedToThread,
+    flushToChild: () => {
+      for (const [message, transfer] of deferredToChild.splice(0))
+        childListener?.(message, transfer);
     },
     exit: (code) => exitCb?.(code),
     error: (message) => errorCb?.(message),
@@ -123,6 +137,30 @@ test("spawn 请求带 workerData/name；online 后 threadId 与 user lane 直连
   await waitFor(() => exits.length === 1, "exit");
   assert.deepEqual(exits, [3]);
   assert.equal(await worker.exited, 3);
+  rig.host.dispose();
+});
+
+test("user lane 接上之前的 postMessage 由父侧代发（子运行时卡在同步调用里也能送达）", async () => {
+  // Emscripten 的 pthread 就是在 wasm 的同步调用里 new Worker + postMessage 的：
+  // 这时 ok 帧（带 user lane）还没被处理，消息不能只留在子侧队列里，否则永远不投递。
+  const rig = createRig({ deferOk: true });
+  const worker = new rig.WorkerCtor("/data/sharp-wasm32.node.js", { workerData: "em-pthread" });
+  const arrived = [];
+  rig.hostPort.on("message", (value) => arrived.push(value));
+
+  worker.postMessage({ cmd: 1 });
+  worker.postMessage({ cmd: 2 });
+  await waitFor(() => rig.forwardedToThread.length === 2, "pre-adopt messages");
+  assert.deepEqual(rig.forwardedToThread, [{ cmd: 1 }, { cmd: 2 }]);
+  assert.equal(worker.threadId, 0, "此时 ok 帧还没到（没有 adopt）");
+
+  // ok 帧到了之后仍正常直连（父侧不再代发）。
+  rig.flushToChild();
+  await waitFor(() => worker.threadId === 7, "adopt");
+  worker.postMessage({ cmd: 3 });
+  await waitFor(() => arrived.length === 1, "post-adopt message");
+  assert.deepEqual(arrived, [{ cmd: 3 }]);
+  assert.equal(rig.forwardedToThread.length, 2);
   rig.host.dispose();
 });
 
