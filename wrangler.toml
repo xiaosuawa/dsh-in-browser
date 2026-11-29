@@ -1,0 +1,5 @@
+# Cloudflare Pages 配置：https://developers.cloudflare.com/pages/functions/wrangler-configuration/
+
+name = "dsh-in-browser"
+compatibility_date = "2026-11-01"
+pages_build_output_dir = "packages/app/dist"
