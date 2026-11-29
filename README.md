@@ -2,8 +2,9 @@
 
 [![CI](https://github.com/xiaosuawa/dsh-in-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaosuawa/dsh-in-browser/actions/workflows/ci.yml)
 
-把 [**DeepSeek Harness**](https://github.com/deepseek-ai/deepseek-harness) 原样跑在浏览器标签页里：官方 DSH 不做任何修改，
-也不需要远端 DSH 后端。
+把 [**DeepSeek Harness**](https://github.com/deepseek-ai/deepseek-harness) 原样跑在浏览器标签页里：官方 DSH 不做任何修改，也不需要远端 DSH 后端。
+
+#### [立刻尝试](https://dsh-in-browser.xiaosu.icu/)
 
 > 仓库名是 **DSH in Browser**（避免和官方 `dsh web` CLI 混淆）；代码里的 `@dshweb/*` 包名是历史标识，保持不变。
 
