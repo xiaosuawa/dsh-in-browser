@@ -106,6 +106,14 @@ function asUint(value, fallback, name, { min = 0, max = 65535 } = {}) {
   return parsed;
 }
 
+/** 取 `--opt value` 的值：缺值（或下一个 token 是另一个选项）时报错，不要静默回落到默认值。 */
+function optionValue(value, name) {
+  if (value === undefined || value === "" || value.startsWith("--")) {
+    throw new Error(`${name} requires a value (see --help)`);
+  }
+  return value;
+}
+
 /**
  * 启动一个 Wisp 服务器。`port: 0` 表示随机端口，`allow` 为空表示不限制目标主机
  * （精确匹配或域名后缀）。
@@ -372,19 +380,22 @@ Set it in DSHWeb settings -> network as ws://127.0.0.1:6001, restart, and the gu
     const value = argv[index + 1];
     switch (arg) {
       case "--host":
-        host = value ?? host;
+        host = optionValue(value, "--host");
         index += 1;
         break;
       case "--port":
-        port = asUint(value, port, "--port");
+        port = asUint(optionValue(value, "--port"), port, "--port");
         index += 1;
         break;
       case "--credit":
-        credit = asUint(value, credit, "--credit", { min: 1, max: 65535 });
+        credit = asUint(optionValue(value, "--credit"), credit, "--credit", {
+          min: 1,
+          max: 65535,
+        });
         index += 1;
         break;
       case "--allow":
-        allow = parseAllowList(value);
+        allow = parseAllowList(optionValue(value, "--allow"));
         index += 1;
         break;
       case "--verbose":
