@@ -37,19 +37,19 @@
 
 ## 仓库结构
 
-| 路径                      | 作用                                                                                 |
-| ------------------------- | ------------------------------------------------------------------------------------ |
-| `packages/app`            | 浏览器壳：启动 UI、VM Worker、Broker、DSH Worker、Service Worker、iframe 代理        |
-| `packages/runtime`        | 机器生命周期、数据盘租约、capability broker/client、vm-worker 入口                   |
-| `packages/node-runtime`   | 浏览器里的 Node 运行时（loader / bindings / fs / http / crypto / zlib / vm 等假面）  |
-| `packages/capd`           | Rust guest 守护进程：path → fd 语义的 fs 能力 + AF_VSOCK                             |
-| `packages/image`          | 镜像目录（`dist/image` = `/opt/dsh`）+ 树容器 + 构建/探针                            |
-| `packages/guest`          | guest 侧启动脚本（`boot.sh`、`xdg-user-dir`）                                        |
-| `packages/plugin-status`  | `DSH in Browser` 设置 section（内部 id 仍是 `dshweb`）：资源设置、监控、数据盘、关于 |
-| `packages/plugin-preview` | DSH 右侧栏预览 tab：本机地址走 `/proxy`，外部 URL 直连                               |
-| `packages/plugin-files`   | DSH 右侧栏文件页：路径栏 + 目录列表 + 编辑器，接管官方 `files` tab                   |
-| `packages/plugin-kit`     | 插件共享的 TSX 控件与 DSH token 样式                                                 |
-| `packages/tools`          | 开发期工具（本地 wisp 服务器）                                                       |
+| 路径                      | 作用                                                                                |
+| ------------------------- | ----------------------------------------------------------------------------------- |
+| `packages/app`            | 浏览器壳：启动 UI、VM Worker、Broker、DSH Worker、Service Worker、iframe 代理       |
+| `packages/runtime`        | 机器生命周期、数据盘租约、capability broker/client、vm-worker 入口                  |
+| `packages/node-runtime`   | 浏览器里的 Node 运行时（loader / bindings / fs / http / crypto / zlib / vm 等假面） |
+| `packages/capd`           | Rust guest 守护进程：path → fd 语义的 fs 能力 + AF_VSOCK                            |
+| `packages/image`          | 镜像目录（`dist/image` = `/opt/dsh`）+ 树容器 + 构建/探针                           |
+| `packages/guest`          | guest 侧启动脚本（`boot.sh`、`xdg-user-dir`）                                       |
+| `packages/plugin-status`  | `DSH in Browser` 设置 section：资源设置、监控、数据盘、关于                         |
+| `packages/plugin-preview` | DSH 右侧栏预览 tab：本机地址走 `/proxy`，外部 URL 直连                              |
+| `packages/plugin-files`   | DSH 右侧栏文件页：路径栏 + 目录列表 + 编辑器，接管官方 `files` tab                  |
+| `packages/plugin-kit`     | 插件共享的 TSX 控件与 DSH token 样式                                                |
+| `packages/tools`          | 开发期工具（本地 wisp 服务器）                                                      |
 
 ## 环境要求
 
@@ -111,16 +111,15 @@ rootfs 的构建与装配见 `packages/image/distro/README.md`。
 ## 本地 wisp（开发/测试）
 
 本项目 VM 内的完整网络访问需要依赖 Wisp 以实现对底层 TCP / UDP 包的收发。
-仓库自带一个只监听回环地址的 Wisp v1 服务器：
+仓库自带一个只监听回环地址的 Wisp v1 服务器，如有需要可以尝试自行部署或寻找 Wisp 服务器：
 
 ```bash
 pnpm wisp                    # ws://127.0.0.1:6001
 pnpm wisp --port 7000 --allow example.com --verbose
 ```
 
-然后在设置页 → `dshweb` → 设置 → 网络选 `wisp`，填 `ws://127.0.0.1:6001`，保存并重启。
+然后在设置页 → `DSH in Browser` → 设置 → 网络选 `wisp`，填 `ws://127.0.0.1:6001`，保存并重启。
 默认绑定 `127.0.0.1`、出站不限制；不要把 `--host 0.0.0.0` 的实例暴露到不可信网络。
-协议实现与 `packages/node-runtime/src/net/wisp.ts` 的客户端对齐。
 
 ## 验证
 
