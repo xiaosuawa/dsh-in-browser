@@ -80,6 +80,13 @@ main.ts（页面主线程）
 
 预览走同源 SW 反向代理：iframe 与父页面同源后，fetch/WebSocket/cookie 按普通网页语义走。
 
+**预览/API 的响应头期限**：`previewHeadTimeoutMs` 是 SW、页面 relay、VM 三层共用的唯一判定
+（任何一层更短都会变成宿主的 504）。普通预览 180 s；**`/api/**` 的 POST 30 min** —— 它是
+DSH 的 RPC（`createWebConnectionRpc` 一次 `fetch` 等最终结果），插件安装被 DSH 自己的空闲
+计时器允许跑到 10 min 以上（`idleTimeoutMs`，每有输出就重置、没有总超时）。把 `pnpm view`
+的 10~22 s 当上限（60 s）或者把安装卡在 180 s，都会让前端先看到 504，再在
+`waitForInstall` 落空时显示"后端当前没有此安装任务"。
+
 **SW 更新（永远不需要硬刷新）**：
 
 - `sw.ts` 的 install 必须 `event.waitUntil(scope.skipWaiting())`：**不挂 `waitUntil`** 时 install
@@ -106,8 +113,9 @@ main.ts（页面主线程）
 - follower 经 `RemoteOwner` RPC 让 owner 调真实 `WorkerMachine`，把 VM 端口 transfer 回来；
   之后 HTTP/WS 数据面直连 VM。`owner-bye` 只会让 follower 进失败态，**不自动抢锁接管**
   （owner 可能只是被冻结，抢锁会损坏数据盘）。
-- `/proxy-ws.js` 的 BroadcastChannel 是全标签共享的：每个 iframe 设置 `src` 前写入唯一
-  `frame.name`，所有 `ws-*` 消息带 `tab`。
+- `/proxy-ws.js` 的 BroadcastChannel 是全标签共享的：顶层页面在设置 iframe `src` 前把本标签页
+  唯一的 tab id 写进 `sessionStorage`（同源 iframe 共享；**不要写 `contentWindow.name`** ——
+  iframe 可能已经导航到外部 origin，跨源属性赋值会抛异常并打断启动），所有 `ws-*` 消息带 `tab`。
 - **follower 的预览 WebSocket 要借 owner 的会话 cookie**（`preview-cookie` RPC）：cookie jar
   是每页的（由本页见过的 `Set-Cookie` 建立），而 SW 只把预览 HTTP 问 owner —— follower 一条
   响应都没见过，jar 永远空。它自己的 WS 却是本地数据面，升级请求于是不带会话，guest 的
@@ -118,7 +126,7 @@ main.ts（页面主线程）
 
 ## 4. capability 协议（页面/子运行时 ↔ capd）
 
-- 子运行时经 Broker 的 SAB lane 发**同步**请求（`Atomics.wait`，30 s 超时）→ VM Worker →
+- 子运行时经 Broker 的 SAB lane 发**同步**请求（`Atomics.wait`，单次上限 30 s）→ VM Worker →
   AF_VSOCK → capd；`request()` 是异步面，`sync()` 是同步面。**host-worker 自己绝不
   `Atomics.wait`**：它只转发帧，页面只有异步 lane。
 - **lane 由宿主注册**：`CapabilityBroker.registerLane(id, port)` / `detachLane(id)`，端口由
@@ -129,11 +137,19 @@ main.ts（页面主线程）
   斜杠，capd 的 `into_request()` 自己拼）；大块内容与批量 `statv`/`readv` 的 JSON 都放 body。
 - SAB 同步 lane 的控制字：0 state、1 请求帧字节数、6 requestId（**帧从偏移 0 连续存放**，
   没有 jsonOffset/JSON 区）；响应帧同样从 0 写入、长度在 word 3。
+- **进程只有一条创建路径**：`proc-spawn`（真 guest 进程）。等待方式是薄适配：流式用异步
+  `proc-poll`（`child_process.spawn`），同步用 `proc-wait` 的短切片循环
+  （`spawnSync`/`execSync`）。**没有 `proc-run`** —— 一次调用等完整个进程会把传输期限变成
+  命令期限。参数是 JSON（`{op, params, body}` 帧，`args` 是数组、`env` 是对象），不要再
+  摊平成 query string/伪 URL。
+- **期限只属于传输**：capability 单次往返 30 s 兜底；命令自己的 `timeout` 由客户端适配层
+  到点 `proc-kill`（`ETIMEDOUT`），进程跑多久由命令自己/父进程决定。Broker 必须能**放弃**
+  客户端已经不等的那条请求（generation 变了就回循环开头），否则被放弃的请求会堵住 lane。
 - **符号链接只替换一个路径分量**：`/a/link/b/c` → `target/b/c`，剩余分量不能丢。
 - `/access` 要按 mode 真校验（`libc::access`），不能只看存在性。
 - capd 的根是 `/`；**地址不做改写**（`0.0.0.0`/`localhost`/IPv4 字面量原样），host 侧只做
   非 loopback 拒绝与 IPv6 诚实报错。错误映射成 Node errno 名字，不返回裸数字。
-- **进程能力不在 capd**：`proc-spawn/poll/stdin/kill/run` 由 VM Worker 直接服务
+- **进程能力不在 capd**：`proc-spawn/poll/wait/stdin/kill` 由 VM Worker 直接服务
   （`runtime/src/guest-process.ts`），capability 分发处拦截；宿主侧适配在
   `node-runtime/src/process-vm.ts`。
 - 页面也是一条普通客户端：Broker 的 `page` lane 只发异步 `cap-call`（主线程不能
@@ -297,6 +313,12 @@ node-runtime 不含 DSH 逻辑（`grep -r "@deepseek-ai" packages/node-runtime/s
   进程先退出。
 - **事件循环存活**：`loadEntry()` 返回后等 `activity`（有 ref 的 timer/immediate、listen 中的
   server、未结束子进程、ref 的线程 Worker）归零再多等两拍才 `sendExit`；`unref()` 减计数。
+- **DSH 进程心跳**：VM 的 cmd 端口有活进程时每 5 s 发 `ping`，DSH 侧原样回 `pong`；30 s 沉默
+  只**补发一针探测**，再给 15 s 宽限，仍有回执就整体重置、没有才按真失联 cancel（SIGKILL
+  语义）。页面在 `visibilitychange` 里发 `visibility(hidden)`，VM 暂停心跳（移动端整页冻结时
+  宿主 Worker 也停摆）；恢复时重新计时并立刻 ping。探测是 visibility 帧丢失时的兜底：
+  移动端把整页挂后台时若 VM 的 interval 先跑，直接用沉默时长判死就是
+  `DSH child process exited (code=null signal=SIGKILL)`。
 - **调度纪律**：日志按 tick 合批（`host-task.ts` 的 `createLogBatcher`；DSH 退出/失败/worker
   错误时显式 flush，溢出丢最旧并补一条摘要）；spawn/terminate·kill 走容量 1 的串行队列
   （`createSerialQueue`，前一个失败不会卡住后续）；同步段用 `measureTask` 计时，>5 ms 记进
@@ -459,10 +481,20 @@ rootfs 自带真 bash/bwrap 与 pnpm 10 + 真 npm（装配在 `build/{pnpm,npm}.
    否则借出去的是对端已关的连接；池越大越要靠 `borrowed/idle/waiting` 那份报错看清是不是泄漏。
    **transfer Buffer 前必须独立复制**（`slice()` 是 subarray，会把 64 KiB 池整个传给 VM）。
    **页面必须每 15 s 给 VM 打 `ping`**（`PreviewFetchReply` 与 `PreviewSocketFrame` 都有这一帧）：
-   `MessagePort` 对端关闭后 `postMessage` 是静默丢弃，VM 没有别的办法知道消费者已经走了；
-   **5 min** 收不到任何帧才按"消费者消失"abort（阈值不能只有几十秒：后台标签页的 intensive
-   throttling 会把 15 s 定时器压到 1 分钟一次），否则被放弃的 SSE/大响应会永久占住连接池的
-   格子，被放弃的 WebSocket 会永久占着 guest 的一条 TCP 连接和 capd 的 splice 线程，都只能硬刷新。
+   `MessagePort` 对端关闭后 `postMessage` 是静默丢弃，VM 没有别的办法知道消费者已经走了。
+   心跳是**单向请求/响应**：页面 `ping`，VM 立刻回 `pong {at}`；VM 不自己起定时器发无请求的
+   拍子。**5 min** 收不到任何页面帧才按"消费者消失"回收（页面 `pagehide` 会显式 dispose，
+   整页崩溃连 VM 一起消失；看门狗只兜底被 SW/iframe 悄悄放弃的端口）。页面在
+   `visibilitychange` 里发 `visibility(hidden)`，VM 暂停该连接的看门狗（整页冻结发不出心跳）；
+   8 h 不回来才兜底回收。被放弃的 SSE/大响应会永久占住连接池的格子，被放弃的 WebSocket 会
+   永久占着 guest 的一条 TCP 连接和 capd 的 splice 线程，都只能硬刷新，所以页面关闭时的
+   `dispose()` 必须显式 cancel/close。
+   **页面侧的存活判定**用同一套 `pong`：30 s 没有 pong 时先发一次 `ping` probe，probe 后
+   10 s 仍没有**新鲜** pong 才结束本地流 / 关掉 shim 的 WS，让 DSH 重连。判定必须用 pong
+   里的 VM 发送时刻：整页冻结恢复时队列里会先冲出冻结前的旧 pong，按到达时间记会把一条
+   已经死掉的连接误判成活的。若 `/api/remote.mux` 被这个判断强制收掉，页面壳会重载 DSH
+   iframe（用当前无 token 的文档 URL），以全新客户端避开 DSH 侧栏 Session 引用的释放竞态；
+   后端 VM/任务不受影响。
    它与 SSE 自身的心跳间隔无关——`idleMs` 只作用于**已归还**的连接，借出中的长流永远不在空闲
    计时器上。
    WebSocket 还多一条**升级超时**（`WS_HANDSHAKE_TIMEOUT_MS`，10 s）：guest 收到升级请求却

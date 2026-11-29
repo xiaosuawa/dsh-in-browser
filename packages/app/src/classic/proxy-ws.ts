@@ -39,10 +39,19 @@
   const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"]);
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
   const enc = new TextEncoder();
-  // 每个 iframe 一个唯一名字（父页面在设置 src 前写 frame.name）。BroadcastChannel 是
-  // 同源全标签共享的，如果所有 iframe 都用同一个频道，owner 和 follower 会各自为对方的
-  // WS 打开一条 guest 连接（DSH 会看到重复控制流）。tab 只用于消息过滤，不参与认证。
-  const TAB = typeof window.name === "string" ? window.name : "";
+  // 每个预览 iframe 用父页面在 `sessionStorage` 里写下的唯一 tab id 过滤 BroadcastChannel
+  // 消息（同源 iframe 共享本标签页的 sessionStorage）。**不要从 `window.name` 取**：父页面
+  // 若通过 `contentWindow.name` 设置它，会在 iframe 已经导航到外部 origin 时抛跨源异常。
+  // `sessionStorage` 优先（每次页面启动都会重写）；`window.name` 只作旧页面兼容回退。
+  const TAB = (() => {
+    try {
+      const stored = sessionStorage.getItem("dshweb-preview-tab");
+      if (stored !== null && stored !== "") return stored;
+    } catch {
+      // 隐私模式/存储被禁用：退回下面的旧路径。
+    }
+    return typeof window.name === "string" ? window.name : "";
+  })();
   const chan = new BroadcastChannel("dshweb-preview");
   /** id -> socket */
   const sockets = new Map();

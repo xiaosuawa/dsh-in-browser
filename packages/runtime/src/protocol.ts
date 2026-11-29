@@ -122,6 +122,14 @@ export type MainToWorker =
    * `node` 命令 → DSH Worker 的 runtime-host 子 Worker）。
    */
   | { readonly type: "cmd-port"; readonly port: MessagePort }
+  /**
+   * 页面可见性：隐藏时暂停 cmd 端口心跳。
+   *
+   * 移动端整页冻结时宿主 Worker 也停摆，页面心跳发不出去；VM 的 cmd 心跳如果继续按沉默
+   * 判死，就会在回到前台时 cancel 掉仍活着的 DSH 进程。页面在 `visibilitychange` 第一
+   * 时间通知这里；恢复时重新计时并立刻 ping 一针。
+   */
+  | { readonly type: "visibility"; readonly hidden: boolean }
   /** 把 guest 的脏页刷盘（pagehide 的 best-effort）。 */
   | { readonly type: "sync" }
   /**
@@ -386,10 +394,29 @@ export interface PreviewFetchRequest {
 }
 
 /**
+ * 预览/API 响应头的等待上限（页面、SW、VM 三层必须用同一套判定）。
+ *
+ * - 普通预览请求（文档/静态资源/SSE 建流）：180 s；到点回诚实的 504，避免"永远转圈"。
+ * - `/api/**` 的 POST 是 DSH 的 RPC：`createWebConnectionRpc` 一次 `fetch` 等最终结果，
+ *   而插件安装这类操作在 DSH 侧被允许跑到 10 min（`pluginManager.idleTimeoutMs`，每有输出
+ *   就重置，且没有总超时）。用 180 s 卡它会把一次正常安装变成宿主的 504，DSH 客户端随后
+ *   `waitForInstall` 可能只看到"任务已结束并清理"，界面显示"后端当前没有此安装任务"。
+ */
+export const PREVIEW_HEAD_TIMEOUT_MS = 180_000;
+export const API_RPC_HEAD_TIMEOUT_MS = 30 * 60_000;
+/** 这条预览/代理请求该等多久响应头（见常量说明）。 */
+export function previewHeadTimeoutMs(method: string, path: string): number {
+  return method.toUpperCase() === "POST" && path.startsWith("/api/")
+    ? API_RPC_HEAD_TIMEOUT_MS
+    : PREVIEW_HEAD_TIMEOUT_MS;
+}
+
+/**
  * VM → 页面的预览响应帧（一条 `preview-fetch` 一条 MessagePort）。
  *
- * 流控与 SW↔页面那条协议同构：页面先不设上限地等 `head`（60 s 超时在 SW 侧），
- * 收到后每 post 一个 `more` 才允许 VM 再发一块，保证内存里不会攒下整个大文件。
+ * 流控与 SW↔页面那条协议同构：页面先不设上限地等 `head`（期限见
+ * {@link previewHeadTimeoutMs}），收到后每 post 一个 `more` 才允许 VM 再发一块，
+ * 保证内存里不会攒下整个大文件。
  */
 export type PreviewFetchFrame =
   | {
@@ -401,6 +428,14 @@ export type PreviewFetchFrame =
   /** 一块响应体（`ArrayBuffer` 一律 transfer）。 */
   | { readonly t: "chunk"; readonly data: ArrayBuffer }
   | { readonly t: "end" }
+  /**
+   * 对页面 `ping` 的应答（请求/响应式单向心跳）。
+   *
+   * 页面是唯一的发起方：每 15 s `ping`，VM 立刻回一帧带当前时刻的 `pong`。页面据此判断
+   * VM 是否还在（`MessagePort` 关闭不可观测）；VM 用页面 `ping` 判断消费者是否还在。
+   * 不再让 VM 自己起定时器发无请求的心跳。
+   */
+  | { readonly t: "pong"; readonly at: number }
   /** 真实错误（连不上、超时、协议坏）；页面把它转成 SW 的 502 文案。 */
   | { readonly t: "error"; readonly message: string };
 
@@ -409,12 +444,22 @@ export type PreviewFetchFrame =
  *
  * `ping` 不是可选的礼貌：`MessagePort` 的对端关闭时 `postMessage` 是**静默丢弃**（规范里
  * targetPort 为 null 就直接 return，不抛错），所以 VM 侧无法从"发送失败"得知页面已经走了。
- * 页面每 15 s 打一拍；VM 侧 5 min 收不到任何帧才按"消费者已消失"收掉连接（阈值要留出后台
- * 标签页的定时器节流：隐藏页面里的 15 s 定时器会被压到 1 分钟一次）。没有这一层，被放弃的
- * SSE/大响应会永久占住每端口 6 条的连接池，只有重建 Worker（硬刷新）才能恢复。
+ * 页面每 15 s 打一拍；VM 侧 5 min 收不到任何帧才按"消费者已消失"收掉连接；页面在
+ * `visibilitychange` 里发 `visibility` 帧时暂停看门狗（后台整页冻结发不出心跳）。没有这一层，
+ * 被放弃的 SSE/大响应会永久占住每端口 6 条的连接池，只有重建 Worker（硬刷新）才能恢复。
  */
 export type PreviewFetchReply =
-  { readonly t: "more" } | { readonly t: "cancel" } | { readonly t: "ping" };
+  | { readonly t: "more" }
+  | { readonly t: "cancel" }
+  | { readonly t: "ping" }
+  /**
+   * 页面可见性：隐藏时 VM 暂停消费者看门狗，回来时恢复。
+   *
+   * 移动端/桌面把页面挂到后台时 JS 可能整页冻结，页面心跳发不出去；如果 VM 仍按"沉默"
+   * 判死，就会收掉一条其实还连着 guest 的流。页面在 `visibilitychange` 的第一时间发这一帧
+   * （此时尚未被冻结），VM 收到后暂停；页面恢复时发 `hidden:false` 并重置计时钟。
+   */
+  | { readonly t: "visibility"; readonly hidden: boolean };
 
 /**
  * 页面 ↔ VM 的 guest 原始连接帧（一条 `preview-connect` 一条 MessagePort）。
@@ -432,6 +477,20 @@ export type PreviewSocketFrame =
    * WebSocket 会永久占着 guest 里的一条 TCP 连接和 capd 的 splice 线程。
    */
   | { readonly t: "ping" }
+  /**
+   * 页面可见性：隐藏时 VM 暂停这条 WS 的消费者看门狗，恢复时重置计时钟。
+   *
+   * 与 `PreviewFetchReply` 的同名帧同一理由：后台整页冻结时页面心跳发不出去，不能因此
+   * 把一条仍然活着的 guest TCP 收掉（DSH 客户端会重连，侧栏 Session 引用存在释放竞态）。
+   */
+  | { readonly t: "visibility"; readonly hidden: boolean }
+  /**
+   * 对页面 `ping` 的应答（与 `PreviewFetchFrame` 的 `pong` 同一套请求/响应心跳）。
+   *
+   * 页面每 15 s `ping`，VM 立刻回 `pong`。VM 不再自己起定时器主动发拍子；页面据此发现
+   * VM Worker 被回收（`MessagePort` 关闭不可观测），不再永远停在一条死流上。
+   */
+  | { readonly t: "pong"; readonly at: number }
   /** 连接建立失败/被对端复位：`message` 是真实原因。 */
   | { readonly t: "error"; readonly message: string };
 

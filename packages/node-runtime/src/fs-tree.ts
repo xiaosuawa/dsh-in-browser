@@ -850,7 +850,7 @@ export interface FsAlias {
 
 /**
  * 把只读树叠在 capd 宿主前面：`/opt/dsh`（含别名）走树，其余（`/data`、`/tmp`、
- * `/workspace`）原样走 capd。
+ * `/root`）原样走 capd。
  *
  * fd 类方法按 fd 归属路由——不能按"当前目录"猜，Node 的 `read(fd)` 不带路径。
  */

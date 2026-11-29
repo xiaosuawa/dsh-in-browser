@@ -1,10 +1,16 @@
 /**
  * guest 进程服务（VM Worker 内）：用 unkernel 的流式进程 API 提供 `child_process` 后端。
  * 只有 VM Worker 持有 `KernelInstance`，所以 `proc-*` op 在这里拦截、不转发 capd（capd 只做 fs）。
- * 采用 poll 而非推送：capability lane 是请求/响应模型；每条流按 64 KiB 块有界缓冲，超过
- * `MAX_STREAM_BYTES` 按 Node `maxBuffer` 语义杀掉并报 ENOBUFS，不静默截断。
+ *
+ * **只有一条创建路径**：`proc-spawn`（真 guest 进程）。等待方式有两种，都是薄适配：
+ *  - 流式：异步 `proc-poll`（`child_process.spawn`）；
+ *  - 同步：`proc-wait` 的短切片循环（`spawnSync`/`execSync` 的宿主适配层）。
+ *
+ * 没有 `proc-run`：它等于"一次 capability 调用等完整个进程"，会把传输期限变成命令期限，
+ * 一条跑得久的 npm 就会被宿主自己掐掉。命令期限只属于命令自己（`proc-kill` / 调用方的
+ * `timeout`）。
  */
-import type { KernelInstance, ExecResult, Subprocess } from "unkernel";
+import type { KernelInstance, Subprocess } from "unkernel";
 import {
   decodeWireHeader,
   decodeWireRequest,
@@ -12,10 +18,18 @@ import {
   WIRE_HEADER_BYTES,
 } from "./capability/wire.ts";
 
-/** 单条流最多缓冲的字节数（Node 的 `maxBuffer` 默认 1 MiB；bash 工具/测试给 8 MiB 余量）。 */
+/** 单条流最多缓冲的字节数（超过按 Node `maxBuffer` 语义杀掉并报 ENOBUFS，不静默截断）。 */
 const MAX_STREAM_BYTES = 8 * 1024 * 1024;
-/** 已结束的进程记录保留时长（客户端最后几次 poll 还能拿到尾部）。 */
+/** 已结束的进程记录保留时长（客户端最后几次 poll/wait 还能拿到尾部）。 */
 const RETIRED_TTL_MS = 30_000;
+/** 兜底上限：没人取走的尾部最多再留这么久，避免一条被放弃的进程永久占着输出缓冲。 */
+const RETIRED_HARD_TTL_MS = 10 * 60_000;
+/** `proc-wait` 的缺省切片：等到"有输出/退出/关闭"或这么久就回一次。 */
+const DEFAULT_WAIT_TIMEOUT_MS = 5_000;
+const MAX_WAIT_TIMEOUT_MS = 20_000;
+/** 单次 `proc-wait` 最多带回多少输出（同步 lane 的响应帧必须装得下）。 */
+const DEFAULT_WAIT_BYTES = 256 * 1024;
+const MAX_WAIT_BYTES = 8 * 1024 * 1024;
 
 interface ProcEntry {
   readonly sub: Subprocess;
@@ -28,19 +42,18 @@ interface ProcEntry {
   exit: { code: number | null; signal: string | null } | null;
   error: string | null;
   readonly stdin: WritableStreamDefaultWriter<Uint8Array | string>;
+  /**
+   * 正在等这条进程的 `proc-wait` 调用。
+   *
+   * 有输出 / 两条流关闭 / 进程出错时唤醒；**退出本身不单独唤醒**（退出后还要等 pump
+   * 把尾部数据与 closed 标记落地，否则调用方会热循环）。
+   */
+  readonly waiters: Set<() => void>;
   retiredAt: number | null;
   pumpDone: Promise<void>;
 }
 
-export interface GuestProcRequest {
-  readonly method: string;
-  readonly path: string;
-  readonly body?: Uint8Array;
-}
-
 export interface GuestProcessService {
-  /** 命中 `/proc-*` 时返回 Response；不是本服务路径返回 undefined。 */
-  handle(vm: KernelInstance, request: GuestProcRequest): Promise<Response | undefined>;
   /** capability 二进制帧入口（VM Worker 拦截 `proc-*` op 时调用）。 */
   handleWire(vm: KernelInstance, requestFrame: Uint8Array): Promise<Uint8Array>;
   /** 机器重开：收掉残留进程，但服务本身继续可用。 */
@@ -48,14 +61,11 @@ export interface GuestProcessService {
   disposeAll(): void;
 }
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 const jsonResponse = (value: unknown, status = 200): Response =>
   new Response(JSON.stringify(value), {
     status,
     headers: { "content-type": "application/json; charset=utf-8" },
   });
-const textResponse = (value: string, status = 200): Response => new Response(value, { status });
 const errorResponse = (code: string, message: string, status = 500): Response =>
   // 同步 lane 用 `{code,message}` 平铺形状（Broker parseError 直接把它写回 SAB）。
   jsonResponse({ code, message }, status);
@@ -68,23 +78,133 @@ const toBase64 = (bytes: Uint8Array): string => {
   }
   return btoa(binary);
 };
-const fromBase64 = (value: string): Uint8Array => {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return bytes;
-};
 
-const splitNul = (value: string | null): string[] =>
-  value === null || value === "" ? [] : value.split("\0").filter((item) => item !== "");
-const parseEnv = (value: string | null): Record<string, string> => {
+/** 参数形状错误：统一映射成 EINVAL，而不是把 NaN/undefined 带进 vm.spawn。 */
+class ParamError extends Error {}
+
+const asRecord = (value: unknown, name: string): Record<string, unknown> | undefined => {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new ParamError(`${name} must be an object`);
+  return value as Record<string, unknown>;
+};
+const requireString = (params: Record<string, unknown>, name: string): string => {
+  const value = params[name];
+  if (typeof value !== "string" || value === "")
+    throw new ParamError(`${name} must be a non-empty string`);
+  return value;
+};
+const optionalString = (params: Record<string, unknown>, name: string): string | undefined => {
+  const value = params[name];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new ParamError(`${name} must be a string`);
+  return value;
+};
+const optionalBoolean = (params: Record<string, unknown>, name: string): boolean | undefined => {
+  const value = params[name];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw new ParamError(`${name} must be a boolean`);
+  return value;
+};
+const optionalStringArray = (
+  params: Record<string, unknown>,
+  name: string,
+): string[] | undefined => {
+  const value = params[name];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+    throw new ParamError(`${name} must be an array of strings`);
+  return value as string[];
+};
+const optionalEnv = (
+  params: Record<string, unknown>,
+  name: string,
+): Record<string, string> | undefined => {
+  const record = asRecord(params[name], name);
+  if (record === undefined) return undefined;
   const env: Record<string, string> = {};
-  for (const pair of splitNul(value)) {
-    const equals = pair.indexOf("=");
-    if (equals > 0) env[pair.slice(0, equals)] = pair.slice(equals + 1);
+  for (const [key, value] of Object.entries(record)) {
+    if (value === undefined) continue;
+    if (typeof value !== "string") throw new ParamError(`${name}.${key} must be a string`);
+    env[key] = value;
   }
   return env;
 };
+const optionalPositiveInt = (
+  params: Record<string, unknown>,
+  name: string,
+  fallback: number,
+  max: number,
+): number => {
+  const value = params[name];
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0)
+    throw new ParamError(`${name} must be a positive integer`);
+  return Math.min(value, max);
+};
+const requirePid = (params: Record<string, unknown>): number => {
+  const value = params.id;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0)
+    throw new ParamError("id must be a positive integer (the guest pid from proc-spawn)");
+  return value;
+};
+
+const concat = (chunks: readonly Uint8Array[], bytes: number): Uint8Array => {
+  const out = new Uint8Array(bytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+};
+
+/** 从队首最多取 `budget` 字节；剩下的块原样留在数组里。 */
+function drainUpTo(
+  chunks: Uint8Array[],
+  bytes: number,
+  budget: number,
+): { chunks: Uint8Array[]; bytes: number; data: Uint8Array } {
+  const take = Math.min(bytes, Math.max(0, budget));
+  if (take === 0) return { chunks, bytes, data: new Uint8Array(0) };
+  const out: Uint8Array[] = [];
+  let index = 0;
+  let left = take;
+  while (index < chunks.length && left > 0) {
+    const chunk = chunks[index] as Uint8Array;
+    if (chunk.byteLength <= left) {
+      out.push(chunk);
+      left -= chunk.byteLength;
+      index += 1;
+      continue;
+    }
+    out.push(chunk.subarray(0, left));
+    chunks[index] = chunk.subarray(left);
+    left = 0;
+  }
+  const rest = index === 0 ? chunks : chunks.slice(index);
+  return { chunks: rest, bytes: bytes - (take - left), data: concat(out, take - left) };
+}
+
+/** 全部取走（异步 poll 用：MessagePort 没有同步 lane 的 2 MiB 上限）。 */
+function drainAll(
+  chunks: Uint8Array[],
+  bytes: number,
+): { chunks: Uint8Array[]; bytes: number; data: Uint8Array } {
+  if (bytes === 0) return { chunks, bytes: 0, data: new Uint8Array(0) };
+  return { chunks: [], bytes: 0, data: concat(chunks, bytes) };
+}
+
+const notify = (entry: ProcEntry): void => {
+  for (const waiter of [...entry.waiters]) waiter();
+};
+
+/** 有"可交付的变化"：输出、错误、两条流都关闭。 */
+const hasNews = (entry: ProcEntry): boolean =>
+  entry.stdoutBytes > 0 ||
+  entry.stderrBytes > 0 ||
+  entry.error !== null ||
+  (entry.stdoutClosed && entry.stderrClosed);
 
 function createEntry(sub: Subprocess, log: (message: string) => void): ProcEntry {
   const entry: ProcEntry = {
@@ -98,6 +218,7 @@ function createEntry(sub: Subprocess, log: (message: string) => void): ProcEntry
     exit: null,
     error: null,
     stdin: sub.stdin.getWriter(),
+    waiters: new Set(),
     retiredAt: null,
     pumpDone: Promise.resolve(),
   };
@@ -119,11 +240,14 @@ function createEntry(sub: Subprocess, log: (message: string) => void): ProcEntry
         }
         entry[kind].push(value.slice());
         entry[`${kind}Bytes`] = bytes;
+        notify(entry);
       }
     } catch (error) {
       entry.error ??= error instanceof Error ? error.message : String(error);
+      notify(entry);
     } finally {
       entry[kind === "stdout" ? "stdoutClosed" : "stderrClosed"] = true;
+      notify(entry);
       try {
         reader.releaseLock();
       } catch {
@@ -142,7 +266,8 @@ function createEntry(sub: Subprocess, log: (message: string) => void): ProcEntry
           : end.type === "signal"
             ? { code: null, signal: String(end.signal) }
             : { code: null, signal: null };
-      // ended 只在两条流读到 EXIT 后 settle；再 pumpDone 兜底一下，确保尾部数据进 ring。
+      // ended 只在两条流读到 EXIT 后 settle；再 pumpDone 兜底一下，确保尾部数据进缓冲。
+      // 退出本身不唤醒 waiters（见 ProcEntry.waiters 的说明）。
       void entry.pumpDone.then(() => {
         entry.retiredAt = Date.now();
         log(`[proc] pid=${String(sub.pid)} exited code=${String(entry.exit?.code ?? "null")}`);
@@ -151,23 +276,10 @@ function createEntry(sub: Subprocess, log: (message: string) => void): ProcEntry
     (error: unknown) => {
       entry.error ??= error instanceof Error ? error.message : String(error);
       entry.retiredAt = Date.now();
+      notify(entry);
     },
   );
   return entry;
-}
-
-function drain(
-  chunks: Uint8Array[],
-  bytes: number,
-): { chunks: Uint8Array[]; bytes: number; data: Uint8Array } {
-  if (bytes === 0) return { chunks, bytes: 0, data: new Uint8Array(0) };
-  const data = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    data.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { chunks: [], bytes: 0, data };
 }
 
 /** 创建 guest 进程服务。 */
@@ -179,33 +291,65 @@ export function createGuestProcessService(
 
   const sweep = (): void => {
     const cutoff = Date.now() - RETIRED_TTL_MS;
+    const hardCutoff = Date.now() - RETIRED_HARD_TTL_MS;
     for (const [pid, entry] of entries) {
-      if (entry.retiredAt !== null && entry.retiredAt < cutoff) entries.delete(pid);
+      if (entry.retiredAt === null) continue;
+      if (entry.retiredAt < hardCutoff) {
+        entries.delete(pid);
+        continue;
+      }
+      if (entry.retiredAt >= cutoff) continue;
+      // 已经结束、但还有没被取走的输出 / 正在等它的调用：不能按 TTL 删（否则客户端
+      // 会拿到 ESRCH、丢掉尾部）。真正的兜底是客户端本身；这里只回收没人要的条目。
+      if (entry.waiters.size > 0 || entry.stdoutBytes > 0 || entry.stderrBytes > 0) continue;
+      entries.delete(pid);
     }
   };
 
-  const getEntry = (url: URL): ProcEntry | undefined => {
-    const pid = Number(url.searchParams.get("id"));
-    return Number.isInteger(pid) ? entries.get(pid) : undefined;
+  const getEntry = (params: Record<string, unknown>): ProcEntry | undefined => {
+    const pid = requirePid(params);
+    return entries.get(pid);
   };
 
-  const spawn = async (vm: KernelInstance, url: URL): Promise<Response> => {
-    const cmd = url.searchParams.get("cmd");
-    if (cmd === null || cmd === "")
-      return errorResponse("EINVAL", "proc-spawn: cmd is required", 400);
-    const args = splitNul(url.searchParams.get("args"));
-    const cwd = url.searchParams.get("cwd") ?? undefined;
-    const env = parseEnv(url.searchParams.get("env"));
-    const uidText = url.searchParams.get("uid");
-    const user = uidText === null ? undefined : Number(uidText);
+  /** 后台喂 stdin（不阻塞 `proc-spawn` 的返回；VM 事件循环在客户端等待时是空闲的）。 */
+  const feed = (entry: ProcEntry, data: Uint8Array, close: boolean): void => {
+    void (async () => {
+      try {
+        if (data.byteLength > 0) await entry.stdin.write(data);
+      } catch {
+        // 子进程可能已经退出/不读 stdin：那是进程语义，不是 spawn 失败。
+      } finally {
+        if (close) {
+          try {
+            await entry.stdin.close();
+          } catch {
+            // 已经关闭/管道断了。
+          }
+        }
+      }
+    })();
+  };
+
+  const spawn = async (
+    vm: KernelInstance,
+    params: Record<string, unknown>,
+    body: Uint8Array | undefined,
+  ): Promise<Response> => {
+    const cmd = requireString(params, "cmd");
+    const args = optionalStringArray(params, "args") ?? [];
+    const cwd = optionalString(params, "cwd");
+    const env = optionalEnv(params, "env");
+    const closeStdin = optionalBoolean(params, "closeStdin") ?? false;
     try {
       const sub = await vm.spawn(cmd, args, {
         pty: false,
         ...(cwd === undefined ? {} : { cwd }),
-        ...(Object.keys(env).length === 0 ? {} : { env }),
-        ...(user === undefined || !Number.isInteger(user) ? {} : { user }),
+        ...(env === undefined || Object.keys(env).length === 0 ? {} : { env }),
       });
-      entries.set(sub.pid, createEntry(sub, log));
+      const entry = createEntry(sub, log);
+      entries.set(sub.pid, entry);
+      const input = body === undefined ? new Uint8Array(0) : body.slice();
+      if (input.byteLength > 0 || closeStdin) feed(entry, input, closeStdin);
       return jsonResponse({ pid: sub.pid });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -213,14 +357,14 @@ export function createGuestProcessService(
     }
   };
 
-  const poll = (url: URL): Response => {
+  const poll = (params: Record<string, unknown>): Response => {
     sweep();
-    const entry = getEntry(url);
+    const entry = getEntry(params);
     if (entry === undefined) return errorResponse("ESRCH", "proc-poll: no such process", 404);
-    const out = drain(entry.stdout, entry.stdoutBytes);
+    const out = drainAll(entry.stdout, entry.stdoutBytes);
     entry.stdout = out.chunks;
     entry.stdoutBytes = out.bytes;
-    const err = drain(entry.stderr, entry.stderrBytes);
+    const err = drainAll(entry.stderr, entry.stderrBytes);
     entry.stderr = err.chunks;
     entry.stderrBytes = err.bytes;
     return jsonResponse({
@@ -236,131 +380,149 @@ export function createGuestProcessService(
     });
   };
 
-  const run = async (
-    vm: KernelInstance,
-    url: URL,
+  /**
+   * 等一条进程的"下一步"：最多 `timeoutMs`，一旦有输出/两条流关闭/出错就立刻返回。
+   *
+   * 这是同步适配层唯一的阻塞点：每次只阻塞一个短切片，**不覆盖命令的完整生命周期**；
+   * 命令可以跑任意久，调用方按切片循环，期间照样能收到 `proc-kill` 造成的退出。
+   */
+  const wait = (params: Record<string, unknown>): Promise<Response> => {
+    sweep();
+    const entry = getEntry(params);
+    if (entry === undefined)
+      return Promise.resolve(errorResponse("ESRCH", "proc-wait: no such process", 404));
+    const timeoutMs = optionalPositiveInt(
+      params,
+      "timeoutMs",
+      DEFAULT_WAIT_TIMEOUT_MS,
+      MAX_WAIT_TIMEOUT_MS,
+    );
+    const maxBytes = optionalPositiveInt(params, "maxBytes", DEFAULT_WAIT_BYTES, MAX_WAIT_BYTES);
+    return new Promise<Response>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        entry.waiters.delete(finish);
+        resolve(waitResponse(entry, maxBytes));
+      };
+      if (hasNews(entry)) {
+        finish();
+        return;
+      }
+      entry.waiters.add(finish);
+      timer = setTimeout(finish, timeoutMs);
+    });
+  };
+
+  /** `proc-wait` 的响应：带上本次可交付的输出（受 maxBytes 限制）与最后的退出状态。 */
+  const waitResponse = (entry: ProcEntry, maxBytes: number): Response => {
+    let budget = maxBytes;
+    const out = drainUpTo(entry.stdout, entry.stdoutBytes, budget);
+    entry.stdout = out.chunks;
+    entry.stdoutBytes = out.bytes;
+    budget -= out.data.byteLength;
+    const err = drainUpTo(entry.stderr, entry.stderrBytes, budget);
+    entry.stderr = err.chunks;
+    entry.stderrBytes = err.bytes;
+    return jsonResponse({
+      pid: entry.sub.pid,
+      stdout: toBase64(out.data),
+      stderr: toBase64(err.data),
+      stdoutClosed: entry.stdoutClosed,
+      stderrClosed: entry.stderrClosed,
+      exited: entry.exit !== null,
+      code: entry.exit?.code ?? null,
+      signal: entry.exit?.signal ?? null,
+      error: entry.error,
+      pending: entry.stdoutBytes > 0 || entry.stderrBytes > 0,
+    });
+  };
+
+  const writeStdin = async (
+    params: Record<string, unknown>,
     body: Uint8Array | undefined,
   ): Promise<Response> => {
-    const cmd = url.searchParams.get("cmd");
-    if (cmd === null || cmd === "")
-      return errorResponse("EINVAL", "proc-run: cmd is required", 400);
-    const args = splitNul(url.searchParams.get("args"));
-    const cwd = url.searchParams.get("cwd") ?? undefined;
-    const env = parseEnv(url.searchParams.get("env"));
-    const input = body === undefined || body.byteLength === 0 ? undefined : body;
-    const maxBufferText = url.searchParams.get("maxBuffer");
-    const maxBuffer = maxBufferText === null ? MAX_STREAM_BYTES : Number(maxBufferText);
-    const uidText = url.searchParams.get("uid");
-    const user = uidText === null ? undefined : Number(uidText);
+    const entry = getEntry(params);
+    if (entry === undefined) return errorResponse("ESRCH", "proc-stdin: no such process", 404);
     try {
-      const result: ExecResult<Uint8Array> = await vm.exec(cmd, args, {
-        encoding: "buffer",
-        maxBuffer: Number.isInteger(maxBuffer) && maxBuffer > 0 ? maxBuffer : MAX_STREAM_BYTES,
-        ...(input === undefined ? {} : { input }),
-        ...(cwd === undefined ? {} : { cwd }),
-        ...(Object.keys(env).length === 0 ? {} : { env }),
-        ...(user === undefined || !Number.isInteger(user) ? {} : { user }),
-      });
-      return jsonResponse({
-        pid: "pid" in result ? ((result as { pid?: number }).pid ?? null) : null,
-        code: result.exitCode,
-        signal: result.signal,
-        stdout: toBase64(result.stdout),
-        stderr: toBase64(result.stderr),
-      });
+      await entry.stdin.write(body ?? new Uint8Array(0));
+      return jsonResponse({ ok: true });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return errorResponse("ERUN", `proc-run failed: ${message}`, 500);
+      return errorResponse("EPIPE", error instanceof Error ? error.message : String(error), 500);
+    }
+  };
+
+  const closeStdin = async (params: Record<string, unknown>): Promise<Response> => {
+    const entry = getEntry(params);
+    if (entry === undefined) return errorResponse("ESRCH", "proc-stdin-eof: no such process", 404);
+    try {
+      await entry.stdin.close();
+      return jsonResponse({ ok: true });
+    } catch (error) {
+      return errorResponse("EPIPE", error instanceof Error ? error.message : String(error), 500);
+    }
+  };
+
+  const kill = (params: Record<string, unknown>): Response => {
+    const entry = getEntry(params);
+    if (entry === undefined) return errorResponse("ESRCH", "proc-kill: no such process", 404);
+    const signal = optionalString(params, "signal") ?? "SIGTERM";
+    try {
+      entry.sub.kill(signal);
+      return jsonResponse({ ok: true });
+    } catch (error) {
+      return errorResponse("ESRCH", error instanceof Error ? error.message : String(error), 500);
+    }
+  };
+
+  const dispatch = async (
+    vm: KernelInstance,
+    op: string,
+    params: Record<string, unknown>,
+    body: Uint8Array | undefined,
+  ): Promise<Response> => {
+    switch (op) {
+      case "proc-spawn":
+        return spawn(vm, params, body);
+      case "proc-poll":
+        return poll(params);
+      case "proc-wait":
+        return wait(params);
+      case "proc-stdin":
+        return writeStdin(params, body);
+      case "proc-stdin-eof":
+        return closeStdin(params);
+      case "proc-kill":
+        return kill(params);
+      default:
+        return errorResponse("ENOENT", `unknown proc op: ${op}`, 404);
     }
   };
 
   return {
-    async handle(vm, request) {
-      if (!request.path.startsWith("/proc-")) return undefined;
-      if (disposed) return errorResponse("ESHUTDOWN", "VM is shutting down", 503);
-      const url = new URL(`http://vm${request.path}`);
-      switch (url.pathname) {
-        case "/proc-spawn":
-          // 异步 fetch 用 POST；同步 lane（spawn 的 pid 握手）走 GET（Broker 的 bodyMethods
-          // 不含 spawn，没有请求体）。
-          return request.method === "POST" || request.method === "GET"
-            ? spawn(vm, url)
-            : textResponse("method not allowed", 405);
-        case "/proc-poll":
-          return poll(url);
-        case "/proc-run":
-          return request.method === "POST"
-            ? run(vm, url, request.body)
-            : textResponse("method not allowed", 405);
-        case "/proc-stdin":
-        case "/proc-stdin-eof":
-        case "/proc-kill": {
-          const entry = getEntry(url);
-          if (entry === undefined) return errorResponse("ESRCH", "no such process", 404);
-          if (url.pathname === "/proc-kill") {
-            const signal = url.searchParams.get("signal") ?? "SIGTERM";
-            try {
-              entry.sub.kill(signal);
-              return jsonResponse({ ok: true });
-            } catch (error) {
-              return errorResponse(
-                "ESRCH",
-                error instanceof Error ? error.message : String(error),
-                500,
-              );
-            }
-          }
-          if (url.pathname === "/proc-stdin-eof") {
-            try {
-              await entry.stdin.close();
-              return jsonResponse({ ok: true });
-            } catch (error) {
-              return errorResponse(
-                "EPIPE",
-                error instanceof Error ? error.message : String(error),
-                500,
-              );
-            }
-          }
-          try {
-            await entry.stdin.write(request.body ?? new Uint8Array(0));
-            return jsonResponse({ ok: true });
-          } catch (error) {
-            return errorResponse(
-              "EPIPE",
+    async handleWire(vm, requestFrame) {
+      const header = decodeWireHeader(requestFrame);
+      const request = decodeWireRequest(header, requestFrame.subarray(WIRE_HEADER_BYTES));
+      let response: Response;
+      if (disposed) {
+        response = errorResponse("ESHUTDOWN", "VM is shutting down", 503);
+      } else {
+        try {
+          response = await dispatch(vm, request.op, request.params, request.body);
+        } catch (error) {
+          if (error instanceof ParamError) {
+            response = errorResponse("EINVAL", error.message, 400);
+          } else {
+            response = errorResponse(
+              "EPROC",
               error instanceof Error ? error.message : String(error),
               500,
             );
           }
         }
-        default:
-          return errorResponse("ENOENT", `unknown proc endpoint: ${url.pathname}`, 404);
-      }
-    },
-    async handleWire(vm, requestFrame) {
-      const header = decodeWireHeader(requestFrame);
-      const request = decodeWireRequest(header, requestFrame.subarray(WIRE_HEADER_BYTES));
-      const query = new URLSearchParams();
-      for (const [key, value] of Object.entries(request.params)) {
-        if (value !== undefined && value !== null) query.set(key, String(value));
-      }
-      const bodyOp = request.op === "proc-run" || request.op === "proc-stdin";
-      const response = await this.handle(vm, {
-        method:
-          bodyOp || (request.body !== undefined && request.body.byteLength > 0) ? "POST" : "GET",
-        path: `/${request.op}${query.size === 0 ? "" : `?${query.toString()}`}`,
-        ...(request.body === undefined ? {} : { body: request.body }),
-      });
-      if (response === undefined) {
-        return encodeWireResponse({
-          id: request.id,
-          status: 404,
-          error: true,
-          kind: "json",
-          body: new TextEncoder().encode(
-            JSON.stringify({ code: "ENOENT", message: "unknown proc op" }),
-          ),
-        });
       }
       const body = new Uint8Array(await response.arrayBuffer());
       return encodeWireResponse({
@@ -382,6 +544,7 @@ export function createGuestProcessService(
         } catch {
           // 已经结束。
         }
+        notify(entry);
       }
       entries.clear();
     },
@@ -393,10 +556,9 @@ export function createGuestProcessService(
         } catch {
           // 已经结束。
         }
+        notify(entry);
       }
       entries.clear();
     },
   };
 }
-
-export { fromBase64 as decodeProcBase64 };

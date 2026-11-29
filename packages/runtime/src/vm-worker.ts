@@ -47,6 +47,7 @@ import {
   type PreviewFetchFrame,
   type PreviewFetchReply,
   type PreviewSocketFrame,
+  previewHeadTimeoutMs,
   type VmMetrics,
   type WorkerToMain,
 } from "./protocol.ts";
@@ -284,18 +285,6 @@ async function prepareDataHome(): Promise<void> {
   }
 }
 
-/**
- * 准备 capability server 的根目录。
- *
- * 浏览器侧的操作最终以 guest 里的普通用户（1000）执行；目录必须属于它，否则第一次
- * 写入会在 guest 里拿到 EACCES，而不是在 Worker 侧得到可解释的错误。
- */
-async function prepareCapabilityWorkspace(): Promise<void> {
-  await sh("mkdir -p /workspace && chown 1000:1000 /workspace", {
-    user: "root",
-  });
-}
-
 // guest 命令 `node`（guest → runtime-host 子 Worker）。
 //
 // 这里只做三件事：Node CLI 解析（-v 本地快路径、未知 flag 退出 9）、进程表与并发上限、
@@ -321,9 +310,16 @@ const GUEST_COMMAND_START_TIMEOUT_MS = 30_000;
  * MessagePort 没有 close 事件：DSH Worker 整个死掉时 VM 只看到一个永远安静的端口，仍在跑的
  * guest `node` 进程会永久挂着（等待 start-ok/exit 帧）。30 s 足够长到不会误杀启动期的大同步
  * 调用，又足够短到孤儿不是永久。
+ *
+ * **超时不能直接 kill**：移动端把页面挂到后台时会把所有 Worker 一起挂起（iOS 尤其明显），
+ * 回到前台时 VM 的 interval 先恢复，看到的"沉默时长"是整段后台时间——直接把 DSH 判死就是
+ * `DSH child process exited (code=null signal=SIGKILL)`。所以沉默超限后先补一针探测，再给
+ * 一个宽限；探测有 pong 就整体重置（后台挂起），仍然没有才按真失联处理。
  */
 const GUEST_COMMAND_HEARTBEAT_INTERVAL_MS = 5_000;
 const GUEST_COMMAND_HEARTBEAT_TIMEOUT_MS = 30_000;
+/** 探测发出后等 pong 的宽限；要覆盖整页解冻后宿主 Worker 的恢复调度。 */
+const GUEST_COMMAND_HEARTBEAT_PROBE_GRACE_MS = 15_000;
 /** 读 guest `/proc/<pid>/stat` 的上限：只为填 ppid/pgid，不能拖慢命令启动。 */
 const GUEST_PROC_STAT_TIMEOUT_MS = 2_000;
 
@@ -360,7 +356,16 @@ let nextOpenPathId = 1;
 const openPathWaiters = new Map<number, (answer: { ok: boolean; error?: string }) => void>();
 /** 最近一次心跳 pong 的到达时刻（`Date.now()`）；心跳只在有活进程时开。 */
 let lastHeartbeatPongAt = 0;
+/**
+ * 沉默超限后补发的那针探测的发出时刻（0 = 没有待决探测）。
+ *
+ * 只用 `lastHeartbeatPongAt` 一个时间戳判断"挂起"和"真死"是分不开的：两者都表现为
+ * 一大段沉默。多这一层状态后，恢复顺序（VM 先跑、宿主 Worker 稍后）不再影响结论。
+ */
+let heartbeatProbeSentAt = 0;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+/** 页面已隐藏：暂停 cmd 心跳（整页冻结时宿主 Worker 也停摆，不能按沉默判死）。 */
+let pageHidden = false;
 
 /** 往 DSH 侧发一帧；端口没了就只记日志（guest 已经拿到 127/1 的真实原因）。 */
 const postGuestCommand = (frame: GuestCommandFrame): void => {
@@ -378,6 +383,7 @@ const postGuestCommand = (frame: GuestCommandFrame): void => {
 function startCommandHeartbeat(): void {
   if (heartbeatTimer !== null) return;
   lastHeartbeatPongAt = Date.now();
+  heartbeatProbeSentAt = 0;
   log(
     "[cmd] heartbeat started (live node processes; ping every 5 s, 30 s without pong = DSH Worker lost)",
   );
@@ -386,11 +392,16 @@ function startCommandHeartbeat(): void {
       stopCommandHeartbeat();
       return;
     }
-    const silence = Date.now() - lastHeartbeatPongAt;
-    if (silence > GUEST_COMMAND_HEARTBEAT_TIMEOUT_MS) {
+    // 页面隐藏时暂停；回到前台由 `setPageVisibility(false)` 重置并补一针。
+    if (pageHidden) return;
+    const now = Date.now();
+    if (heartbeatProbeSentAt !== 0) {
+      // 已经补发过探测：宽限期内只等 pong。整页解冻时 VM 的 interval 往往比宿主 Worker
+      // 先跑，这里必须给对端一个真正被调度的机会，不能拿挂起时长直接判死。
+      if (now - heartbeatProbeSentAt < GUEST_COMMAND_HEARTBEAT_PROBE_GRACE_MS) return;
       log(
-        `[cmd] heartbeat timed out: no pong for ${String(Math.round(silence / 1000))} s ` +
-          `(DSH Worker may be gone); cancelling all ${String(guestNodeProcs.size)} guest node processes`,
+        `[cmd] heartbeat timed out: no pong for ${String(Math.round((now - lastHeartbeatPongAt) / 1000))} s ` +
+          `after probing (DSH Worker may be gone); cancelling all ${String(guestNodeProcs.size)} guest node processes`,
       );
       for (const proc of [...guestNodeProcs.values()]) {
         // 心跳失败 = runtime-host 已不可达：只能按"立刻收掉"处理，并给 guest 一句真话。
@@ -403,13 +414,23 @@ function startCommandHeartbeat(): void {
         });
         void writeGuestStream(
           proc.ctx.stderr,
-          `node: runtime-host unreachable (no heartbeat reply for ${String(Math.round(silence / 1000))} s); child process terminated\n`,
+          `node: runtime-host unreachable (no heartbeat reply for ${String(Math.round((now - lastHeartbeatPongAt) / 1000))} s); child process terminated\n`,
         ).then(() => finishGuestProc(proc, 1));
       }
       stopCommandHeartbeat();
       return;
     }
-    postGuestCommand({ v: 1, kind: "cmd", op: "ping", id: 0, at: Date.now() });
+    const silence = now - lastHeartbeatPongAt;
+    if (silence > GUEST_COMMAND_HEARTBEAT_TIMEOUT_MS) {
+      heartbeatProbeSentAt = now;
+      log(
+        `[cmd] heartbeat silent for ${String(Math.round(silence / 1000))} s ` +
+          `(the page or the DSH Worker may be suspended); probing before cancelling ${String(guestNodeProcs.size)} guest node process(es)`,
+      );
+      postGuestCommand({ v: 1, kind: "cmd", op: "ping", id: 0, at: now });
+      return;
+    }
+    postGuestCommand({ v: 1, kind: "cmd", op: "ping", id: 0, at: now });
   }, GUEST_COMMAND_HEARTBEAT_INTERVAL_MS);
 }
 
@@ -417,6 +438,28 @@ function stopCommandHeartbeat(): void {
   if (heartbeatTimer === null) return;
   clearInterval(heartbeatTimer);
   heartbeatTimer = null;
+  heartbeatProbeSentAt = 0;
+}
+
+/**
+ * 页面可见性变化：隐藏时暂停 cmd 心跳，恢复时重新计时并立刻探测一针。
+ *
+ * 隐藏期间整页可能被冻结，宿主 Worker 也停摆；继续按沉默判死会把仍然活着的 DSH 进程
+ * cancel 掉。若隐藏期间 DSH Worker 真的死了，恢复后的 probe 仍会按正常超时发现。
+ */
+function setPageVisibility(hidden: boolean): void {
+  if (pageHidden === hidden) return;
+  pageHidden = hidden;
+  if (hidden) {
+    log("[cmd] page hidden; pausing the runtime-host heartbeat");
+    return;
+  }
+  log("[cmd] page visible; resuming the runtime-host heartbeat");
+  lastHeartbeatPongAt = Date.now();
+  heartbeatProbeSentAt = 0;
+  if (commandChannel === null || guestNodeProcs.size === 0) return;
+  if (heartbeatTimer === null) startCommandHeartbeat();
+  else postGuestCommand({ v: 1, kind: "cmd", op: "ping", id: 0, at: Date.now() });
 }
 
 /** posix 路径归一（guest 里没有 path 模块；只处理 `.`/`..`/重复斜杠）。 */
@@ -692,6 +735,8 @@ function handleGuestCommandReply(frame: GuestCommandReply): void {
   // 心跳回执不绑进程（id=0）：先于进程表查找处理，否则会被当成"迟到帧"丢掉。
   if (frame.op === "pong") {
     lastHeartbeatPongAt = Date.now();
+    // 探测有回执：整段沉默来自页面/Worker 挂起，不是失联。
+    heartbeatProbeSentAt = 0;
     return;
   }
   const proc = guestNodeProcs.get(frame.id);
@@ -843,6 +888,7 @@ function attachCommandPort(port: MessagePort): void {
   commandChannel = port;
   // 新端口从"现在"重新计时，别拿上一个端口的过期 pong 判死新端口。
   lastHeartbeatPongAt = Date.now();
+  heartbeatProbeSentAt = 0;
   port.onmessage = (event: MessageEvent<unknown>): void => handleCommandMessage(event.data);
   log("[cmd] guest command port connected (VM↔DSH direct; the page does not relay data)");
 }
@@ -1993,8 +2039,6 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   // 没有页面投递资产（探针/单测）时补一次 index.json：`node -v` 仍能如实回答。
   if (nodeVersion === null) nodeVersion = await fetchNodeVersionFallback();
 
-  progress("准备 workspace");
-  await prepareCapabilityWorkspace();
   // root 阶段补 node 的绝对路径软链（boot.sh 以 uid 1000 建不了 /usr/bin、/usr/local/bin）。
   await prepareNodeCommandLinks();
 
@@ -2535,13 +2579,20 @@ const PREVIEW_CHUNK_WINDOW = 4;
  * **别把它当"SSE 心跳超时"用**：数据流安静多久都没关系（连接被借出时不在空闲计时器上，
  * 见 `GuestConnectionPool`），这里只数"页面还活着"的证据。
  *
- * 5 min 而不是 45 s：页面在后台标签里会被节流，Chrome 的 intensive throttling 把 15 s 的
- * `setInterval` 压到 **1 分钟一次**（隐藏 >5 min 之后），45 s 会误杀仍然活着、只是被节流的
- * 长流。反过来也不能无限等——页面被丢弃后就永远没有下一拍了，这条看门狗是最后一道兜底，
- * 它慢一点只意味着"泄漏的槽位多占几分钟"，而不影响正确性；而页面真被冻结时整条流本来就会
- * 停在窗口上（页面不消费 → 不回 `more`），晚收掉不会丢任何还活着的数据。
+ * 5 min 而不是原来的 30 min：页面在 `visibilitychange` 里显式发 `visibility(hidden)`，
+ * VM 暂停看门狗，所以"切后台超过 5 min"不再误杀 DSH 的 `remote.mux`。页面 `pagehide` 又会
+ * 显式 `dispose()` 所有在途连接（fetch 发 cancel、WebSocket 发 close），整页崩溃则连同 VM
+ * Worker 一起消失；这条看门狗真正兜底的只是"单个预览端口被 SW/iframe 悄悄放弃"。
+ * 即使 visibility 帧因极端调度丢失，页面回前台后的 probe 也会发现连接已断并触发恢复。
  */
-const PREVIEW_PEER_TIMEOUT_MS = 300_000;
+const PREVIEW_PEER_TIMEOUT_MS = 5 * 60_000;
+/**
+ * 页面隐藏后看门狗最多暂停多久（兜底）。
+ *
+ * 正常隐藏期间不应因为页面被冻结而收掉连接；整页关闭/崩溃会连 VM Worker 一起消失，
+ * 所以这里只防"页面永远不回来但 VM 还活着"的极端情况。
+ */
+const PREVIEW_HIDDEN_MAX_MS = 8 * 60 * 60_000;
 /** 检查页面心跳的间隔。 */
 const PREVIEW_PEER_CHECK_MS = 15_000;
 
@@ -2563,6 +2614,9 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
   let wake: (() => void) | null = null;
   /** 最后一次收到页面帧的时间（心跳看门狗用）。 */
   let lastPeerFrameAt = Date.now();
+  /** 页面已隐藏：暂停消费者看门狗（整页冻结时心跳发不出来）。 */
+  let peerHidden = false;
+  let hiddenSince = 0;
   const wakeUp = (): void => {
     const next = wake;
     wake = null;
@@ -2584,11 +2638,21 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
       abortNow(`cannot post to the page (${errorText(error)})`);
     }
   };
-
+  // 心跳是页面发起的请求/响应：页面 `ping`，这里回 `pong`。VM 不再自己起定时器。
   channel.onmessage = (event: MessageEvent<PreviewFetchReply>): void => {
     const reply = event.data;
     // 任何帧都算"页面还活着"（`ping` 的唯一作用就是它）。
     lastPeerFrameAt = Date.now();
+    if (reply?.t === "visibility") {
+      peerHidden = reply.hidden;
+      hiddenSince = reply.hidden ? Date.now() : 0;
+      return;
+    }
+    if (reply?.t === "ping") {
+      // 页面 probe：立刻回一帧带"现在"的心跳，证明 VM 还活着（而不是队列里的旧拍子）。
+      if (!cancelled) send({ t: "pong", at: Date.now() });
+      return;
+    }
     if (reply?.t === "more") {
       inFlight = Math.max(0, inFlight - 1);
       wakeUp();
@@ -2603,6 +2667,14 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
 
   const peerWatchdog = setInterval(() => {
     if (cancelled) return;
+    if (peerHidden) {
+      if (Date.now() - hiddenSince > PREVIEW_HIDDEN_MAX_MS) {
+        abortNow(
+          `page stayed hidden for ${String(Math.round((Date.now() - hiddenSince) / 1000))} s`,
+        );
+      }
+      return;
+    }
     const silentMs = Date.now() - lastPeerFrameAt;
     if (silentMs <= PREVIEW_PEER_TIMEOUT_MS) return;
     abortNow(`no frame from the page for ${String(Math.round(silentMs))} ms (consumer is gone)`);
@@ -2623,7 +2695,7 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
         headers: requestHeaders,
         ...(body === undefined || body.byteLength === 0 ? {} : { body: new Uint8Array(body) }),
         signal: controller.signal,
-        timeoutMs: 180_000,
+        timeoutMs: previewHeadTimeoutMs(method, path),
         // 预览不是 capability，重试只对幂等/未写出有意义；交给 guestFetch 的默认策略。
       });
       if (cancelled) return;
@@ -2736,12 +2808,24 @@ function handlePreviewConnect(message: Extract<MainToWorker, { type: "preview-co
     /**
      * 页面消失的兜底：它每 15 s 打一拍 `ping`（页面是唯一消费者，没有别的通道告诉我们它
      * 还在）。收不到就按"消费者已消失"收掉 —— 否则 guest 里那条 TCP 连接会跟着一个没人读
-     * 的 WebSocket 一直挂着，capd 那边的 splice 线程也不会退出。阈值同样是 5 min，理由见
-     * `PREVIEW_PEER_TIMEOUT_MS`（后台标签页的定时器会被节流到 1 分钟一次）。
+     * 的 WebSocket 一直挂着，capd 那边的 splice 线程也不会退出。阈值见
+     * `PREVIEW_PEER_TIMEOUT_MS`；页面在 `visibilitychange` 里发 `visibility(hidden)` 时暂停。
      */
     let lastPeerFrameAt = Date.now();
+    let peerHidden = false;
+    let hiddenSince = 0;
     const peerWatchdog = setInterval(() => {
       if (closed) return;
+      if (peerHidden) {
+        if (Date.now() - hiddenSince > PREVIEW_HIDDEN_MAX_MS) {
+          log(
+            `[proxy] ws to guest port ${String(port)} closed: page stayed hidden for ` +
+              `${String(Math.round((Date.now() - hiddenSince) / 1000))} s`,
+          );
+          finish();
+        }
+        return;
+      }
       const silentMs = Date.now() - lastPeerFrameAt;
       if (silentMs <= PREVIEW_PEER_TIMEOUT_MS) return;
       log(
@@ -2750,10 +2834,29 @@ function handlePreviewConnect(message: Extract<MainToWorker, { type: "preview-co
       );
       finish();
     }, PREVIEW_PEER_CHECK_MS);
+    // 心跳是页面发起的请求/响应：页面 `ping`，这里回 `pong`。VM 不再自己起定时器。
+    const sendPong = (): void => {
+      if (closed) return;
+      try {
+        channel.postMessage({ t: "pong", at: Date.now() } satisfies PreviewSocketFrame);
+      } catch {
+        finish();
+      }
+    };
     channel.onmessage = (event: MessageEvent<PreviewSocketFrame>): void => {
       const frame = event.data;
       // 任何帧都算"页面还活着"（`ping` 的唯一作用就是它）。
       lastPeerFrameAt = Date.now();
+      if (frame?.t === "visibility") {
+        peerHidden = frame.hidden;
+        hiddenSince = frame.hidden ? Date.now() : 0;
+        return;
+      }
+      if (frame?.t === "ping") {
+        // 页面 probe：立刻回一帧带"现在"的心跳，证明 VM 还活着。
+        sendPong();
+        return;
+      }
       if (frame?.t === "data") {
         void writer.write(new Uint8Array(frame.data)).catch(finish);
         return;
@@ -2877,6 +2980,10 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
     const waiter = openPathWaiters.get(msg.id);
     openPathWaiters.delete(msg.id);
     waiter?.(msg.ok ? { ok: true } : { ok: false, error: msg.error ?? "the page gave no reason" });
+    return;
+  }
+  if (msg.type === "visibility") {
+    setPageVisibility(msg.hidden);
     return;
   }
   if (msg.type === "start") {

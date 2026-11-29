@@ -128,14 +128,26 @@ test("spawnSync 返回 status/stdout/stderr", () => {
   assert.equal(new TextDecoder().decode(result.stderr), "err");
 });
 
-test('spawnSync stdio: "inherit"：写到父进程 stdout/stderr，返回值里是 null', () => {
+test('spawnSync stdio: "inherit"：命令还在跑时逐片写到父进程 stdout/stderr，返回值里是 null', () => {
   // pnpm 的 pass-through 用 `cross-spawn.sync("npm", argv, { stdio: "inherit" })`；
   // 不转发的话 `pnpm view` 会"跑成功但一个字符都不输出"。
-  const { host } = fakeHost([
-    { code: 0, stdout: encoder.encode("npm-out"), stderr: encoder.encode("npm-err") },
-  ]);
-  const { api } = createProcessShim({ require: nodeRequire, host });
+  const calls = [];
+  let forwardedDuringRun = false;
   const captured = { out: [], err: [] };
+  const host = {
+    async run() {
+      throw new Error("unexpected run");
+    },
+    runSync(spec, options) {
+      calls.push({ spec, options });
+      // 关键：转发必须发生在 runSync **返回之前**（命令还在跑），不是收完再一次性转发。
+      options.onData?.("stdout", encoder.encode("npm-out"));
+      options.onData?.("stderr", encoder.encode("npm-err"));
+      forwardedDuringRun = captured.out.length === 1 && captured.err.length === 1;
+      return { code: 0, stdout: new Uint8Array(0), stderr: new Uint8Array(0) };
+    },
+  };
+  const { api } = createProcessShim({ require: nodeRequire, host });
   const savedOut = process.stdout.write;
   const savedErr = process.stderr.write;
   process.stdout.write = (chunk) => {
@@ -152,6 +164,9 @@ test('spawnSync stdio: "inherit"：写到父进程 stdout/stderr，返回值里�
     assert.equal(result.stdout, null, "inherit 的流没有 Buffer（Node 语义）");
     assert.equal(new TextDecoder().decode(captured.out[0]), "npm-out");
     assert.equal(new TextDecoder().decode(captured.err[0]), "npm-err");
+    assert.equal(forwardedDuringRun, true, "输出必须在命令运行期间转发，不是收完再发");
+    // inherit 不缓冲，所以这两路也不该算进 maxBuffer。
+    assert.deepEqual(calls[0].options.capture, { stdout: false, stderr: false });
   } finally {
     process.stdout.write = savedOut;
     process.stderr.write = savedErr;

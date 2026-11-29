@@ -75,13 +75,31 @@ export interface DshCapabilityClientOptions {
   readonly realm?: number;
 }
 
+/** 单次同步调用的覆盖项。 */
+export interface DshCapabilitySyncOptions {
+  /**
+   * 这次调用的等待上限（毫秒，缺省 30 s）。
+   *
+   * 只应该用来覆盖**传输层**的兜底；不要用它表达"命令允许跑多久"——命令期限属于命令自己
+   * （`proc-kill` / `child_process` 的 `timeout`）。
+   */
+  readonly timeoutMs?: number;
+}
+
 export interface DshCapabilityClient {
   /** 异步 capability：二进制帧请求（op + JSON params + body），返回 Fetch 形状的响应。 */
   request(op: string, params?: Record<string, unknown>, body?: Uint8Array): Promise<Response>;
+  /**
+   * 同步 capability（阻塞当前 Worker 线程）。
+   *
+   * `options.timeoutMs` 只是单次往返的传输兜底（缺省 30 s）；需要长时间运行的命令不应该
+   * 用一次调用等完（`proc-wait` 切片循环才是同步子进程的适配方式）。
+   */
   sync(
     method: string,
     params?: Record<string, unknown>,
     body?: Uint8Array,
+    options?: DshCapabilitySyncOptions,
   ): { value: unknown; body: Uint8Array };
   /** 同步 lane 单次能带的 body 上限（字节）：fs 宿主按它把大 write 分片。 */
   readonly syncBodyLimit: number;
@@ -260,10 +278,14 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
     method,
     params = {},
     requestBody = new Uint8Array(),
+    syncOptions: DshCapabilitySyncOptions = {},
   ) => {
     requirePort();
     if (control === null || data === null)
       throw new Error("capability sync lane is not initialized");
+    // 期限是**传输层**的（30 s 兜底，调用方可覆盖）：没有任何 op 允许一次调用等完
+    // 整个命令生命周期；`spawnSync` 由客户端适配层用 `proc-wait` 切片循环实现。
+    const deadlineMs = syncOptions.timeoutMs ?? timeoutMs;
     // 同步 lane 也发 wire 帧：客户端自己编码（realm/op/params/body 都在帧里），
     // Broker 只做转发；响应帧原样回填后由客户端解码（与异步 lane 同一套语义）。
     const id = nextSyncId++;
@@ -290,7 +312,7 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
     Atomics.store(control, 0, 1);
     Atomics.notify(control, 0);
 
-    const deadline = performance.now() + timeoutMs;
+    const deadline = performance.now() + deadlineMs;
     for (;;) {
       const remaining = deadline - performance.now();
       if (remaining <= 0) {

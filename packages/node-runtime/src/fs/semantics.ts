@@ -18,6 +18,7 @@ export interface CapabilitySyncTransport {
     method: string,
     params?: Record<string, unknown>,
     body?: Uint8Array,
+    options?: { readonly timeoutMs?: number },
   ): { value: unknown; body: Uint8Array };
   /** 异步 capability：二进制帧请求（op + 标量 params + body），返回 Fetch 形状响应。 */
   request(op: string, params?: Record<string, unknown>, body?: Uint8Array): Promise<Response>;

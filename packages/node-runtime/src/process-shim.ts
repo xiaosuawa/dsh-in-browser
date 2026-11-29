@@ -1,8 +1,15 @@
 /**
  * 浏览器里的 `node:child_process`：`spawn` 走 VM 的流式进程通道（真 guest pid、实时
- * stdout/stderr、真 stdin/kill）；`exec/execFile` 在它之上收集输出；`execSync` 走同步 `proc-run`。
+ * stdout/stderr、真 stdin/kill）；`exec/execFile` 在它之上收集输出；`execSync` 走
+ * `proc-spawn` + `proc-wait` 的同步适配（不阻塞一次完整生命周期）。
  */
-import type { ExecResult, ExecSpec, ProcessHost, StreamingProcess } from "./process-capd.ts";
+import type {
+  ExecResult,
+  ExecSpec,
+  ProcessHost,
+  RunSyncOptions,
+  StreamingProcess,
+} from "./process-capd.ts";
 import type { ActivityTracker } from "./activity.ts";
 import { concatBytes, utf8Decode, utf8Encode } from "./bytes.ts";
 
@@ -20,6 +27,8 @@ interface SpawnOptions {
   readonly timeout?: number;
   readonly input?: string | Uint8Array;
   readonly encoding?: string | null;
+  /** `execSync`/`spawnSync` 单条流的上限（Node 默认 1 MiB；同步 lane 还会再夹一次）。 */
+  readonly maxBuffer?: number;
   /** `inherit` / `pipe` / `ignore`，或三元素数组（Node 的 `child_process` 语义）。 */
   readonly stdio?: string | readonly (string | null | undefined)[];
 }
@@ -80,6 +89,7 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
       ...(options_.cwd === undefined ? {} : { cwd: options_.cwd }),
       env: combinedEnv(options_.env),
       ...(options_.timeout === undefined ? {} : { timeoutMs: options_.timeout }),
+      ...(options_.maxBuffer === undefined ? {} : { maxBuffer: options_.maxBuffer }),
       ...(options_.input === undefined ? {} : { input: toBytes(options_.input) }),
     };
   };
@@ -163,6 +173,8 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
     #activityRelease: (() => void) | null = null;
     #streaming: StreamingProcess | null = null;
     #settled = false;
+    /** `child_process` 的 `timeout`：到点向 guest 进程发 SIGTERM（Node 的 killSignal 缺省值）。 */
+    #timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
     constructor(spec: ExecSpec, stdio: SpawnOptions["stdio"]) {
       super();
@@ -214,6 +226,7 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
           const stream = host.spawn(spec);
           this.#streaming = stream;
           this.pid = stream.pid;
+          this.#armTimeout();
           stream.onData((kind, chunk) => {
             this.#emitData(kind, chunk);
           });
@@ -236,6 +249,7 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
         }
       }
       queueMicrotask(() => this.emit("spawn"));
+      this.#armTimeout();
       void host
         .run(spec)
         .then((result) => this.#finish(result))
@@ -245,9 +259,29 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
         });
     }
 
+    /**
+     * `child_process` 的 `timeout`：进程真正建起来之后才开始计时（Node 语义），
+     * 到点发 killSignal（缺省 SIGTERM）。
+     */
+    #armTimeout(): void {
+      if (this.#spec.timeoutMs === undefined || this.#spec.timeoutMs <= 0) return;
+      this.#timeoutTimer = setTimeout(() => {
+        this.#timeoutTimer = undefined;
+        this.killed = true;
+        this.#streaming?.kill("SIGTERM");
+      }, this.#spec.timeoutMs);
+    }
+
+    #clearTimeout(): void {
+      if (this.#timeoutTimer === undefined) return;
+      clearTimeout(this.#timeoutTimer);
+      this.#timeoutTimer = undefined;
+    }
+
     #finishStream(result: { code: number | null; signal: string | null; error?: string }): void {
       if (this.#settled) return;
       this.#settled = true;
+      this.#clearTimeout();
       this.#activityRelease?.();
       this.#activityRelease = null;
       this.exitCode = result.code;
@@ -264,6 +298,7 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
     #finish(result: ExecResult): void {
       if (this.#settled) return;
       this.#settled = true;
+      this.#clearTimeout();
       this.#activityRelease?.();
       this.#activityRelease = null;
       if (this.stdout !== null) this.stdout.end(result.stdout);
@@ -271,8 +306,9 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
       if (this.stderr !== null) this.stderr.end(result.stderr);
       else this.#stderrSink?.write(result.stderr);
       this.exitCode = result.code;
-      this.emit("exit", result.code, null);
-      this.emit("close", result.code, null);
+      this.signalCode = result.signal ?? null;
+      this.emit("exit", result.code, result.signal ?? null);
+      this.emit("close", result.code, result.signal ?? null);
     }
 
     kill(signal = "SIGTERM"): boolean {
@@ -405,16 +441,77 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
     return child;
   };
 
-  const runSyncOrThrow = (spec: ExecSpec): ExecResult => host.runSync(spec);
+  /** `options.stdio` 里某个 fd 的模式（字符串 / 三元素数组；缺省 pipe）。 */
+  const stdioMode = (options: SpawnOptions, fd: 1 | 2): string => {
+    const stdio = options.stdio;
+    if (typeof stdio === "string") return stdio;
+    if (Array.isArray(stdio)) {
+      const item = stdio[fd];
+      return typeof item === "string" ? item : "pipe";
+    }
+    return "pipe";
+  };
+
+  /** `inherit`/`ignore` 在 Node 里都不产生可读的 Buffer。 */
+  const isInherited = (mode: string): boolean => mode === "inherit" || mode === "ignore";
+
+  /**
+   * 把一片输出写到**父进程的** stdout/stderr。
+   *
+   * 宿主里全局 `process` 就是当前运行时的 process 假面（installGlobals 装上去的）；
+   * 探针/单测里是 Node 自己的 process —— 两种都符合 `stdio: "inherit"` 的语义。
+   */
+  const forwardToParent = (mode: string, fd: 1 | 2, bytes: Uint8Array): void => {
+    if (mode !== "inherit" || bytes.byteLength === 0) return;
+    const globalProcess = (
+      globalThis as {
+        process?: {
+          stdout?: { write?: (chunk: Uint8Array) => unknown };
+          stderr?: { write?: (chunk: Uint8Array) => unknown };
+        };
+      }
+    ).process;
+    const sink = fd === 1 ? globalProcess?.stdout : globalProcess?.stderr;
+    sink?.write?.(bytes);
+  };
+
+  const runSyncOrThrow = (spec: ExecSpec, options?: RunSyncOptions): ExecResult =>
+    host.runSync(spec, options);
+
+  /**
+   * `child_process` 的 stdio 选项 → 同步适配的"边跑边转发 / 收集"策略。
+   *
+   * `inherit` 在 Node 里是直接把子进程的 fd 接到父进程：输出实时出现、没有 `maxBuffer`。
+   * 我们没有 fd 可以交出去，但可以让 VM 的 `proc-wait` 每返回一片就 `forwardToParent` 一片，
+   * 并且不把这一路算进 `maxBuffer`（`capture: false`）。
+   */
+  const syncRunOptions = (options: SpawnOptions): RunSyncOptions => {
+    const stdoutMode = stdioMode(options, 1);
+    const stderrMode = stdioMode(options, 2);
+    const capture = {
+      stdout: !isInherited(stdoutMode),
+      stderr: !isInherited(stderrMode),
+    };
+    if (stdoutMode !== "inherit" && stderrMode !== "inherit") return { capture };
+    return {
+      capture,
+      onData: (stream, chunk) => {
+        const mode = stream === "stdout" ? stdoutMode : stderrMode;
+        forwardToParent(mode, stream === "stdout" ? 1 : 2, chunk);
+      },
+    };
+  };
 
   const execSync = (command: string, options_?: SpawnOptions): Uint8Array | string => {
     const options = options_ ?? {};
     const result = runSyncOrThrow(
       buildSpec(command, [], { ...options, shell: options.shell ?? true }),
+      syncRunOptions(options),
     );
     if (result.code !== 0) {
       throw Object.assign(new Error(`Command failed: ${command}\n${toText(result.stderr)}`), {
         status: result.code,
+        signal: result.signal ?? null,
         stdout: result.stdout,
         stderr: result.stderr,
       });
@@ -427,10 +524,12 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
     const options = (typeof options_ === "function" ? {} : normalized.options) as SpawnOptions;
     const result = runSyncOrThrow(
       buildSpec(file, normalized.args, { ...options, shell: options.shell ?? false }),
+      syncRunOptions(options),
     );
     if (result.code !== 0) {
       throw Object.assign(new Error(`Command failed: ${file}\n${toText(result.stderr)}`), {
         status: result.code,
+        signal: result.signal ?? null,
         stdout: result.stdout,
         stderr: result.stderr,
       });
@@ -445,51 +544,28 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
   ): Record<string, unknown> => {
     const normalized = normalizeArgs(args, options_);
     const options = (typeof options_ === "function" ? {} : normalized.options) as SpawnOptions;
-    // `stdio: "inherit"`：子进程的输出必须写到**父进程的** stdout/stderr，并且返回值里
-    // 对应的流是 null（Node 语义：没有 pipe 就没有 Buffer）。
-    // 不处理的话 `cross-spawn.sync("npm", …, { stdio: "inherit" })`（pnpm 的 pass-through）
-    // 会"跑成功但一个字符都不输出"——插件安装的第一步 `pnpm view` 看不到任何结果。
-    const stdioMode = (fd: 1 | 2): string => {
-      const stdio = options.stdio;
-      if (typeof stdio === "string") return stdio;
-      if (Array.isArray(stdio)) {
-        const item = stdio[fd];
-        return typeof item === "string" ? item : "pipe";
-      }
-      return "pipe";
-    };
-    const stdoutMode = stdioMode(1);
-    const stderrMode = stdioMode(2);
-    const forward = (mode: string, fd: 1 | 2, bytes: Uint8Array): void => {
-      if (mode !== "inherit" || bytes.byteLength === 0) return;
-      // 宿主里全局 `process` 就是当前运行时的 process 假面（installGlobals 装上去的）；
-      // 探针/单测里是 Node 自己的 process —— 两种都符合 `stdio: "inherit"` 的语义。
-      const globalProcess = (
-        globalThis as {
-          process?: {
-            stdout?: { write?: (chunk: Uint8Array) => unknown };
-            stderr?: { write?: (chunk: Uint8Array) => unknown };
-          };
-        }
-      ).process;
-      const sink = fd === 1 ? globalProcess?.stdout : globalProcess?.stderr;
-      sink?.write?.(bytes);
-    };
+    // `stdio: "inherit"`：子进程的输出必须写到**父进程的** stdout/stderr（由
+    // `syncRunOptions` 的 `onData` 在命令还在跑时逐片转发），返回值里对应的流是 null
+    // （Node 语义：没有 pipe 就没有 Buffer）。不处理的话
+    // `cross-spawn.sync("npm", …, { stdio: "inherit" })`（pnpm 的 pass-through）会"跑成功
+    // 但一个字符都不输出"——插件安装的第一步 `pnpm view` 看不到任何结果。
+    const stdoutMode = stdioMode(options, 1);
+    const stderrMode = stdioMode(options, 2);
     try {
-      const result = runSyncOrThrow(buildSpec(command, normalized.args, options));
-      forward(stdoutMode, 1, result.stdout);
-      forward(stderrMode, 2, result.stderr);
-      const inherited = (mode: string): boolean => mode === "inherit" || mode === "ignore";
+      const result = runSyncOrThrow(
+        buildSpec(command, normalized.args, options),
+        syncRunOptions(options),
+      );
       return {
         pid: nextPid++,
         status: result.code,
-        signal: null,
-        stdout: inherited(stdoutMode) ? null : result.stdout,
-        stderr: inherited(stderrMode) ? null : result.stderr,
+        signal: result.signal ?? null,
+        stdout: isInherited(stdoutMode) ? null : result.stdout,
+        stderr: isInherited(stderrMode) ? null : result.stderr,
         output: [
           null,
-          inherited(stdoutMode) ? null : result.stdout,
-          inherited(stderrMode) ? null : result.stderr,
+          isInherited(stdoutMode) ? null : result.stdout,
+          isInherited(stderrMode) ? null : result.stderr,
         ],
       };
     } catch (error) {

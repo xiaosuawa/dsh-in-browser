@@ -46,7 +46,6 @@ const PHASES: readonly string[] = [
   "准备数据盘",
   "启动内核",
   "挂载 /opt/dsh",
-  "准备 workspace",
   "挂载数据盘",
   "等待环境就绪",
   "启动 DSH",
@@ -64,7 +63,6 @@ const PHASE_HINTS: Readonly<Record<string, string>> = {
   启动内核: "正在启动内核…",
   挂载数据盘: "正在挂载数据盘…",
   "挂载 /opt/dsh": "正在挂载 DeepSeek Harness 镜像…",
-  "准备 workspace": "正在准备工作区…",
   等待环境就绪: "等待文件与进程服务就绪…",
   "启动 DSH": "正在启动 DeepSeek Harness…",
   连接主机: "正在连接另一个标签页里的主机…",
@@ -97,6 +95,16 @@ const MAX_WISP_SERVERS = 8;
 
 /** 单主标签的锁名：只有拿到它的页面能写持久数据盘。 */
 const DATA_DISK_LOCK = "dshweb-data-disk-owner";
+
+/**
+ * 预览 iframe 的 tab 标识在 `sessionStorage` 里的键。
+ *
+ * 不能写 `iframe.contentWindow.name`：该属性只有同源时才可赋值，预览页一旦导航过外部
+ * origin 就会抛 `Blocked a frame ... accessing a cross-origin frame`，把整个启动流程
+ * 带进失败页。`sessionStorage` 按"标签页 + 源"隔离，同源 iframe 与顶层页面共享同一份，
+ * 正好是 `/proxy-ws.js` 需要的隔离粒度；shim 在文档开头同步读取。
+ */
+const PREVIEW_TAB_STORAGE_KEY = "dshweb-preview-tab";
 
 /**
  * 数据盘名与格式版本。
@@ -1396,6 +1404,24 @@ function createGuestFetch(
   };
 }
 
+/**
+ * 给预览 iframe 标记本标签页的 tab id。
+ *
+ * 只写 DOM 属性与同源 `sessionStorage`，**不碰** `frame.contentWindow`：iframe 当前文档
+ * 可能已经是外部 origin（预览页跳转/登录），跨源属性赋值会抛异常并打断启动。
+ */
+function setPreviewTabId(frame: HTMLIFrameElement, tabId: string): void {
+  // `name` 属性仍保留：它对新创建的浏览上下文是有效名字，也方便人工排查。
+  frame.name = tabId;
+  try {
+    sessionStorage.setItem(PREVIEW_TAB_STORAGE_KEY, tabId);
+  } catch (error) {
+    // 隐私模式/存储被禁用时 shim 拿不到 tab；此时退化为"接收所有 WS 消息"，
+    // 单标签下仍工作，多标签会重复接管（如实告警，不阻断启动）。
+    console.warn(`[dshweb] cannot store the preview tab id in sessionStorage: ${errorText(error)}`);
+  }
+}
+
 async function main(): Promise<void> {
   const state: BootState = {
     phase: "boot",
@@ -1510,6 +1536,21 @@ async function main(): Promise<void> {
         const dshPort = info.dshPort;
         const pageFetch = createGuestFetch(remote, defaultHeaders, () => dshPort);
         const previewTabId = crypto.randomUUID();
+        const frame = document.getElementById("vm");
+        if (!(frame instanceof HTMLIFrameElement)) throw new Error("iframe container not found");
+        /** 控制通道被强制断开时，用全新前端客户端恢复（见 `recoverDshFrame`）。 */
+        let lastFollowerRecoveryAt = 0;
+        const recoverFollowerFrame = (port: number): void => {
+          if (state.phase !== "live" || port !== dshPort || frame.src === "") return;
+          const now = Date.now();
+          if (now - lastFollowerRecoveryAt < 30_000) return;
+          lastFollowerRecoveryAt = now;
+          console.warn(
+            "[dshweb] DSH control channel was force-closed; reloading the preview iframe to reset its client state",
+          );
+          // 用当前文档 URL，别拿还带一次性 token 的初始 `src` 再走一遍首跳。
+          frame.src = frame.contentDocument?.URL ?? frame.src;
+        };
         const previewRelay = installPreviewRelay({
           machine: remote,
           defaultHeaders,
@@ -1517,6 +1558,7 @@ async function main(): Promise<void> {
           // SW 只把预览 HTTP 问 owner，本页永远见不到 `Set-Cookie`：会话必须向 owner 借，
           // 否则本页自己开的 WebSocket 不带 cookie，guest 直接 401（remote.mux 无限重连）。
           sessionCookie: (port) => remote.previewCookie(port),
+          onForcedDshReconnect: recoverFollowerFrame,
         });
         const remoteControl = (op: ControlOp = "status", payload?: unknown): Promise<unknown> =>
           remote.control(op, payload);
@@ -1543,8 +1585,6 @@ async function main(): Promise<void> {
           })();
         });
 
-        const frame = document.getElementById("vm");
-        if (!(frame instanceof HTMLIFrameElement)) throw new Error("iframe container not found");
         frame.addEventListener(
           "load",
           () => {
@@ -1569,10 +1609,7 @@ async function main(): Promise<void> {
           },
           { once: true },
         );
-        frame.name = previewTabId;
-        // iframe 属性名不会同步到已存在的 browsing context；`window.name` 必须直接写
-        // contentWindow，否则 `/proxy-ws.js` 读到的 TAB 是空串，relay 会忽略它的 WS。
-        if (frame.contentWindow !== null) frame.contentWindow.name = previewTabId;
+        setPreviewTabId(frame, previewTabId);
         frame.src = info.previewPath;
         console.log(`[dshweb] follower connected to host: ${info.authority} (${info.previewPath})`);
       } catch (error) {
@@ -1654,6 +1691,45 @@ async function main(): Promise<void> {
   let pageCapability: PageCapability | null = null;
   /** DSH 前端 iframe（`xdg-open` 打开的请求要发给它）。 */
   let dshFrame: HTMLIFrameElement | null = null;
+  /** 上次为"控制通道被强制收掉"重载 DSH iframe 的时刻（防抖，避免重载环）。 */
+  let lastDshFrameRecoveryAt = 0;
+
+  /**
+   * DSH 的 `/api/remote.mux` 被页面 relay 强制收掉时，用一个全新的前端客户端恢复。
+   *
+   * DSH 客户端的侧栏 `SidebarSessionView` 在重连/重载时会释放 Session 引用；如果某个
+   * 视图仍被 React 持有，随后切换对话就会报 `Session reference ... is released` 并卡住。
+   * 后端 VM/任务不受影响，重载 iframe 只是重置客户端状态。
+   */
+  const recoverDshFrame = (port: number): void => {
+    if (state.phase !== "live" || dshPort === null || port !== dshPort) return;
+    // VM 已经停了/挂了：重载前端 iframe 只会对着一个死后端转圈，交给 onGuestExit 报真话。
+    if (machine?.state !== "running") return;
+    const now = Date.now();
+    if (now - lastDshFrameRecoveryAt < 30_000) return;
+    const reload = (): void => {
+      const frame = dshFrame;
+      if (frame === null || state.phase !== "live" || frame.src === "") return;
+      // 用**当前文档 URL**（DSH 首跳 303 之后的无 token 地址）重载；`frame.src` 仍是首跳
+      // 时的 `?token=…`，一次性 token 已被消费，不能拿它再打开一次。
+      const target = frame.contentDocument?.URL ?? frame.src;
+      lastDshFrameRecoveryAt = Date.now();
+      console.warn(
+        "[dshweb] DSH control channel was force-closed; reloading the frontend iframe to reset its client state",
+      );
+      frame.src = target;
+    };
+    if (document.visibilityState === "hidden") {
+      const onVisible = (): void => {
+        if (document.visibilityState !== "visible") return;
+        document.removeEventListener("visibilitychange", onVisible);
+        reload();
+      };
+      document.addEventListener("visibilitychange", onVisible);
+      return;
+    }
+    reload();
+  };
 
   /** 已保存、但要下次启动才生效的配置键。 */
   const restartRequiredKeys = (): string[] => {
@@ -2608,6 +2684,13 @@ async function main(): Promise<void> {
   // （Playwright 置 navigator.webdriver）下暴露，避免普通页面把机器执行面挂到全局。
   if (navigator.webdriver) (globalThis as { __dshweb?: WorkerMachine }).__dshweb = machine;
 
+  // 页面可见性：隐藏时让 VM 暂停 cmd 心跳（整页冻结时宿主 Worker 也停摆）。
+  const syncMachineVisibility = (): void => {
+    machine?.setVisibility(document.visibilityState === "hidden");
+  };
+  document.addEventListener("visibilitychange", syncMachineVisibility);
+  syncMachineVisibility();
+
   ui.setProgress({ phase: "启动虚拟机" });
   try {
     state.vmStartedAt = Date.now();
@@ -2852,6 +2935,8 @@ async function main(): Promise<void> {
       machine: runningMachine,
       defaultHeaders,
       tabId: previewTabId,
+      // 控制通道被强制断开时重载 iframe：DSH 客户端自身的侧栏 Session 引用有释放竞态。
+      onForcedDshReconnect: recoverDshFrame,
     });
     // follower 的 WebSocket 会来借这里的会话 cookie（见 `preview-cookie` 处理）。
     ownerPreviewRelay = previewRelay;
@@ -2927,9 +3012,9 @@ async function main(): Promise<void> {
     console.log(
       `[dshweb] preview iframe: ${previewPath} (same-origin /proxy route, static assets from cache)`,
     );
-    // BroadcastChannel 是全标签共享的；iframe 的 window.name 用来把 WS 消息限定到本标签。
-    frame.name = previewTabId;
-    if (frame.contentWindow !== null) frame.contentWindow.name = previewTabId;
+    // BroadcastChannel 是全标签共享的；iframe 的 tab id 用来把 WS 消息限定到本标签。
+    // 写入 sessionStorage（同源 iframe 共享），不写跨源不安全的 `contentWindow.name`。
+    setPreviewTabId(frame, previewTabId);
     frame.src = previewPath;
 
     // 尽早露出官方自己的 boot page

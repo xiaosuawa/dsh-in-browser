@@ -178,3 +178,89 @@ test("同步 lane：坏帧（magic/version 不对）回一条固定错误帧，�
     harness.close();
   }
 });
+
+/** 轮询等待一个谓词（Broker 在事件循环里推进，不能让测试线程阻塞）。 */
+const waitFor = async (predicate, message, attempts = 200) => {
+  for (let index = 0; index < attempts; index += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(message);
+};
+
+test("同步 lane：客户端放弃后 Broker 不再被旧请求堵住，迟到响应也不覆盖新请求", async () => {
+  const dsh = new MessageChannel();
+  const vm = new MessageChannel();
+  const broker = new CapabilityBroker({ vmPort: vm.port1 });
+  broker.registerLane("test-lane", dsh.port1);
+  const seen = [];
+  let answerSlow = null;
+  vm.port2.onmessage = (event) => {
+    const message = event.data;
+    if (message?.type !== "cap-request") return;
+    const bytes = new Uint8Array(message.frame);
+    const request = decodeWireRequest(
+      decodeWireHeader(bytes.subarray(0, WIRE_HEADER_BYTES)),
+      bytes.subarray(WIRE_HEADER_BYTES),
+    );
+    seen.push(request.op);
+    const answer = (body) => {
+      const response = encodeWireResponse({
+        id: 0,
+        status: 200,
+        error: false,
+        kind: "json",
+        body: new TextEncoder().encode(JSON.stringify(body)),
+      }).slice();
+      vm.port2.postMessage({ type: "cap-response", id: message.id, frame: response.buffer });
+    };
+    if (request.op === "slow") answerSlow = () => answer({ from: "slow" });
+    else answer({ from: "fast" });
+  };
+  const control = new Int32Array(new SharedArrayBuffer(SYNC_CONTROL_WORDS * 4));
+  const data = new Uint8Array(new SharedArrayBuffer(DATA_BYTES));
+  const ready = new Promise((resolve) => {
+    dsh.port2.onmessage = (event) => {
+      if (event.data?.type === "sync-ready") resolve();
+    };
+  });
+  dsh.port2.postMessage({
+    type: "sync-init",
+    control: control.buffer,
+    data: data.buffer,
+    realm: 7,
+  });
+  const send = (frame, requestId) => {
+    data.set(frame, 0);
+    Atomics.store(control, 1, frame.byteLength);
+    Atomics.store(control, 2, 0);
+    Atomics.store(control, 6, requestId);
+    Atomics.store(control, 0, 1);
+    Atomics.notify(control, 0);
+  };
+  try {
+    await ready;
+    send(encodeWireRequest({ id: 1, op: "slow", params: { path: "/slow" }, realm: 7 }).slice(), 1);
+    await waitFor(() => seen.length === 1, "Broker 没有转发第一条请求");
+    // 模拟客户端超时后立刻重发：control[6] 换代号、state 重新置 1。
+    send(encodeWireRequest({ id: 2, op: "fast", params: { path: "/fast" }, realm: 7 }).slice(), 2);
+    await waitFor(() => seen.length === 2, "放弃的请求仍然堵住了 lane（第二条请求没被转发）");
+    await waitForState(control, 2);
+    let frameLength = Atomics.load(control, 3);
+    let view = decodeResponseFrame(data.slice(0, frameLength));
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(view.body)), { from: "fast" });
+
+    // 旧命令迟到的响应：不能回填到新请求的缓冲里。
+    answerSlow?.();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(Atomics.load(control, 6), 2);
+    frameLength = Atomics.load(control, 3);
+    view = decodeResponseFrame(data.slice(0, frameLength));
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(view.body)), { from: "fast" });
+  } finally {
+    dsh.port1.close();
+    dsh.port2.close();
+    vm.port1.close();
+    vm.port2.close();
+  }
+});

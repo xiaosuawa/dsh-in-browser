@@ -5,7 +5,7 @@
  */
 import { encodeWebSocketFrame, parseWebSocketFrames, WS_OPCODE } from "@dshweb/node-runtime";
 import type { PreviewFetchFrame, PreviewSocketFrame } from "@dshweb/runtime";
-import type { PreviewFetchRequest } from "@dshweb/runtime/protocol";
+import { previewHeadTimeoutMs, type PreviewFetchRequest } from "@dshweb/runtime/protocol";
 
 /** 与 `/proxy-ws.js` 里约定的频道名（每个页面/iframe 同源共享）。 */
 const PREVIEW_WS_CHANNEL = "dshweb-preview";
@@ -21,11 +21,12 @@ const RELAY_CREDITS = 4;
  *
  * 必传项，不是优化：`MessagePort` 对端关闭后 `postMessage` 静默丢弃，VM 没有别的办法知道
  * 这条流背后的页面还在不在（VM 侧 5 min 收不到任何帧就按消费者消失收掉连接，否则被放弃的
- * SSE/大响应会永久占住每端口 6 格的连接池，只能硬刷新恢复）。
+ * SSE/大响应会永久占住每端口 6 格的连接池，只能硬刷新恢复）。VM 收到 `ping` 会立刻回
+ * `pong`，页面用同一个定时器确认 VM 还活着。
  *
  * **跟 SSE 数据无关**：它是定时器打的，不依赖上游有没有数据，所以"服务端 30 s 才发一个
- * 心跳"的长流不会被误杀。反过来注意后台标签页的节流：隐藏页面里这个 15 s 会被压到 1 分钟
- * 一次，VM 的阈值因此是 5 min 而不是几十秒。
+ * 心跳"的长流不会被误杀。后台整页冻结时这个定时器也会停，页面在 `visibilitychange` 里
+ * 通知 VM 暂停看门狗，而不是靠把这个间隔拖长来兜底。
  */
 const RELAY_PING_MS = 15_000;
 /**
@@ -37,6 +38,25 @@ const RELAY_PING_MS = 15_000;
  * 10 s 很宽松：guest 就在本机回环上，正常是毫秒级。
  */
 const WS_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** 等 VM 开一条 `preview-connect` 端口的上限；连不上时 shim 不能永远停在 CONNECTING。 */
+const PREVIEW_CONNECT_TIMEOUT_MS = 15_000;
+/**
+ * 页面多久没收到 VM 的任何帧就认为这条预览后端已经消失。
+ *
+ * 心跳是页面发起的请求/响应：页面每 15 s `ping`，VM 回一帧带当前时刻的 `pong`。
+ * VM 不再自己起定时器发无请求的心跳，页面在后台被冻结时也不会积压无用的拍子。
+ * `MessagePort` 的关闭对页面不可观测（postMessage 静默丢弃、也不派发 close 事件）。没有
+ * 这一层，页面会一直以为自己还连着 guest：DSH 的 `remote.mux` 不会重连，表现就是"回到页面
+ * 后点什么都没反应"，刷新后又发现后台任务其实跑了一截。
+ *
+ * 30 s 是两次 ping 的余量。判定失联时先补发一次 `ping` probe，再等 10 s 的**新鲜** pong；
+ * 整页冻结恢复时队列里的旧 pong 不能直接判死，也不能直接当活证据。
+ */
+const PREVIEW_BACKEND_SILENCE_MS = 30_000;
+/** 判定"可能失联"后再给一个宽限：覆盖整页解冻后心跳投递与检查定时器的调度竞态。 */
+const PREVIEW_BACKEND_STALE_GRACE_MS = 10_000;
+/** 检查后端心跳的间隔。 */
+const PREVIEW_BACKEND_CHECK_MS = 5_000;
 
 /** 页面 relay 的计数（e2e 用：证明 `/proxy` 真的走了 guest）。 */
 export interface PreviewRelayStats {
@@ -67,8 +87,9 @@ export interface PreviewRelayOptions {
    */
   readonly defaultHeaders: Record<string, string>;
   /**
-   * 这个 iframe 的唯一标识（父页面写进 `frame.name`）。BroadcastChannel 是全标签共享的，
-   * 没有它 owner/follower 会互相代开 WebSocket（DSH 控制流重复）。
+   * 这个 iframe 的唯一标识（父页面在设置 `src` 前写进同源 `sessionStorage`）。
+   * BroadcastChannel 是全标签共享的，没有它 owner/follower 会互相代开 WebSocket（DSH
+   * 控制流重复）。不要用 `contentWindow.name`：预览页可能已经导航到外部 origin。
    */
   readonly tabId?: string;
   /**
@@ -81,6 +102,14 @@ export interface PreviewRelayOptions {
    * 这个回调让 follower 在本地 jar 为空时向 owner 借用同一个会话。
    */
   readonly sessionCookie?: (port: number) => Promise<string | null>;
+  /**
+   * `/api/remote.mux` 被页面 watchdog **强制**收掉时通知页面壳。
+   *
+   * 这条 WS 是 DSH 客户端的控制通道；它一旦真的断开，DSH 会重连，而 DSH 的侧栏
+   * `SidebarSessionView` 存在"引用已释放但视图还在"的竞态。页面壳收到通知后重载 DSH
+   * iframe，用一个全新的客户端避开这个上游竞态（后端会话/任务不受影响）。
+   */
+  readonly onForcedDshReconnect?: (port: number) => void;
 }
 
 /** 预览后端需要的能力；同步（owner）与异步（follower 代理）实现都可以。 */
@@ -96,6 +125,97 @@ export interface PreviewRelay {
   readonly stats: PreviewRelayStats;
   /** 本页对这个端口持有的 `Cookie` 头（没有就是 null）。follower 用它借用 owner 的会话。 */
   cookieHeader(port: number): string | null;
+}
+
+/** 预览后端的存活看门狗（每条 preview-fetch / preview-connect 一条）。 */
+interface PreviewBackendWatchdog {
+  /**
+   * 收到 VM 的帧时调用。
+   *
+   * pong 带 VM 侧的发送时刻（`at`）：整页冻结恢复时队列里会先冲出**冻结前**的 pong，
+   * 用到达时间记会把一条已经死掉的连接误判成活的；用发送时刻才能看出"最新证据其实很旧"。
+   * 其它帧没有时间戳，按到达时间算（它们要么是实时数据，要么也是一次性的旧数据）。
+   */
+  note(at?: number): void;
+  /** 立即检查一次（`visibilitychange` 恢复时用）。 */
+  check(): void;
+  dispose(): void;
+}
+
+/**
+ * 一条预览后端的存活看门狗。
+ *
+ * 为什么不直接看 `MessagePort`：对端关闭后端口不派发任何事件，`postMessage` 也只是
+ * 静默丢弃。页面会定时 `ping`，VM 以 `pong` 应答；这里在 pong 消失后先补发一次 `ping` probe，
+ * 只有 probe 后仍然没有新鲜 pong 才 `onLost`，避免把"整页冻结后恢复、连接其实还活着"
+ * 误判成失联。
+ */
+function createPreviewBackendWatchdog(
+  onLost: (silentMs: number) => void,
+  probe?: () => void,
+): PreviewBackendWatchdog {
+  let lastFrameAt = Date.now();
+  let staleSince = 0;
+  /** 补发探测的时刻（0 = 没有待决探测）。 */
+  let probeSentAt = 0;
+  let disposed = false;
+  let timer = 0;
+  const lose = (reasonMs: number): void => {
+    if (disposed) return;
+    disposed = true;
+    window.clearInterval(timer);
+    document.removeEventListener("visibilitychange", onVisibility);
+    onLost(reasonMs);
+  };
+  const onVisibility = (): void => {
+    if (document.visibilityState === "visible") check();
+  };
+  const check = (): void => {
+    if (disposed) return;
+    const now = Date.now();
+    const silentMs = now - lastFrameAt;
+    if (silentMs <= PREVIEW_BACKEND_SILENCE_MS) {
+      staleSince = 0;
+      probeSentAt = 0;
+      return;
+    }
+    if (staleSince === 0) {
+      staleSince = now;
+      // 沉默可能只是整页冻结（VM 仍在、心跳排在队列里）：先要一帧新鲜证据，
+      // 不能拿"解冻前的旧心跳"直接判死。没有 probe 能力时退回原来的宽限判定。
+      if (probe !== undefined) {
+        probeSentAt = now;
+        try {
+          probe();
+        } catch {
+          // 端口已经没了：让宽限期结束后的 lose() 收尾。
+        }
+      }
+      return;
+    }
+    const since = probeSentAt === 0 ? staleSince : probeSentAt;
+    if (now - since < PREVIEW_BACKEND_STALE_GRACE_MS) return;
+    lose(silentMs);
+  };
+  timer = window.setInterval(check, PREVIEW_BACKEND_CHECK_MS);
+  document.addEventListener("visibilitychange", onVisibility);
+  return {
+    note(at?: number) {
+      const stamped = Math.min(Date.now(), at ?? Date.now());
+      // 迟到的旧帧（冻结前已发出的心跳）不是"现在还有连接"的证据。
+      if (stamped <= lastFrameAt) return;
+      lastFrameAt = stamped;
+      staleSince = 0;
+      probeSentAt = 0;
+    },
+    check,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    },
+  };
 }
 
 /** SW → 页面的预览请求消息。 */
@@ -144,6 +264,24 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
   const liveUpstreams = new Set<MessagePort>();
   /** 已经 dispose：不再接管新的预览请求。 */
   let disposed = false;
+  /**
+   * 当前页的可见性订阅。
+   *
+   * 页面在 `visibilitychange` 的第一时间通知 VM 暂停/恢复消费者看门狗：移动端整页冻结后
+   * 页面心跳发不出去，不能因此让 VM 收掉一条其实还活着的 DSH 连接（重连会触发 DSH 客户端
+   * 侧栏 Session 引用的释放竞态）。订阅时立即回报当前状态，避免连接建立时正处在隐藏态。
+   */
+  const visibilityWatchers = new Set<(hidden: boolean) => void>();
+  const onVisibilityChange = (): void => {
+    const hidden = document.visibilityState === "hidden";
+    for (const watcher of [...visibilityWatchers]) watcher(hidden);
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  const watchVisibility = (watcher: (hidden: boolean) => void): (() => void) => {
+    visibilityWatchers.add(watcher);
+    watcher(document.visibilityState === "hidden");
+    return () => visibilityWatchers.delete(watcher);
+  };
 
   // cookie jar（每个端口一份）
 
@@ -227,6 +365,14 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
     let credits = RELAY_CREDITS;
     let wake: (() => void) | null = null;
     let cancelled = false;
+    /** 唤醒正在等 credit 的循环（`more`、`cancel` 与后端失联的 abort 都走这里）。 */
+    const wakeUp = (): void => {
+      const resume = wake;
+      wake = null;
+      resume?.();
+    };
+    const onAbort = (): void => wakeUp();
+    controller.signal.addEventListener("abort", onAbort, { once: true });
     channel.addEventListener("message", (event: MessageEvent<{ t?: string }>) => {
       const frame = event.data;
       if (frame?.t === "more") {
@@ -237,32 +383,37 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
       } else {
         return;
       }
-      const resume = wake;
-      wake = null;
-      resume?.();
+      wakeUp();
     });
     try {
       for (;;) {
-        while (credits <= 0 && !cancelled) {
+        while (credits <= 0 && !cancelled && !controller.signal.aborted) {
           await new Promise<void>((resolve) => {
             wake = resolve;
           });
         }
-        if (cancelled) {
+        if (cancelled || controller.signal.aborted) {
           void reader.cancel().catch(() => {});
           return;
         }
         const { done, value } = await reader.read();
+        if (cancelled || controller.signal.aborted) {
+          void reader.cancel().catch(() => {});
+          return;
+        }
         if (done === true) break;
         if (value === undefined || value.byteLength === 0) continue;
         credits -= 1;
         const copy = value.slice();
         channel.postMessage({ t: "chunk", data: copy.buffer }, [copy.buffer]);
       }
-      if (!cancelled) channel.postMessage({ t: "end" });
+      if (!cancelled && !controller.signal.aborted) channel.postMessage({ t: "end" });
     } catch (error) {
-      if (!cancelled) channel.postMessage({ t: "error", status: 502, message: errorText(error) });
+      if (!cancelled && !controller.signal.aborted) {
+        channel.postMessage({ t: "error", status: 502, message: errorText(error) });
+      }
     } finally {
+      controller.signal.removeEventListener("abort", onAbort);
       try {
         channel.close();
       } catch {
@@ -329,19 +480,56 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
     let bodyController: ReadableStreamDefaultController<Uint8Array> | null = null;
     let upstreamBody: ReadableStream<Uint8Array> | null = null;
     let headSettled = false;
+    let rejectHead: ((error: Error) => void) | null = null;
+    let clearHeadTimeout: (() => void) | null = null;
+    let backendWatchdog: PreviewBackendWatchdog | null = null;
+    /** VM 心跳消失：把本地流显式结束掉，让 SW/iframe 看到错误并重连（而不是永远挂着）。 */
+    const loseBackend = (silentMs: number): void => {
+      if (controller.signal.aborted) return;
+      const reason = `preview backend stopped responding (no frame for ${String(Math.round(silentMs / 1000))} s)`;
+      record(message.method, message.path, "guest", 502);
+      console.warn(`[preview] ${message.method} ${message.path}: ${reason}`);
+      controller.abort();
+      safePost(channel, { t: "error", status: 502, message: reason });
+      safePost(upstreamPort, { t: "cancel" });
+      clearHeadTimeout?.();
+      if (!headSettled) {
+        rejectHead?.(new Error(reason));
+        return;
+      }
+      try {
+        bodyController?.error(new Error(reason));
+      } catch {
+        // 流已经关闭/被取消。
+      }
+    };
+    const unwatchVisibility = watchVisibility((hidden) => {
+      safePost(upstreamPort, { t: "visibility", hidden });
+    });
+    backendWatchdog = createPreviewBackendWatchdog(
+      loseBackend,
+      // 让 VM 立刻回一帧心跳；冻结恢复后端口若还活着就能证明连接仍然有效。
+      () => safePost(upstreamPort, { t: "ping" }),
+    );
+    // SW、页面、VM 三层共用同一个期限判定（见 `previewHeadTimeoutMs`）。
+    const headTimeoutMs = previewHeadTimeoutMs(message.method, message.path);
     try {
       const head = await new Promise<{
         status: number;
         statusText: string;
         headers: [string, string][];
       }>((resolve, reject) => {
+        rejectHead = reject;
         const timeout = setTimeout(
           () =>
             reject(
-              new Error(`no response head within 180 s from guest port ${String(message.port)}`),
+              new Error(
+                `no response head within ${String(headTimeoutMs / 1000)} s from guest port ${String(message.port)}`,
+              ),
             ),
-          180_000,
+          headTimeoutMs,
         );
+        clearHeadTimeout = () => clearTimeout(timeout);
         const settleHead = (): void => {
           if (headSettled) return;
           headSettled = true;
@@ -349,6 +537,8 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
         };
         upstream!.onmessage = (event: MessageEvent<PreviewFetchFrame>): void => {
           const frame = event.data;
+          // 任何帧（含 pong）都证明 VM 这一端还活着；pong 用发送时刻，见 `note()`。
+          backendWatchdog?.note(frame.t === "pong" ? frame.at : undefined);
           switch (frame.t) {
             case "head": {
               const body = new ReadableStream<Uint8Array>({
@@ -374,8 +564,13 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
               return;
             }
             case "chunk": {
+              if (controller.signal.aborted) return;
               const data = new Uint8Array(frame.data);
-              bodyController?.enqueue(data);
+              try {
+                bodyController?.enqueue(data);
+              } catch {
+                // 流已经关闭/报错：丢弃这块（不能让异常打断后面的帧处理）。
+              }
               return;
             }
             case "end":
@@ -433,6 +628,8 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
         // 已经关了。
       }
     } finally {
+      unwatchVisibility();
+      backendWatchdog?.dispose();
       channel.removeEventListener("message", onReply);
       clearInterval(keepAlive);
       liveUpstreams.delete(upstreamPort);
@@ -492,6 +689,7 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
       () => {
         if (previewWsSockets.get(message.id) === session) previewWsSockets.delete(message.id);
       },
+      watchVisibility,
     );
     previewWsSockets.set(message.id, session);
     session.start();
@@ -585,6 +783,8 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
     cookieHeader,
     dispose(): void {
       disposed = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      visibilityWatchers.clear();
       navigator.serviceWorker?.removeEventListener("message", onServiceWorkerMessage);
       navigator.serviceWorker?.removeEventListener("controllerchange", announceAsServer);
       // 在途请求必须显式取消（见 liveUpstreams 的注释）。
@@ -618,6 +818,40 @@ function safePost(port: MessagePort | null, message: unknown): void {
   } catch {
     // 对端已关闭。
   }
+}
+
+/** 带超时的等待；超时后 reject 真实原因，迟到的结果（MessagePort）会被关掉而不是泄漏。 */
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(message));
+    }, ms);
+    promise.then(
+      (value) => {
+        if (settled) {
+          // 超时之后才到的端口没人会消费：关掉它，别让 VM 侧一直挂着。
+          try {
+            (value as { close?: () => void }).close?.();
+          } catch {
+            // 已经关了。
+          }
+          return;
+        }
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
 }
 
 /** guest 后端的请求头：Host 固定 127.0.0.1:<port>，Cookie 用 jar，编码用 identity。 */
@@ -658,7 +892,7 @@ function guestRequestHeaders(
 interface PreviewWsIncoming {
   readonly t: string;
   readonly id: string;
-  /** 发消息的 iframe 的 `window.name`；跨标签 BC 用它隔离。 */
+  /** 发消息的 iframe 的 tab id（来自同源 sessionStorage）；跨标签 BC 用它隔离。 */
   readonly tab?: string;
   readonly port?: number;
   readonly path?: string;
@@ -697,7 +931,12 @@ class GuestPreviewWebSocket implements PreviewWsSession {
   private readonly count: () => void;
   /** 会话终止时把 relay 表里的这一项删掉（任何终止路径都必须走到）。 */
   private readonly forget: () => void;
+  /** 可见性订阅：隐藏/恢复时通知 VM 暂停或恢复消费者看门狗。 */
+  private readonly watchVisibility: (watcher: (hidden: boolean) => void) => () => void;
+  private unwatchVisibility: (() => void) | null = null;
   private socket: MessagePort | null = null;
+  /** VM → 页面的存活看门狗（心跳消失 = VM 这一端已经没了）。 */
+  private backendWatchdog: PreviewBackendWatchdog | null = null;
   private incoming = new Uint8Array(0);
   private handshakeDone = false;
   private opened = false;
@@ -713,6 +952,7 @@ class GuestPreviewWebSocket implements PreviewWsSession {
     staleCookie: () => void,
     count: () => void,
     forget: () => void,
+    watchVisibility: (watcher: (hidden: boolean) => void) => () => void,
   ) {
     this.message = message;
     this.options = options;
@@ -721,6 +961,7 @@ class GuestPreviewWebSocket implements PreviewWsSession {
     this.staleCookie = staleCookie;
     this.count = count;
     this.forget = forget;
+    this.watchVisibility = watchVisibility;
   }
 
   start(): void {
@@ -730,7 +971,14 @@ class GuestPreviewWebSocket implements PreviewWsSession {
 
   private async openSocket(): Promise<void> {
     try {
-      const socket = await this.options.machine.openPreviewConnect(this.message.port);
+      const pending = this.options.machine.openPreviewConnect(this.message.port);
+      const socket = await (pending instanceof Promise
+        ? withTimeout(
+            pending,
+            PREVIEW_CONNECT_TIMEOUT_MS,
+            `the VM did not open a preview connection to guest port ${String(this.message.port)} within ${String(PREVIEW_CONNECT_TIMEOUT_MS)} ms`,
+          )
+        : pending);
       if (this.closed) {
         try {
           socket.close();
@@ -743,7 +991,7 @@ class GuestPreviewWebSocket implements PreviewWsSession {
       this.count();
       this.attach(socket);
       // 这条 WS 可能几小时没有业务帧，但页面必须持续证明自己还在（VM 5 min 收不到任何帧
-      // 就按消费者消失收掉连接）。跟数据无关：只是 `ping` 帧，不写 socket。
+      // 就按消费者消失收掉连接；隐藏时由 visibility 帧暂停）。跟数据无关：只是 `ping`。
       this.pingTimer = window.setInterval(() => {
         if (this.socket !== null) safePost(this.socket, { t: "ping" });
       }, RELAY_PING_MS);
@@ -767,8 +1015,32 @@ class GuestPreviewWebSocket implements PreviewWsSession {
   }
 
   private attach(socket: MessagePort): void {
+    const watchdog = createPreviewBackendWatchdog(
+      (silentMs) => {
+        this.fail(
+          `preview backend stopped responding (no frame from the VM for ${String(Math.round(silentMs / 1000))} s); reconnect to recover`,
+        );
+        if (this.message.path === "/api/remote.mux") {
+          try {
+            this.options.onForcedDshReconnect?.(this.message.port);
+          } catch {
+            // 页面壳的恢复钩子不能反过来影响 relay 收尾。
+          }
+        }
+      },
+      // 冻结恢复后先让 VM 回一帧心跳，别把仍然活着的连接（心跳还在队列里）判死。
+      () => safePost(socket, { t: "ping" }),
+    );
+    this.backendWatchdog = watchdog;
+    // 隐藏/恢复通知：整页冻结时页面心跳发不出去，VM 暂停看门狗，别误杀活连接。
+    this.unwatchVisibility = this.watchVisibility((hidden) => {
+      safePost(socket, { t: "visibility", hidden });
+    });
     socket.onmessage = (event: MessageEvent<PreviewSocketFrame>): void => {
       const frame = event.data;
+      // 任何帧（含 pong）都证明 VM 这一端还活着；pong 用发送时刻，见 `note()`。
+      watchdog.note(frame.t === "pong" ? frame.at : undefined);
+      if (frame.t === "pong") return;
       if (frame.t === "data") {
         if (typeof frame.seq === "number") {
           if (this.expectedDownstreamSeq !== null && frame.seq !== this.expectedDownstreamSeq) {
@@ -935,6 +1207,14 @@ class GuestPreviewWebSocket implements PreviewWsSession {
   private disposeSocket(): void {
     // 表项先删：不管下面关端口是否抛错，这条会话都不该再被 shim 的消息找到。
     this.forget();
+    if (this.unwatchVisibility !== null) {
+      this.unwatchVisibility();
+      this.unwatchVisibility = null;
+    }
+    if (this.backendWatchdog !== null) {
+      this.backendWatchdog.dispose();
+      this.backendWatchdog = null;
+    }
     if (this.handshakeTimer !== 0) {
       window.clearTimeout(this.handshakeTimer);
       this.handshakeTimer = 0;

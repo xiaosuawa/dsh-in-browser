@@ -6,6 +6,7 @@
  * `/plugins/**` 经 MessageChannel 交页面 capability 取回。SW 无状态，不持有机器连接。
  */
 import { BUILD_ID, RUNTIME_ASSETS } from "virtual:runtime-assets";
+import { previewHeadTimeoutMs } from "@dshweb/runtime/protocol";
 
 interface SwFetchEvent {
   readonly request: Request;
@@ -119,13 +120,9 @@ const PREVIEW_ACCEPT_MS = 5000;
  */
 const PREVIEW_OWNER_ACCEPT_MS = 1500;
 /**
- * 接受之后后端必须在 180 s 内给出响应头。
- *
- * 不能设成"只抓死了"的 60 s：guest 里跑的是浏览器 Worker 上的 Node 假面，
- * `pnpm view`（DSH 插件 inspect 的第一步）在 guest 里要 10~22 s，慢机/多 registry
- * 回退时更久；60 s 会把它变成我们自己的 504（DSH 那条请求的答复根本来不及回来）。
+ * 预览/API 响应头的期限见 `previewHeadTimeoutMs`：普通预览 180 s，`/api` 的 POST RPC
+ * （插件安装等）30 min —— DSH 自己允许这类操作跑 10 min 以上，短期限会变成宿主的 504。
  */
-const PREVIEW_HEAD_MS = 180_000;
 /** iframe 文档必须声明 COEP：顶层页面是 cross-origin isolated 的（require-corp）。 */
 const PREVIEW_COEP = "require-corp";
 /** 不透传给浏览器的头：hop-by-hop、浏览器自己算的、跨源隔离头、SW 合成响应种不了的 cookie。 */
@@ -580,6 +577,7 @@ async function relayFetch(
     let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
     let wake: (() => void) | null = null;
     let resolvedTarget = "unknown";
+    const headTimeoutMs = previewHeadTimeoutMs(method, pathWithSearch);
     const ports: MessagePort[] = [];
     const clearTimer = (): void => {
       if (timer !== null) clearTimeout(timer);
@@ -619,15 +617,18 @@ async function relayFetch(
         ports.push(port1);
         clearTimer();
         timer = setTimeout(() => {
+          console.warn(
+            `[sw] no response head for ${method} ${pathWithSearch} within ${String(headTimeoutMs / 1000)} s; cancelling the relay`,
+          );
           port1.postMessage({ t: "cancel" });
           settle(
             textResponse(
-              `the backend on port ${String(port)} returned no response head within ${String(PREVIEW_HEAD_MS / 1000)} s.`,
+              `the backend on port ${String(port)} returned no response head within ${String(headTimeoutMs / 1000)} s.`,
               504,
             ),
           );
           end();
-        }, PREVIEW_HEAD_MS);
+        }, headTimeoutMs);
         return;
       }
       if (port1 !== owner) {

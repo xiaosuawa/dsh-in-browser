@@ -232,6 +232,16 @@ export class WorkerMachine {
   }
 
   /**
+   * 告诉 VM 页面可见性变化：隐藏时暂停 cmd 心跳。
+   *
+   * 移动端整页冻结时宿主 Worker 也停摆，VM 不能因为收不到 pong 就把仍活着的 DSH 进程
+   * cancel 掉；页面恢复后 VM 重新计时并 probe。
+   */
+  setVisibility(hidden: boolean): void {
+    this.worker.postMessage({ type: "visibility", hidden } satisfies MainToWorker);
+  }
+
+  /**
    * 在 guest 里跑一条 shell 命令（调试用）。
    *
    * 走的是 vsock 的命令通道，和 capability 那条路分开 —— 所以"命令能跑、capability 不通"

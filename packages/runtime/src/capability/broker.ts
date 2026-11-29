@@ -18,7 +18,16 @@ export const SYNC_DATA_BYTES_SUB = 2 * 1024 * 1024;
  * `cap-call`（文件浏览/编辑走这里）。端口由宿主直接 `registerLane("page", port)`。
  */
 export const PAGE_CLIENT_ID = "page";
-const DEFAULT_TIMEOUT_MS = 30_000;
+/** 普通 capability 往返的单次上限：30 s 足够兜住"VM 卡住"。 */
+export const DEFAULT_CAPABILITY_TIMEOUT_MS = 30_000;
+/**
+ * 等 VM 响应时检查"客户端换代"的间隔。
+ *
+ * 客户端超时后会立刻把 control[6] 置 0 并发下一条请求；Broker 不能还傻等旧请求
+ * （`proc-wait` 这种长轮询一次最多 20 s，其他 op 更短），否则整条 lane 被一条已被放弃的
+ * 请求堵住。
+ */
+const SYNC_ABANDON_POLL_MS = 250;
 
 /**
  * Broker 视角的往返直方图（**纯诊断**，不参与转发语义）。
@@ -338,6 +347,7 @@ export class CapabilityBroker {
   private requestVmFrame(
     frame: ArrayBuffer,
     label: string,
+    timeoutMs: number = DEFAULT_CAPABILITY_TIMEOUT_MS,
   ): Promise<Extract<CapabilityResponse, { type: "cap-response" }>> {
     const id = this.nextVmId++;
     const startedAt = performance.now();
@@ -345,11 +355,45 @@ export class CapabilityBroker {
       const timer = setTimeout(() => {
         this.vmPending.delete(id);
         reject(new Error(`capability request timed out: ${label}`));
-      }, DEFAULT_TIMEOUT_MS);
+      }, timeoutMs);
       this.vmPending.set(id, { resolve, reject, timer, startedAt });
       const request: CapabilityRequest = { type: "cap-request", id, frame };
       this.vmPort.postMessage(request, [frame]);
     });
+  }
+
+  /**
+   * 等一条同步请求的 VM 响应，并盯着客户端有没有"换了请求 / 注销"。
+   *
+   * 返回 `null` = 客户端已经不等这条了（超时后重发、或者 lane 注销）。调用方必须回到
+   * 循环开头去服务下一条请求：旧命令仍在 VM 里跑，它的响应回来时按 id 命中 `vmPending`，
+   * 没人消费就直接丢掉（`requestVmFrame` 的 timer 已经被 clear）。
+   */
+  private async awaitSyncResponse(
+    request: Promise<Extract<CapabilityResponse, { type: "cap-response" }>>,
+    control: Int32Array,
+    requestId: number,
+    isClosed: () => boolean,
+  ): Promise<Extract<CapabilityResponse, { type: "cap-response" }> | null> {
+    // 被放弃的请求稍后 reject（Broker 自己的超时/VM 报错）时不能变成 unhandled rejection：
+    // race 只负责"谁先完成"，不负责吞掉败者的异常。
+    request.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const abandoned = new Promise<null>((resolve) => {
+        const poll = (): void => {
+          if (isClosed() || Atomics.load(control, 6) !== requestId) {
+            resolve(null);
+            return;
+          }
+          timer = setTimeout(poll, SYNC_ABANDON_POLL_MS);
+        };
+        timer = setTimeout(poll, SYNC_ABANDON_POLL_MS);
+      });
+      return await Promise.race([request, abandoned]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   private async handleCall(lane: ClientLane, message: CapabilityCallRequest): Promise<void> {
@@ -419,16 +463,22 @@ export class CapabilityBroker {
         }
         try {
           // 同步 lane 与异步 lane 同一种帧：Broker 只按 id 转发，不解 meta/body。
-          const responseFrame = await this.requestVmFrame(
-            requestFrame.buffer as ArrayBuffer,
-            label,
+          const response = await this.awaitSyncResponse(
+            this.requestVmFrame(requestFrame.buffer as ArrayBuffer, label),
+            control,
+            requestId,
+            () => lane.closed,
           );
+          if (response === null) {
+            // 客户端已经不等这条了（超时后重发/注销）：回到循环开头服务下一条。
+            continue;
+          }
           if (lane.closed || Atomics.load(control, 6) !== requestId) {
             // The client timed out, detached, or started a new request. Do not
             // publish this late answer into its new request's buffers.
             continue;
           }
-          this.writeSyncFrame(control, data, requestId, new Uint8Array(responseFrame.frame));
+          this.writeSyncFrame(control, data, requestId, new Uint8Array(response.frame));
         } catch (error) {
           this.writeSyncFrame(
             control,

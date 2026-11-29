@@ -52,7 +52,7 @@ impl Default for Options {
             vsock_port: 43110,
             data_port: None,
             tcp: None,
-            root: String::from("/workspace"),
+            root: String::from("/"),
         }
     }
 }
@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(options.vsock_port, 43110);
         assert_eq!(options.data_port, None);
         assert_eq!(options.tcp, None);
-        assert_eq!(options.root, "/workspace");
+        assert_eq!(options.root, "/");
     }
 
     #[test]
@@ -402,5 +402,3 @@ mod tests {
         assert!(parse(&["--nope"]).is_err());
     }
 }
-
-
