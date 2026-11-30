@@ -111,6 +111,13 @@ export interface TreeEntry {
   readonly target: string;
   /** 稳定的 inode 号。 */
   readonly ino: number;
+  /**
+   * 挂载链祖先目录的绝对路径（`/`、`/opt` 这类不进卷的目录）。
+   *
+   * 只读打开目录会拿到一个目录 fd，`read`/`write` 报错时要用真实路径；祖先目录的 `path`
+   * 是卷内相对路径（根是 `""`），拼不出祖先自己，所以单独带一份。
+   */
+  readonly dirPath?: string;
   /** 构建期判定的模块格式（v1 容器没有，需要运行时嗅探）。 */
   readonly format?: TreeEntryFormat;
   /** 构建期已按哪个 `TRANSFORM_VERSION` 降级（内容区就是降级后的 function body）。 */
@@ -517,6 +524,20 @@ export function createTreeFsHost(
     };
   };
 
+  /** 祖先目录的 fd 句柄：只读打开目录时按 Linux 语义给一个可 `fstat`/`fsync` 的 fd。 */
+  const ancestorEntry = (abs: string): TreeEntry => ({
+    path: "",
+    dirPath: abs,
+    type: "d",
+    mode: 0o755,
+    size: 4096,
+    offset: 0,
+    compressed: 0,
+    mtimeMs: 0,
+    target: "",
+    ino: ancestorStats(abs).ino,
+  });
+
   const relative = (path: string, syscall: string): string => {
     const rel = relativeToMount(mount, path);
     if (rel === null)
@@ -575,7 +596,7 @@ export function createTreeFsHost(
   };
 
   const absolute = (entry: TreeEntry): string =>
-    entry.path === "" ? mount : `${mount}/${entry.path}`;
+    entry.dirPath ?? (entry.path === "" ? mount : `${mount}/${entry.path}`);
 
   const statsOf = (entry: TreeEntry): FsStats => {
     const typeBits = entry.type === "d" ? S_IFDIR : entry.type === "l" ? S_IFLNK : S_IFREG;
@@ -622,11 +643,14 @@ export function createTreeFsHost(
       if ((flags & (1 | 2 | 64 | 512 | 1024)) !== 0) {
         throw fsError("EROFS", "open", path, `EROFS: cannot write to read-only tree '${path}'`);
       }
-      if (ancestorOf.has(normalizeAbsolute(path)))
-        throw fsError("EISDIR", "open", path, `EISDIR: open on directory '${path}'`);
-      const entry = resolve(relative(path, "open"), true, "open", path);
-      if (entry.type === "d")
-        throw fsError("EISDIR", "open", path, `EISDIR: open on directory '${path}'`);
+      // 只读打开**目录**是合法的 POSIX：`open(dir, O_RDONLY)` 之后 `fsync(dirfd)` 是让
+      // rename 落盘的标准做法（DSH 存附件时沿目录链一路 fsync 到 `/`）。这里给一个目录
+      // fd：`read` 仍然 EISDIR（Linux 行为），写操作在上面已经 EROFS。
+      const ancestor = ancestorOf.get(normalizeAbsolute(path));
+      const entry =
+        ancestor !== undefined
+          ? ancestorEntry(ancestor.path)
+          : resolve(relative(path, "open"), true, "open", path);
       void mode;
       return fdTable.alloc("tree", entry);
     },

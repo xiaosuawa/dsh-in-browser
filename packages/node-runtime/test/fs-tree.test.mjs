@@ -299,6 +299,44 @@ test("叠加宿主：/opt/dsh 走树，其余走 capd", () => {
   assert.equal(calls.filter(([name]) => name === "read" || name === "open").length, 0);
 });
 
+test("只读打开目录：POSIX 语义（fsync 目录 fd 是 rename 落盘的标准做法）", () => {
+  // DSH 存附件时沿目录链一路 fsync 到 `/`（Linux 允许 open(dir, O_RDONLY)）。
+  // 树宿主以前对所有目录 open 抛 EISDIR，整条上传就停在 `open('/')` 上。
+  const dirFd = tree.open("/opt/dsh/pkg", 0, 0o644);
+  assert.equal(tree.fstat(dirFd).mode & 0o170000, 0o040000, "fstat 必须是目录");
+  tree.fsync(dirFd); // 只读卷：没有待落盘的东西
+  tree.fdatasync(dirFd);
+  assert.throws(
+    () => tree.read(dirFd, Buffer.alloc(1), 0, 1, 0),
+    (error) => error.code === "EISDIR",
+    "目录 fd 读仍然是 EISDIR（Linux 行为）",
+  );
+  tree.close(dirFd);
+
+  // 挂载链祖先（`/`、`/opt`）也是目录：整条链都要能只读打开。
+  for (const path of ["/", "/opt"]) {
+    const fd = tree.open(path, 0, 0o644);
+    assert.equal(tree.fstat(fd).mode & 0o170000, 0o040000, `${path} 必须是目录`);
+    tree.fsync(fd);
+    assert.throws(
+      () => tree.read(fd, Buffer.alloc(1), 0, 1, 0),
+      (error) => error.code === "EISDIR" && error.message.includes(`'${path}'`),
+      `${path} 的目录 fd 读报错要带真实路径`,
+    );
+    tree.close(fd);
+  }
+
+  // 写打开仍然 EROFS：写标志的判定优先。
+  assert.throws(
+    () => tree.open("/", 1, 0o644),
+    (error) => error.code === "EROFS",
+  );
+  assert.throws(
+    () => tree.open("/opt/dsh/pkg", 2, 0o644),
+    (error) => error.code === "EROFS",
+  );
+});
+
 test("路径归一化与挂载判断", () => {
   assert.equal(relativeToMount("/opt/dsh", "/opt/dsh"), "");
   assert.equal(relativeToMount("/opt/dsh", "/opt/dsh//pkg/./index.js"), "pkg/index.js");
