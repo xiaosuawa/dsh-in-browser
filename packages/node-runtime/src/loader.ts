@@ -8,8 +8,6 @@ import type { BindingRegistry } from "./bindings.ts";
 import type { LibBundle } from "./bundle.ts";
 import type { ProcessShim } from "./process.ts";
 
-type ModuleExports = Record<string, unknown> | unknown;
-
 interface LoadedModule {
   id: string;
   exports: unknown;

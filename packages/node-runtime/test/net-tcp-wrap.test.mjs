@@ -207,7 +207,6 @@ test("net.Server：多条连接各自独立 + 长轮询 accept 不串线", async
     bridge.guestConnect(server.address().port),
   ];
   await waitUntil(() => connections.length === 2, 2000, "两条 connection");
-  const replies = connections.map((socket) => collect(socket));
   guests[0].remote.write("one");
   guests[1].remote.write("two");
   await waitUntil(() => guests[0].remote.bytes.toString() === "echo:one", 2000, "第一条回显");

@@ -212,12 +212,12 @@ export function mapFsPaths(
     mkdtemp: (prefix) => base.mkdtemp(mapPath(prefix)),
     statfs: (path) => base.statfs(mapPath(path)),
     statv: (paths, follow) => {
-      const out: FsStatBatchItem[] = new Array(paths.length);
+      const out: FsStatBatchItem[] = Array.from<FsStatBatchItem>({ length: paths.length });
       fillStatBatch(out, base, batch(paths), follow);
       return out;
     },
     readv: (paths) => {
-      const out: FsReadBatchItem[] = new Array(paths.length);
+      const out: FsReadBatchItem[] = Array.from<FsReadBatchItem>({ length: paths.length });
       fillReadBatch(out, base, batch(paths));
       return out;
     },

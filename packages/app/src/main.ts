@@ -640,10 +640,6 @@ interface NetworkProbeResult {
   error: string | null;
 }
 
-interface NetworkProbeSummary {
-  results: NetworkProbeResult[];
-}
-
 /**
  * 从页面发起一次真实 WebSocket 握手，判断 wisp 地址是否可达。
  * 只验证"能连上、协议是 WS"：连上后立刻关闭，不发送 wisp 协议帧，所以不代表

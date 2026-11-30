@@ -240,7 +240,7 @@ export function assembleTree(options: AssembleOptions): AssembleResult {
   }
 
   // 3) 落盘：先整包，再包内资源，最后写产物（换 inode）。
-  for (const [name, dir] of raw) copyPackage(dir);
+  for (const dir of raw.values()) copyPackage(dir);
   if (raw.size > 0)
     log(
       `  whole packages: ${raw.size}${platformPackages.length > 0 ? ` (${platformPackages.length} platform-specific: ${platformPackages.join(", ")})` : ""}`,

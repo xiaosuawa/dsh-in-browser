@@ -351,10 +351,12 @@ export function createTlsShim(options: TlsShimOptions): Record<string, unknown> 
       maybeOptions?: Record<string, unknown>,
     ) {
       const givenStream = isStreamLike(socketOrOptions) ? socketOrOptions : undefined;
+      const baseOptions =
+        (givenStream !== undefined
+          ? maybeOptions
+          : (socketOrOptions as Record<string, unknown> | undefined)) ?? {};
       const opts: Record<string, unknown> =
-        givenStream !== undefined
-          ? { ...(maybeOptions ?? {}), socket: givenStream }
-          : { ...((socketOrOptions as Record<string, unknown> | undefined) ?? {}) };
+        givenStream !== undefined ? { ...baseOptions, socket: givenStream } : { ...baseOptions };
       super({
         ...opts,
         readableHighWaterMark: 64 * 1024,

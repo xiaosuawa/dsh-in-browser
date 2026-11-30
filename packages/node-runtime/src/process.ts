@@ -275,13 +275,14 @@ export function createProcess(host: ProcessHost): ProcessShim {
   // 所以业务看到的是"读得到、设置值只影响 JS 侧"——不要把它当成安全边界。
   let umaskValue = 0o022;
   // `internal/tty` 读 `TERM` 判断颜色深度；没有它会 split(undefined) 直接崩。
+  const hostEnv = host.env ?? {};
   const env: Record<string, string | undefined> = {
     TERM: "dumb",
     // 浏览器里没有系统临时目录；`/tmp` 由 VM（capd）提供。
     TMPDIR: "/tmp",
     TEMP: "/tmp",
     TMP: "/tmp",
-    ...(host.env ?? {}),
+    ...hostEnv,
   };
 
   /** 取某事件的监听器数组（不存在时新建并登记）。 */

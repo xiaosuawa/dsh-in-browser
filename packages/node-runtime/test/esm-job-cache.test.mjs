@@ -98,7 +98,7 @@ test("linked 指向解析出来的依赖 job", async () => {
 test("HMR 删掉 loadCache 条目后再 import：重新读文件（热替换生效）", async () => {
   const dir = writeProject({ "entry.mjs": `export const value = "old";\n` });
   try {
-    const { loader, shim } = createHarness();
+    const { shim } = createHarness();
     const entry = join(dir, "entry.mjs");
     const url = toFileUrl(entry);
     const cascaded = cascadedOf(shim);

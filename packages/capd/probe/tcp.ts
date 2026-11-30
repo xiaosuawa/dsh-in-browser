@@ -763,7 +763,10 @@ await step("出站：数据面发 HTTP 请求，guest 里的服务回真实响�
   const channel = await Channel.attach(DATA_PORT, token);
   await channel.write("GET /outbound HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
   const response = await channel.readUntil("\r\n\r\n");
-  assert(/^HTTP\/1\.1 200 OK/u.test(response), `unexpected status line: ${response.slice(0, 120)}`);
+  assert(
+    response.startsWith("HTTP/1.1 200 OK"),
+    `unexpected status line: ${response.slice(0, 120)}`,
+  );
   // guest 脚本发完就关连接 → 数据面读到 EOF，把 body 一起收完。
   const leftover = decode(await channel.drain(2_000));
   const body =

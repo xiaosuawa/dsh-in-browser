@@ -131,11 +131,6 @@ const errorText = (error: unknown): string =>
 
 const jsonBytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
 
-const headerValue = (
-  headers: readonly (readonly [string, string])[],
-  name: string,
-): string | undefined => headers.find(([key]) => key.toLowerCase() === name)?.[1];
-
 /**
  * `Atomics.waitAsync` is available in current Chrome, but the runtime must
  * still work in a browser that only has the synchronous form. This helper
@@ -534,11 +529,3 @@ export class CapabilityBroker {
     // Broker in a background loop.
   }
 }
-
-const methodOf = (message: CapabilityCallRequest): string => {
-  try {
-    return peekWireRequestOp(new Uint8Array(message.frame)) ?? "cap-call";
-  } catch {
-    return "cap-call";
-  }
-};

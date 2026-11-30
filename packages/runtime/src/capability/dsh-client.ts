@@ -385,7 +385,7 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
   const client: AttachableClient = {
     request: requestCapability,
     sync,
-  /** 同步请求体上限：整块共享内存减去 wire 帧头/op/JSON meta 的余量，fs 宿主按它分片写大文件。 */
+    /** 同步请求体上限：整块共享内存减去 wire 帧头/op/JSON meta 的余量，fs 宿主按它分片写大文件。 */
     get syncBodyLimit(): number {
       return Math.max(0, dataBytes - SYNC_FRAME_RESERVE_BYTES);
     },

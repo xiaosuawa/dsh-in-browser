@@ -942,7 +942,7 @@ export function createOverlayFsHost(
      * 拼回去。这样跨挂载点的候选列表（`/opt/dsh` 与 `/data` 混着问）仍然是一次往返。
      */
     statv(paths, follow) {
-      const out: FsStatBatchItem[] = new Array(paths.length);
+      const out: FsStatBatchItem[] = Array.from<FsStatBatchItem>({ length: paths.length });
       const groups = new Map<FsHost, Array<{ index: number; path: string }>>();
       paths.forEach((path, index) => {
         const target = route(path);
@@ -958,7 +958,7 @@ export function createOverlayFsHost(
     },
     /** 批量读整文件：同 `statv`，按路由分组后各发一次。 */
     readv(paths) {
-      const out: FsReadBatchItem[] = new Array(paths.length);
+      const out: FsReadBatchItem[] = Array.from<FsReadBatchItem>({ length: paths.length });
       const groups = new Map<FsHost, Array<{ index: number; path: string }>>();
       paths.forEach((path, index) => {
         const target = route(path);

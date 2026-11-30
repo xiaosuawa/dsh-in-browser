@@ -32,18 +32,6 @@ export interface CapdCapabilityClient {
 
 const ROUTE_HINT = "capd tcp bridge";
 
-/** `?a=1&b=2`；值为 undefined 的项跳过（与 capd 的合并语义一致）。 */
-function queryString(query: CapdControlRequest["query"]): string {
-  if (query === undefined) return "";
-  const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(query)) {
-    if (value === undefined) continue;
-    params.set(key, String(value));
-  }
-  const text = params.toString();
-  return text === "" ? "" : `?${text}`;
-}
-
 /** capd 端点的 body 参数（同步 lane 只支持标量；对象在这里就要说清）。 */
 function scalarParams(body: Readonly<Record<string, unknown>> | undefined): Record<string, string> {
   const params: Record<string, string> = {};

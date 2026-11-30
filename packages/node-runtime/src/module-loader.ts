@@ -2692,7 +2692,7 @@ function decodeDataUrl(url: string): string {
   if (comma === -1) return "";
   const meta = url.slice("data:".length, comma);
   const body = url.slice(comma + 1);
-  if (/;base64$/u.test(meta)) {
+  if (meta.endsWith(";base64")) {
     const atobFn = (globalThis as { atob?: (input: string) => string }).atob;
     if (typeof atobFn === "function") return decodeURIComponent(escape(atobFn(body)));
     const buffer = (

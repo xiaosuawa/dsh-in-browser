@@ -651,7 +651,7 @@ export function createProcFsHost(
      * 交给 base（一次往返）。只让"批量"少几次往返，不改变 /proc 的语义。
      */
     statv(paths, follow) {
-      const out: FsStatBatchItem[] = new Array(paths.length);
+      const out: FsStatBatchItem[] = Array.from<FsStatBatchItem>({ length: paths.length });
       const rest: FsBatchSlot[] = [];
       paths.forEach((path, index) => {
         if (isProcPath(path) && routeProcPath(path) !== null) {
@@ -669,7 +669,7 @@ export function createProcFsHost(
     },
     /** 批量读整文件：`/proc` 虚拟路径逐条读，其余整批交给 base。 */
     readv(paths) {
-      const out: FsReadBatchItem[] = new Array(paths.length);
+      const out: FsReadBatchItem[] = Array.from<FsReadBatchItem>({ length: paths.length });
       const rest: FsBatchSlot[] = [];
       paths.forEach((path, index) => {
         if (isProcPath(path) && routeProcPath(path) !== null) {

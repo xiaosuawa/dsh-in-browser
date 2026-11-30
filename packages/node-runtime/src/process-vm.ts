@@ -11,13 +11,7 @@
  * 外部 `proc-kill` 造成的退出。命令自己的 `timeout` 由本适配层执行（到点 `proc-kill`）。
  */
 import type { CapabilitySyncTransport } from "./fs-capd.ts";
-import type {
-  ExecResult,
-  ExecSpec,
-  ProcessHost,
-  RunSyncOptions,
-  StreamingProcess,
-} from "./process-capd.ts";
+import type { ExecSpec, ProcessHost, RunSyncOptions, StreamingProcess } from "./process-capd.ts";
 import { execParams } from "./process-capd.ts";
 import { bytesFromBase64 } from "./bytes.ts";
 

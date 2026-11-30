@@ -53,8 +53,6 @@ export interface ThreadHostOptions {
   readonly spawn: ThreadSpawner;
   /** 给线程继承的环境（cwd/env/execArgv/pid）；每次 spawn 时取最新值。 */
   readonly environment: () => ThreadEnvironment;
-  /** host 标识（诊断用，写进 init 帧）。 */
-  readonly hostId?: string;
   /** 同时存活的线程上限（Node 默认没有硬上限，这里防失控；默认 64）。 */
   readonly maxThreads?: number;
   readonly onLog?: (message: string) => void;
@@ -102,7 +100,6 @@ const errorText = (error: unknown): string =>
 export class ThreadHost {
   readonly #spawn: ThreadSpawner;
   readonly #environment: () => ThreadEnvironment;
-  readonly #hostId: string;
   readonly #maxThreads: number;
   readonly #onLog: (message: string) => void;
   readonly #threads = new Map<number, HostThread>();
@@ -116,7 +113,6 @@ export class ThreadHost {
   constructor(options: ThreadHostOptions) {
     this.#spawn = options.spawn;
     this.#environment = options.environment;
-    this.#hostId = options.hostId ?? "host";
     this.#maxThreads = options.maxThreads ?? 64;
     this.#onLog = options.onLog ?? (() => {});
   }

@@ -1062,6 +1062,7 @@ const attachChildPty = (child: RuntimeChild): void => {
       data.sync instanceof SharedArrayBuffer
     ) {
       const request = data.request;
+      const requestEnv = request.env ?? {};
       const frame: GuestPtyOpenFrame = {
         v: 1,
         kind: "pty",
@@ -1071,7 +1072,7 @@ const attachChildPty = (child: RuntimeChild): void => {
         rows: request.rows ?? 24,
         shell: request.shell ?? "",
         args: [...(request.args ?? [])],
-        env: { ...(request.env ?? {}) },
+        env: { ...requestEnv },
         cwd: request.cwd ?? "/",
         ...(request.user === undefined ? {} : { user: request.user }),
         sync: data.sync,

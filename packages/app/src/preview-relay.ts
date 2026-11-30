@@ -306,7 +306,7 @@ export function installPreviewRelay(options: PreviewRelayOptions): PreviewRelay 
   const absorbGuestSetCookieHeader = (port: number, setCookie: string): void => {
     // 兼容"多个 Set-Cookie 被 comma 拼成一条"的实现（见 bridge.ts parseHead）：
     // DSH 的认证 cookie 只有一个，这里按 ``, <name>=`` 边界拆一下即可。
-    for (const part of setCookie.split(/, (?=[A-Za-z0-9_\-]+=)/u)) absorbCookie(port, part);
+    for (const part of setCookie.split(/, (?=[A-Za-z0-9_-]+=)/u)) absorbCookie(port, part);
   };
 
   /** 当前端口的 `Cookie` 头；jar 为空时退回页面启动时建立的会话 cookie。 */

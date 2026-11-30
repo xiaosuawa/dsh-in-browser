@@ -264,6 +264,8 @@ function writeBashLauncherAndNotice(imageDir: string, copied: string[]): void {
 /**
  * 下载并装配真 bash（可选装配路径，当前无调用方）。失败不抛：退回分发器的 busybox sh 翻译。
  */
+// 可选装配路径：当前由自建 Alpine rootfs 提供真 bash，保留实现供离线镜像复用。
+// oxlint-disable-next-line no-unused-vars
 async function installBashRuntime(
   imageDir: string,
   log: (message: string) => void,
@@ -428,6 +430,8 @@ function writeBwrapLauncherAndNotice(
  * 下载并装配 bubblewrap（可选装配路径，当前无调用方）。失败不抛：删净产物 + 告警，让
  * sandbox 如实保持 unavailable。
  */
+// 可选装配路径：当前由自建 Alpine rootfs 提供真 bwrap，保留实现供离线镜像复用。
+// oxlint-disable-next-line no-unused-vars
 async function installBwrapRuntime(
   imageDir: string,
   log: (message: string) => void,

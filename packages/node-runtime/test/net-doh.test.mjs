@@ -164,9 +164,8 @@ test("缓存上限：超过 maxEntries 时淘汰最老条目", async () => {
   const resolver = createDohResolver({
     endpoint: "https://dns.example/resolve",
     maxEntries: 2,
-    fetch: async (url) => {
+    fetch: async () => {
       calls += 1;
-      const host = new URL(String(url)).searchParams.get("name");
       return jsonResponse({
         Status: 0,
         Answer: [{ type: 1, TTL: 60, data: `1.2.3.${String(calls)}` }],

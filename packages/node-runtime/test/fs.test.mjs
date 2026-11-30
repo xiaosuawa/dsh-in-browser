@@ -139,7 +139,6 @@ test("依赖 fs 的内建模块也能加载", () => {
 
 test("node:fs 的 promise API", async () => {
   const fs = runtime.require("node:fs");
-  const origWrite = fs.promises.writeFile;
   const dir = hostMkdtempSync(join(tmpdir(), "dshweb-fs-"));
   const file = join(dir, "async.txt");
   await fs.promises.writeFile(file, "async");

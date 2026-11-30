@@ -166,12 +166,6 @@ function mapCapdCode(code: unknown, status: number): NetErrorCode {
   return status >= 500 ? "ENODEV" : "EINVAL";
 }
 
-interface CapdErrorBody {
-  code?: unknown;
-  message?: unknown;
-  error?: unknown;
-}
-
 function bodyAsObject(body: unknown): Record<string, unknown> | null {
   if (body === null || body === undefined) return null;
   if (typeof body === "object") return body as Record<string, unknown>;

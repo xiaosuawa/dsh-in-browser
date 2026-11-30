@@ -436,8 +436,6 @@ const RELATIVE_CANDIDATES = (target: string): string[] => [
   `${target}/index.js`,
 ];
 
-type Importer = "cjs" | "esm";
-
 /**
  * 从一组"原样照抄"的 js 文件出发，把它们的相对引用闭包也标成照抄。
  *

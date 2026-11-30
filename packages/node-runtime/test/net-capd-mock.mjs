@@ -27,10 +27,6 @@ function errorResponse(code, message, status = 500) {
   };
 }
 
-function byteLengthOf(chunk) {
-  return chunk instanceof Uint8Array ? chunk.byteLength : 0;
-}
-
 function concatBytes(left, right) {
   if (left.byteLength === 0) return right;
   if (right.byteLength === 0) return left;
@@ -341,7 +337,6 @@ class MockDataChannel extends Duplex {
 let connectionSerial = 0;
 
 export function createMockCapdBridge(options = {}) {
-  const log = options.log ?? (() => {});
   const waitStepMs = options.waitStepMs ?? 5;
   const bridge = {
     /** 测试可改：下一次 /tcp-connect 直接返回这个错误。 */
@@ -369,8 +364,6 @@ export function createMockCapdBridge(options = {}) {
     waiters.delete(listener.id);
     for (const waiter of set) waiter.resolve({ status: 200, body: { closed: true } });
   };
-
-  const reminderError = (kind) => (kind === "listen" ? bridge.listenError : bridge.connectError);
 
   const createConnection = (listener, { remotePort, remoteAddress = "127.0.0.1" } = {}) => {
     connectionSerial += 1;

@@ -92,36 +92,11 @@ interface OutputPipe {
   readonly text: () => string;
 }
 
-/** 请求/响应的内部通道：启动期的 token 交换不能和页面请求的 id 混在一起。 */
-const INTERNAL_ID_BASE = 1_000_000_000;
-
-interface DispatchResult {
-  readonly status: number;
-  readonly headers: [string, string][];
-  readonly body: Uint8Array;
-}
-
 /** DSH 安装树里官方包共用的 npm scope。 */
 const DSH_SCOPE = "@deepseek-ai";
 
 /** 默认 profile 名（CLI / 镜像里固定叫 web）。 */
 const DSH_DEFAULT_PROFILE = "web";
-
-/** 默认启动参数。
- *
- * `--port 0`：端口由运行时端口表分配，页面 relay 从启动 URL 的 authority 拿端口；
- * 写死会让 cookie 的 authority 哈希、`host` 头、WebSocket 升级绑在不存在的端口上。
- * `--no-open` 必须给：否则 web-app 会真的 spawn 浏览器子进程。
- */
-const DSH_DEFAULT_ARGS = [
-  "/opt/dsh/bin/dsh",
-  "web",
-  "--host",
-  "127.0.0.1",
-  "--port",
-  "0",
-  "--no-open",
-] as const;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -363,7 +338,7 @@ export async function launchDshProcess(options: DshProcessOptions): Promise<DshP
   };
 
   /** 有界输出缓冲 + 半行转发：子进程 stdout/stderr 帧可能横跨多行或半行截断。 */
-  const createPipe = (stream: "stdout" | "stderr") => {
+  const createPipe = (stream: "stdout" | "stderr"): OutputPipe => {
     let buffer = "";
     let lineTail = "";
     const append = (text: string): void => {
@@ -473,6 +448,9 @@ export async function launchDshProcess(options: DshProcessOptions): Promise<DshP
 
   // 3) 真 CLI：`node bin.js web [--patch P] --host 127.0.0.1 --port 0 --no-open`。
   //    parseDshArgs 把首个非 flag 当 profile；`--patch` 是 launcher flag（repeatable）。
+  //    `--port 0`：端口由运行时端口表分配，页面 relay 从启动 URL 的 authority 拿端口；
+  //    写死会让 cookie 的 authority 哈希、`host` 头、WebSocket 升级绑在不存在的端口上。
+  //    `--no-open` 必须给：否则 web-app 会真的 spawn 浏览器子进程。
   const argv = [
     "/usr/bin/node",
     binJs,

@@ -22,7 +22,6 @@ import {
 
 const SYNC_CONTROL_WORDS = 16;
 const DATA_BYTES = 1024 * 1024;
-const JSON_OFFSET = 64 * 1024;
 
 /** 等 control[0] 变成目标状态（Broker 在事件循环里推进，不能让测试线程阻塞）。 */
 const waitForState = async (control, state) => {

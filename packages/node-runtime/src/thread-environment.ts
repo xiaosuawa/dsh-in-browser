@@ -92,9 +92,10 @@ export function createThreadProcess(options: ThreadProcessOptions): ThreadProces
       { code: "EINVAL" },
     );
   }
+  const envOverrides = options.envOverrides ?? {};
   const env: Record<string, string | undefined> = {
     ...source.env,
-    ...(options.envOverrides ?? {}),
+    ...envOverrides,
   };
   const execArgv = [...(options.execArgv ?? source.execArgv)];
   const process: ThreadProcess = {

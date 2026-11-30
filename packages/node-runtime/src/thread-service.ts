@@ -47,9 +47,6 @@ export interface ThreadService {
   dispose(): void;
 }
 
-const errorText = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
 /** 端口转移列表：把 NodeMessagePort 包装还原成原生端口（未知值原样保留）。 */
 const nativePorts = (ports: readonly unknown[] | undefined): unknown[] =>
   (ports ?? []).map((port) => {

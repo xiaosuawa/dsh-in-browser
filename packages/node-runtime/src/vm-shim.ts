@@ -284,17 +284,16 @@ class Context {
   }
 
   private createProxy(): AnyRecord {
-    const context = this;
     let proxy: AnyRecord;
     proxy = new Proxy(this.sandbox, {
       has(_target, key) {
         return key !== Symbol.unscopables;
       },
-      get(target, key) {
+      get: (target, key) => {
         if (key === Symbol.unscopables) return undefined;
         if (key === "globalThis") return proxy;
         if (key in target) return (target as AnyRecord)[key as string];
-        return context.realmGlobal(key);
+        return this.realmGlobal(key);
       },
       set(target, key, value) {
         (target as AnyRecord)[key as string] = value;

@@ -112,24 +112,6 @@ const ENDS = [undefined, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 100, 1.9, 2.9, 5.9];
 /** 用同一组参数分别调用两个实现的 Buffer，返回两边结果的差异（空数组 = 完全一致）。 */
 function diffAgainstHost() {
   const mismatches = [];
-  const ret = (label, args) => {
-    const hostResult = HostBuffer.prototype[method].apply(
-      hostHaystack,
-      args.map((value) => (typeof value === "function" ? value(HostBuffer) : value)),
-    );
-    let oursResult;
-    try {
-      oursResult = ours.prototype[method].apply(
-        ourHaystack,
-        args.map((value) => (typeof value === "function" ? value(ours) : value)),
-      );
-    } catch (error) {
-      oursResult = `THROW ${error?.name}: ${error?.message}`;
-    }
-    if (!Object.is(hostResult, oursResult)) {
-      mismatches.push(`${label} => host=${String(hostResult)} ours=${String(oursResult)}`);
-    }
-  };
 
   let method;
   let hostHaystack;

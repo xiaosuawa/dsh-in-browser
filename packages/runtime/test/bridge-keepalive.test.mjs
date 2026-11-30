@@ -220,7 +220,7 @@ function reply(connection, spec = {}) {
       : typeof spec.body === "string"
         ? enc.encode(spec.body)
         : spec.body;
-  const headers = { ...(spec.headers ?? {}) };
+  const headers = { ...spec.headers };
   let head = `HTTP/1.1 ${String(spec.status ?? 200)} ${spec.statusText ?? "OK"}\r\ncontent-type: application/octet-stream\r\n`;
   if (spec.chunked === true) {
     head += "transfer-encoding: chunked\r\n";

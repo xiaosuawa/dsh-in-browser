@@ -273,7 +273,7 @@ test("静态 import 也走钩子链（ESM conditions + load 覆盖源码）", ()
     },
   });
   try {
-    const importer = write(
+    write(
       "static-import.mjs",
       `import { local } from "runner-local";\nexport const got = local;\n`,
     );
@@ -422,7 +422,7 @@ test("import.meta.resolve 走 resolve 钩子（PTC 用标记说明符解析真�
     },
   });
   try {
-    const importer = write(
+    write(
       "resolve-import.mjs",
       [
         `const marker = "dsh-ptc:resolve";`,

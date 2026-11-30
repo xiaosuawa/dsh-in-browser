@@ -14,11 +14,8 @@ import { createHostTransport } from "./host-fs.mjs";
 
 const HTTP_REQUEST = 1;
 const HTTP_RESPONSE = 2;
-const K_ON_MESSAGE_BEGIN = 0;
-const K_ON_HEADERS = 1;
 const K_ON_HEADERS_COMPLETE = 2;
 const K_ON_BODY = 3;
-const K_ON_MESSAGE_COMPLETE = 4;
 
 const binding = createHttpParserBinding();
 const HTTPParser = binding.HTTPParser;

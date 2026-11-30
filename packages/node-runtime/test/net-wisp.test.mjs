@@ -218,7 +218,7 @@ test("握手尚未完成时 write 先入队，不改动 CONNECT 顺序", async (
   assert.deepEqual(dataTexts(ws), ["early"]);
 });
 
-test("服务端 CLOSE：reason → errno 映射（0x02 正常关闭为 null）", async (t) => {
+test("服务端 CLOSE：reason → errno 映射（0x02 正常关闭为 null）", async () => {
   const cases = [
     [WISP_CLOSE_REASON.VOLUNTARY, null],
     [WISP_CLOSE_REASON.UNSPECIFIED, "ECONNRESET"],

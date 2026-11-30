@@ -19,6 +19,8 @@ export function createUrlShim(): Record<string, unknown> {
     // （`%`、控制字符、非 ASCII），`@`、`(`、`!` 这些保持原样。
     // 整段 `encodeURIComponent` 会把 `@scope` 写成 `%40scope`，于是
     // `import(pathToFileURL("@scope/pkg").href)` 变成一条要在磁盘上找 `%40scope` 的路径。
+    // 控制字符与非 ASCII 正是需要转义的对象。
+    // oxlint-disable-next-line no-control-regex
     const encoded = absolute.replace(/[%\u0000-\u001f\u007f-\uffff]/gu, (char) =>
       encodeURIComponent(char),
     );

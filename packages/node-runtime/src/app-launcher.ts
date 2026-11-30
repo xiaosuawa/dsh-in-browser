@@ -157,8 +157,12 @@ const DEFAULT_CAPTURE_CHARS = 1_048_576;
 const textDecoder = new TextDecoder();
 
 /** ANSI 转义序列（彩色日志/TTY 进度条）：不剥掉会把 URL 切成两段。 */
+// 这些正则匹配的正是 ESC/BEL 控制字符本身。
+// oxlint-disable-next-line no-control-regex
 const ANSI_OSC = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/gu;
+// oxlint-disable-next-line no-control-regex
 const ANSI_CSI = /(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/gu;
+// oxlint-disable-next-line no-control-regex
 const ANSI_OTHER = /\u001b[()#][0-9A-Za-z]/gu;
 
 /** 剥掉 ANSI 并把 CRLF/裸 CR 归一成换行（`\r` 进度覆盖不能吞掉后面的行）。 */
@@ -177,6 +181,8 @@ function normalizeOutput(text: string): string {
  * 从日志里捡到外部地址等于让别人的输出决定我们的连接目标。
  */
 const SERVER_URL_CANDIDATE =
+  // 排除控制字符是 URL 边界的判定条件本身。
+  // oxlint-disable-next-line no-control-regex
   /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?\/[^\s"'<>`\u0000-\u001f]*/giu;
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);

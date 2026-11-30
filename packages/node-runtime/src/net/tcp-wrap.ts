@@ -113,16 +113,12 @@ export function createTcpWrap(provider: TcpWrapProvider): {
     readonly #asyncId: number;
     #router: NetworkRouter | null;
     #closed = false;
-    #connecting = false;
     #stream: NetStream | null = null;
     #listener: CapdListener | null = null;
     #accepting = false;
     #pendingReads: PendingRead[] = [];
     #eofQueued = false;
     #errorQueued = false;
-    #userBuffer: Uint8Array | null = null;
-    #noDelay = false;
-    #keepAlive = false;
     #remoteAddress: string | undefined;
     #remotePort: number | undefined;
     #localAddress: string | undefined;
@@ -204,9 +200,8 @@ export function createTcpWrap(provider: TcpWrapProvider): {
     }
 
     // 读侧 StreamBase
-    useUserBuffer(buffer: Uint8Array): void {
-      this.#userBuffer = buffer;
-    }
+    /** 本实现的读缓冲由 transport 的流直接交付，不使用 net.js 预分配的 user buffer。 */
+    useUserBuffer(_buffer: Uint8Array): void {}
 
     hasPendingRead(): boolean {
       return this.#pendingReads.length > 0;
@@ -274,7 +269,6 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       }
       this.#closed = true;
       this.reading = false;
-      this.#connecting = false;
       this.#pendingReads = [];
       this.#activityRelease?.();
       this.#activityRelease = null;
@@ -304,7 +298,6 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       }
       this.#closed = true;
       this.reading = false;
-      this.#connecting = false;
       this.#pendingReads = [];
       this.#activityRelease?.();
       this.#activityRelease = null;
@@ -340,7 +333,6 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       const portNumber = Number(port);
       /** 是否是外网（wisp）路由：决定 connect 阶段失败要不要原样上抛（见下面的错误分支）。 */
       const externalRoute = router.classify(host) === "external";
-      this.#connecting = true;
       void router.connect(host, portNumber).then(
         (stream) => {
           if (this.#closed) {
@@ -354,12 +346,10 @@ export function createTcpWrap(provider: TcpWrapProvider): {
             typeof stream.localAddress === "string" ? stream.localAddress : undefined;
           this.#localPort = typeof stream.localPort === "number" ? stream.localPort : undefined;
           this.#attachStream(stream);
-          this.#connecting = false;
           completeConnect(req, 0, this, true, true);
         },
         (error: unknown) => {
           if (this.#closed) return;
-          this.#connecting = false;
           // **平台能力缺失**（例如外网地址没配 wisp）：net.js 的 afterConnect 只有
           // libuv errno，会把 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 压成一句泛化的
           // "connect ENOTSUP"，可读的"下一步"全丢。这里直接 destroy 真 Socket，
@@ -453,13 +443,11 @@ export function createTcpWrap(provider: TcpWrapProvider): {
     }
 
     // socket 选项（全部 no-op：capd 桥默认开 TCP_NODELAY）
-    setNoDelay(enable: unknown): number {
-      this.#noDelay = Boolean(enable);
+    setNoDelay(_enable: unknown): number {
       return 0;
     }
 
-    setKeepAlive(enable: unknown): number {
-      this.#keepAlive = Boolean(enable);
+    setKeepAlive(_enable: unknown): number {
       return 0;
     }
 

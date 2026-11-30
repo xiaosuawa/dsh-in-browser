@@ -147,7 +147,7 @@ test("错误映射：ECONNREFUSED / ETIMEDOUT / 握手 ERR 帧 / 控制面 500",
         }
         return { status: 200, body: { listener: 1, port: listener.port, address: "127.0.0.1" } };
       },
-      requestSync: (request) => ({
+      requestSync: () => ({
         status: 200,
         body: { listener: 1, port: 6001, address: "127.0.0.1" },
       }),
@@ -250,7 +250,7 @@ test("accept：长轮询超时返回 null；unlisten 后 listener.closed", async
 test("close：销毁存活数据流并 unlisten 全部 listener", async () => {
   const { bridge, transport } = newBridge();
   const listener = transport.listen({ host: "127.0.0.1", port: 0 });
-  const stream = await transport.connect("127.0.0.1", listener.port);
+  await transport.connect("127.0.0.1", listener.port);
   assert.equal(transport.stats.liveStreams, 1);
   transport.close();
   await waitUntil(() => transport.stats.liveStreams === 0, 1000, "存活流被销毁");
