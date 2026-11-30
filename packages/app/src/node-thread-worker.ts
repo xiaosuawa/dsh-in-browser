@@ -17,10 +17,12 @@ import {
   browserThreadSelfEndpoint,
   createNodeMessagePort,
   createThreadRuntime,
+  installThreadExitGuard,
   neutralizeWorkerGlobals,
   type BrowserMessagePortLike,
   type BrowserThreadScopeLike,
   type CapabilitySyncTransport,
+  type ThreadErrorScope,
 } from "@dshweb/node-runtime";
 
 const scope = self as unknown as BrowserThreadScopeLike;
@@ -51,6 +53,9 @@ const thread = createThreadRuntime({
       threadId: context.threadId,
       writeStdout: context.writeStdout,
       writeStderr: context.writeStderr,
+      // `process.exit()` 先把线程真的结束掉（thread-exit + 关端点），再用 ThreadExitSignal
+      // 让当前栈停下：脚本 catch 掉信号也不会留下一个"已经退出却还在跑"的线程。
+      onProcessExit: (code) => thread.exit(code),
       workerThreads: {
         isMainThread: false,
         threadId: context.threadId,
@@ -78,4 +83,7 @@ const thread = createThreadRuntime({
 // 把浏览器 Worker 的 `postMessage`/`onmessage` 让给用户脚本（Emscripten pthread glue 需要用
 // `worker_threads.parentPort`，且只在 `!globalThis.postMessage` 时才绑定父端口）。
 neutralizeWorkerGlobals(scope);
+// `process.exit()` 从 async 监听/定时器里抛出来时只会变成未处理拒绝（浏览器打成
+// "Uncaught (in promise) Error: process.exit(0)"）：把哨兵映射成真正的线程退出。
+installThreadExitGuard(scope as unknown as ThreadErrorScope, thread);
 thread.start();

@@ -4,8 +4,9 @@
 # 用法（必须在 Linux/WSL2 的 ext4 上执行；不要在 /mnt/d 上构建）：
 #   ./build-alpine.sh <unkernel-src.tar> <unkernel.wasm> [out-dir]
 #
-# <unkernel-src.tar> 用 `git -C ref/unkernel archive --format=tar -o ... HEAD` 生成
-# （保留 symlink；直接拷 Windows 工作树会把 symlink 变成普通文件）。
+# <unkernel-src.tar> 是上游 unkernel 检出在该版本 commit 上的 `git archive` 产物：版本串的
+# 尾段就是 commit（例如 0.3.0-261129-61519ce → 61519ce），不要用工作树副本或 zip
+# （archive 保留 symlink；直接拷 Windows 工作树会把 symlink 变成普通文件）。
 # 依赖：Node >=24（JSPI）、Zig 0.16、python3、zstd、tar、findutils；首次构建会下载
 # Alpine minirootfs/apk 与 erofs-utils 源码。
 set -euo pipefail

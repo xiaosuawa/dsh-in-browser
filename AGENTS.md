@@ -211,6 +211,28 @@ DSH 的 RPC（`createWebConnectionRpc` 一次 `fetch` 等最终结果），插�
   `/plugins/**` 静态资源 Failed to fetch）。
 - 全局定时器返回 Node 风格句柄（`unref/ref/hasRef/refresh`）：api-gateway 的心跳直接
   `setInterval(...).unref()`。
+- **`process.env` 是字符串表**（`createProcess` 里用 Proxy 还原 Node 语义）：赋值隐式
+  `String()`、`delete` 才是删除。库会直接往它里面写非字符串（`@img/sharp-wasm32` 的
+  Emscripten `ENV` 合并写 `VIPS_CONCURRENCY = 1` 这个 number）；不还原的话之后每一次继承
+  env 的 spawn 都会在 capability 侧变成 `env.VIPS_CONCURRENCY must be a string`（EINVAL）。
+  同理，`child_process` 的 `env`（`process-shim.ts` 的 `combinedEnv`）与 capability wire
+  （`process-capd.ts` 的 `execParams`）都要按 Node 的 `${key}=${value}` 语义转字符串。
+  `process.env` 是 **Proxy**：它能被 spread / 枚举，但**不能被结构化克隆**，任何进
+  `postMessage`/`structuredClone` 的载荷（线程 spawn 请求的 `environment.env` 就是一条）
+  都要先复制成普通对象，否则 `DataCloneError`。
+- **线程里的 `process.exit()` 只结束线程**：装配时通过 `ProcessHost.exit` 抛
+  `ThreadExitSignal`（不是子进程那条 `ERR_PROCESS_EXIT` 哨兵），线程入口把它映射成
+  `thread-exit`；async 监听/定时器里抛出的信号会变成未处理拒绝，必须由装配方
+  `installThreadExitGuard(self, thread)` 消费，否则浏览器只打一行
+  `Uncaught (in promise) Error: process.exit(0)`。线程和主线程共享
+  同一个 guest `kwcmd` 进程（`process.pid` 相同），线程里的 exit 绝不能去动它。
+  主运行时的 `ERR_PROCESS_EXIT` 不是"没有真进程"：它由 runtime-host 消费成 exit 帧，
+  退出码经 host command 的返回值交回仍在 wait 的 `kwcmd`，由它真实退出（shell 的 `$?`）。
+- **`process.exit()` 的退出动作在抛哨兵之前落地**：线程侧 `onProcessExit` → `thread.exit`
+  （发 `thread-exit` + 关端点）；子进程侧 `onProcessExit` → emit `exit` + 发 exit 帧。
+  抛哨兵只负责让当前栈停下——浏览器 Worker 的 `self.close()` 只丢弃后续任务、**不会**
+  中止当前同步栈，所以"原地销毁"替代不了抛。脚本把哨兵 `catch` 掉也不会"退而不出"
+  （真 Node 的 `process.exit()` 本来就不可 catch）。
 - 模块加载器（`module-loader.ts`）：
   - acorn 判 ESM；支持 `import.meta.*`、export getter、package subpath exports；
   - 静态 import 含 TLA 拒绝（`ERR_REQUIRE_ASYNC_MODULE`）；动态 `import()` 的 TLA 支持

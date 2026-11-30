@@ -162,9 +162,11 @@ export {
 export {
   createThreadRuntime,
   browserThreadSelfEndpoint,
+  installThreadExitGuard,
   neutralizeWorkerGlobals,
   type BrowserThreadScopeLike,
   type CreateThreadRuntimeOptions,
+  type ThreadErrorScope,
   type ThreadRunContext,
   type ThreadRuntime,
   type ThreadScriptMain,

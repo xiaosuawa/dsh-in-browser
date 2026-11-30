@@ -65,7 +65,11 @@ export function createProcessShim(options: ProcessShimOptions): { api: Record<st
       (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
     const merged: Record<string, string> = {};
     for (const [key, value] of Object.entries({ ...processEnv, ...env })) {
-      if (value !== undefined) merged[key] = value;
+      if (value === undefined) continue;
+      // Node 的 `spawn({env})` 接受非字符串值（内部按 `${key}=${value}` 拼环境块），
+      // 到这里统一成字符串：capability 的 `proc-spawn` 只收字符串，直接下发 number 会
+      // 得到 `env.KEY must be a string`（EINVAL）而不是 Node 的隐式转换。
+      merged[key] = typeof value === "string" ? value : String(value);
     }
     return merged;
   };

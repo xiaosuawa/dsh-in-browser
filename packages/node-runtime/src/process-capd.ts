@@ -88,7 +88,10 @@ export const execParams = (spec: ExecSpec): Record<string, unknown> => {
   if (spec.env !== undefined) {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(spec.env)) {
-      if (value !== undefined) env[key] = value;
+      if (value === undefined) continue;
+      // wire 只收字符串（guest 侧按 Node 的 env 语义校验形状）：上游即使漏了隐式转换，
+      // 这里也按 Node 的 `${key}=${value}` 语义补上，不把 number 发过去换一个 EINVAL。
+      env[key] = typeof value === "string" ? value : String(value);
     }
     if (Object.keys(env).length > 0) params.env = env;
   }

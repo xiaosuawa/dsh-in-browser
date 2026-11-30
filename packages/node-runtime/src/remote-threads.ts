@@ -493,7 +493,12 @@ export function createRemoteWorkerClass(
         ...(isEval ? { eval: true } : {}),
         workerData: workerOptions.workerData,
         ...(workerOptions.name === undefined ? {} : { name: workerOptions.name }),
-        ...(options.environment === undefined ? {} : { environment: options.environment }),
+        // 线程环境要过结构化克隆：装配方给的 `environment.env` 就是 `process.env`，而它在
+        // 我们这里是 Proxy（见 process.ts 的字符串表语义），Proxy 不可克隆（DataCloneError）。
+        // 在传输边界复制成普通对象；不复制的话任何 `new Worker(...)` 都会在 postMessage 炸掉。
+        ...(options.environment === undefined
+          ? {}
+          : { environment: { ...options.environment, env: { ...options.environment.env } } }),
       } satisfies RemoteThreadSpawnRequest);
       // 构造函数显式返回代理实例：`new Worker(...) instanceof Worker` 才成立。
       return worker;

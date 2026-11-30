@@ -78,7 +78,11 @@ const createRig = (options = {}) => {
       childListener = listener;
     },
   };
-  const WorkerCtor = createRemoteWorkerClass({ channel: childChannel, wrapPort });
+  const WorkerCtor = createRemoteWorkerClass({
+    channel: childChannel,
+    wrapPort,
+    ...(options.environment === undefined ? {} : { environment: options.environment }),
+  });
 
   return {
     host,
@@ -216,6 +220,22 @@ test("eval: true：源码原样进 thread-spawn 请求（宿主据此按 eval �
   await waitFor(() => rig.spawns.length === 1, "thread-spawn");
   assert.equal(rig.spawns[0].eval, true);
   assert.equal(rig.spawns[0].filename, source);
+  await worker.terminate();
+  rig.host.dispose();
+});
+
+test("thread-spawn 的 environment.env 在传输边界复制（process.env 是 Proxy，不能克隆）", async () => {
+  // 装配方给的是 `process.env`，它是 Proxy（字符串表语义，见 process.ts）。Proxy 不能
+  // 结构化克隆，真 postMessage 会抛 DataCloneError —— 边界必须复制成普通对象。
+  const processEnv = new Proxy({ VIPS_CONCURRENCY: "1" }, {});
+  const rig = createRig({
+    environment: { cwd: "/", env: processEnv, execArgv: [], pid: 3, hostId: "h" },
+  });
+  const worker = new rig.WorkerCtor("/data/worker.js");
+  assert.equal(rig.spawns.length, 1);
+  assert.notEqual(rig.spawns[0].environment.env, processEnv);
+  assert.deepEqual({ ...rig.spawns[0].environment.env }, { VIPS_CONCURRENCY: "1" });
+  assert.doesNotThrow(() => structuredClone(rig.spawns[0].environment));
   await worker.terminate();
   rig.host.dispose();
 });

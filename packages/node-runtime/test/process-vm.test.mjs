@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createVmProcessHost } from "../src/process-vm.ts";
+import { execParams } from "../src/process-capd.ts";
 
 const b64 = (text) => Buffer.from(text).toString("base64");
 
@@ -71,6 +72,12 @@ test("runSync：proc-spawn + proc-wait 切片，参数是 JSON（数组/对象�
   assert.equal(spawn.params.closeStdin, true, "同步语义必须关闭 stdin（否则等 EOF 会挂）");
   assert.equal(spawn.options.timeoutMs, 30_000);
   assert.ok(calls[1].params.timeoutMs > 0 && calls[1].params.timeoutMs <= 5_000);
+});
+
+test("execParams：env 值按 Node 语义转字符串（number 不原样上 wire）", () => {
+  // capability 的 `proc-spawn` 只收字符串；Node 的 spawn 会按 `${key}=${value}` 隐式转换。
+  const params = execParams({ cmd: "/bin/sh", env: { VIPS_CONCURRENCY: 1, TAG: "t1" } });
+  assert.deepEqual(params.env, { VIPS_CONCURRENCY: "1", TAG: "t1" });
 });
 
 test("runSync：spawn 失败原样抛出宿主/guest 的真实错误", () => {

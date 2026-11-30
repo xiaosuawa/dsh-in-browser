@@ -65,9 +65,10 @@
 Zig 0.16、python3、zstd CLI、GNU tar/findutils、网络（首次下载 minirootfs/apk/erofs-utils）。
 
 ```bash
-# 1) 在 Windows 侧导出上游源码（git archive 保留 symlink；直接拷工作树会把 symlink
-#    变成普通文件，install_tree 会报 "has no header block"）
-git -C ref/unkernel archive --format=tar -o /tmp/unkernel-src.tar HEAD
+# 1) 从上游 unkernel 检出导出源码：commit 就是 pnpm-workspace.yaml 里 pin 的版本串尾段
+#    （例如 0.3.0-261129-61519ce → 61519ce）。必须用 git archive 保留 symlink：直接拷工作树
+#    或用 zip 会把 symlink 变成普通文件，install_tree 会报 "has no header block"。
+git -C <unkernel-checkout> archive --format=tar -o /tmp/unkernel-src.tar <commit>
 
 # 2) WSL2 里：
 cd packages/image/distro

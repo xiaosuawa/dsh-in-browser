@@ -27,6 +27,7 @@ import { createNodeRuntime, type NodeRuntime } from "./index.ts";
 import { ModuleLoader, type PathModule } from "./module-loader.ts";
 import { type ExecResult, type ExecSpec, type ProcessHost } from "./process-capd.ts";
 import { createVmProcessHost } from "./process-vm.ts";
+import { processExitError } from "./process.ts";
 import { createProcFsHost } from "./proc-fs.ts";
 
 /** 帧协议版本：不兼容的改动必须改版本号，两端不同时升级时要能一眼看出来。 */
@@ -1647,6 +1648,11 @@ interface ChildRuntimeOptions {
   readonly onSelfSignal?: (signal: string) => void;
   /** 能力开关（tree aliases / diagnostics）。 */
   readonly features?: RuntimeChildFeatures;
+  /**
+   * `process.exit(code)` 的退出动作：在抛哨兵之前调用，负责让退出真正发生
+   * （emit `exit` 监听者 + 通过 `exit` 帧把码交回宿主）。见 `startRuntimeChild` 的调用点。
+   */
+  readonly onProcessExit?: (code: number) => void;
   /** rustls wasm 字节；不传时 node:tls 诚实不可用。 */
   readonly tlsWasm?: Uint8Array;
   /**
@@ -1771,6 +1777,16 @@ function createChildRuntime(options: ChildRuntimeOptions): ChildRuntime {
       argv: [...options.argv],
       stdout: options.stdout,
       stderr: options.stderr,
+      // `process.exit()`：先让宿主把退出决定落地（emit exit + exit 帧），再抛哨兵让当前栈
+      // 停下。脚本 catch 掉哨兵也不会变成"退而不出"（那正是真 Node 里不可 catch 的语义）。
+      ...(options.onProcessExit === undefined
+        ? {}
+        : {
+            exit: (code: number): never => {
+              options.onProcessExit?.(code);
+              throw processExitError("exit", code);
+            },
+          }),
     },
     installGlobals: true,
     fs,
@@ -1866,6 +1882,13 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
   let childNetwork: { readonly servers: readonly string[]; readonly doh?: string } | undefined;
   let phase: "boot" | "ready" | "started" | "exited" = "boot";
   let exitSent = false;
+  /**
+   * `process.exit()` 的退出决定是否已经落地（emit `exit` + 发 exit 帧）。
+   *
+   * 哨兵只负责让脚本的当前栈停下；库把它 `catch` 掉时也要保证进程真的退出（真 Node 的
+   * `process.exit()` 本来不可 catch）。见 {@link ChildRuntimeOptions.onProcessExit}。
+   */
+  let exitRequested = false;
   const startedAt = performance.now();
 
   // 脚本 stdio 的流式状态。
@@ -2327,6 +2350,13 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
         stderr: stderrWriter,
         stdio: stdioHost,
         onSelfSignal: handleSignal,
+        // `process.exit()`：退出决定先落地（emit `exit` + exit 帧），再抛哨兵让栈停下。
+        // 这样脚本里 `try { process.exit(n) } catch {}` 也不会让进程"退而不出"。
+        onProcessExit: (code) => {
+          if (exitRequested) return;
+          exitRequested = true;
+          sendExit(code, null);
+        },
         // 诊断：把 process host 的每次 exec 摘要接到 stderr 帧（仅 diagnostics 开启时）。
         onLog: (message) => {
           if (features?.diagnostics === true) stderrWriter.write(`${message}\n`);

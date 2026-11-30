@@ -33,6 +33,7 @@ import { createTreeLocalRoute, type TreeLocalRoute } from "./fs-local-route.ts";
 import { FdTable } from "./fs/fd-table.ts";
 import { createNodeRuntime, type NodeRuntime } from "./index.ts";
 import { ModuleLoader } from "./module-loader.ts";
+import { ThreadExitSignal } from "./thread-environment.ts";
 
 export interface RuntimeAssets {
   readonly index: LibIndex;
@@ -54,6 +55,12 @@ export interface AssembleRuntimeOptions {
    * 线程 Worker 里 `process.exit()` 只结束线程（由线程入口捕获退出信号）。
    */
   readonly thread?: { readonly threadId: number };
+  /**
+   * `process.exit()` 的退出动作（线程装配方）：在哨兵抛出**之前**调用，负责把线程真正
+   * 结束掉（发 `thread-exit` + 关端点）。抛出的 `ThreadExitSignal` 只用于让当前栈停下；
+   * 脚本 catch 掉它时也不会"退而不出"。
+   */
+  readonly onProcessExit?: (code: number) => void;
   /**
    * 真线程版 `node:worker_threads`：传了就注册这个模块（线程 Worker / 宿主主机）；
    * 不传保持旧的虚拟实现（测试夹具/探针）。见 `worker-threads.ts`。
@@ -225,6 +232,17 @@ export function assembleRuntime(options: AssembleRuntimeOptions): AssembledRunti
       ...(options.stderr === undefined ? {} : { stderr: options.stderr }),
       // process.kill 映射到 guest（终端 inspector 的前台进程组信号）。
       kill: createCapdKillHost(options.transport, () => runtimePid),
+      // 线程里的 `process.exit()` 只结束线程（Node 语义）：先把退出动作落地（装配方给的
+      // onProcessExit 会发 thread-exit 并关端点），再抛线程退出信号让当前栈停下。
+      // 缺省（没有装配方 hook）只抛信号，由线程入口映射成 `thread-exit` 帧。
+      ...(options.thread === undefined
+        ? {}
+        : {
+            exit: (code: number): never => {
+              options.onProcessExit?.(code);
+              throw new ThreadExitSignal(code);
+            },
+          }),
     },
     ...(options.installGlobals === undefined ? {} : { installGlobals: options.installGlobals }),
     ...(options.thread === undefined

@@ -54,6 +54,15 @@ export interface ProcessHost {
    * 不传时返回 true：Node 探针与单测没有 guest 进程可杀，不能因为它们没有 kill 宿主就失败。
    */
   readonly kill?: (pid: number, signal?: number | string) => boolean;
+  /**
+   * `process.exit(code)` 的宿主实现（可选）。
+   *
+   * 约定：**先把退出决定落地**（线程：发 `thread-exit` + 关端点；子进程：emit `exit` +
+   * 发 exit 帧），再抛宿主自己的哨兵（线程 `ThreadExitSignal` / 子进程 `ERR_PROCESS_EXIT`）。
+   * 抛只负责让当前栈停下——脚本把哨兵 catch 掉时，退出已经发生，不会"退而不出"。
+   * 缺省（没有宿主的探针/单测）直接抛 `ERR_PROCESS_EXIT`。
+   */
+  readonly exit?: (code: number) => never;
 }
 
 type Listener = (...args: unknown[]) => void;
@@ -266,6 +275,19 @@ function createStdio(sink: StdioSinkLike | undefined, fd: 1 | 2): unknown {
   return stdio;
 }
 
+/**
+ * 构造 `process.exit()`/`process.reallyExit()` 的哨兵。
+ *
+ * 子进程宿主的退出 hook 也要抛同一个形状：runtime-host 靠 `code === "ERR_PROCESS_EXIT"`
+ * 识别它（线程用 `ThreadExitSignal`，不走这里）。
+ */
+export function processExitError(name: "exit" | "reallyExit", code: number): Error {
+  return Object.assign(new Error(`process.${name}(${String(code)})`), {
+    code: "ERR_PROCESS_EXIT" as const,
+    exitCode: code,
+  });
+}
+
 export function createProcess(host: ProcessHost): ProcessShim {
   const listeners = new Map<string, ListenerEntry[]>();
   const started = performance.now();
@@ -276,14 +298,37 @@ export function createProcess(host: ProcessHost): ProcessShim {
   let umaskValue = 0o022;
   // `internal/tty` 读 `TERM` 判断颜色深度；没有它会 split(undefined) 直接崩。
   const hostEnv = host.env ?? {};
-  const env: Record<string, string | undefined> = {
+  const envStore: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries({
     TERM: "dumb",
     // 浏览器里没有系统临时目录；`/tmp` 由 VM（capd）提供。
     TMPDIR: "/tmp",
     TEMP: "/tmp",
     TMP: "/tmp",
     ...hostEnv,
-  };
+  })) {
+    if (value === undefined) continue;
+    envStore[key] = typeof value === "string" ? value : String(value);
+  }
+  /**
+   * `process.env` 在 Node 里是**字符串表**：赋值时隐式 `String(value)`
+   * （`process.env.X = 1` 读出来是 `"1"`，`= undefined` 是 `"undefined"`），`delete` 才是删除。
+   *
+   * 浏览器里没有 Node 的 env 绑定，朴素对象会原样存下 number。下游一律按 Node 语义当作
+   * 字符串使用，最典型的一条是 `@img/sharp-wasm32` 的 Emscripten 胶水：它的
+   * `getEnvStrings()` 在 Node 分支里把 `ENV` 合并进 `process.env`
+   * （`ENV.VIPS_CONCURRENCY = Number(process.env.VIPS_CONCURRENCY) || 1` 写的是 number）。
+   * 不还原这条语义，之后每一次继承 `process.env` 的 spawn（插件安装/卸载里的 pnpm、
+   * `dsh bash` 等）都会在 capability 侧被形状校验拒成
+   * `env.VIPS_CONCURRENCY must be a string`（EINVAL）。
+   */
+  const env = new Proxy(envStore, {
+    set(target, property, value) {
+      if (typeof property === "symbol") return Reflect.set(target, property, value);
+      target[property] = String(value);
+      return true;
+    },
+  }) as Record<string, string | undefined>;
 
   /** 取某事件的监听器数组（不存在时新建并登记）。 */
   const listOf = (event: string): ListenerEntry[] => {
@@ -318,6 +363,27 @@ export function createProcess(host: ProcessHost): ProcessShim {
     if (prepend) list.unshift(entry);
     else list.push(entry);
     return process;
+  };
+
+  /**
+   * `process.exit`/`process.reallyExit` 的共同实现。
+   *
+   * 这个 node 进程在 guest 里是**真实存在**的：`/run/kw/bin/node` 是 host command，内核为它
+   * 起一个 `kwcmd` 进程，`process.pid` 就是那个 pid。但脚本跑在页面的 Worker 里，JS 没有
+   * `exit_group(2)` 可调：退出码必须经 `exit` 帧交回 VM，再由 host command 的**返回值**
+   * 交还给仍在 wait 的 kwcmd（unkernel 的 `HostCommandResult` 契约：返回的数就是退出状态），
+   * kwcmd 才以该码退出。所以 JS 侧只能"停止执行 + 把码交出去"——同步抛哨兵，由 runtime-host
+   * 在入口 / `error` / `unhandledrejection` 三个边界消费成 exit 帧（发帧前先 emit `exit`
+   * 监听者）。
+   *
+   * 不能在这里直接 kill `kwcmd`：JS 不会因此停下；而且 kwcmd 是被 shell wait 的那个进程，
+   * 被信号杀掉时 shell 看到的 `$?` 是 128+n（请求的退出码丢了），VM 侧的 abort 路径也只能
+   * 按"进程没了"收尾（`vm-worker.ts` 的 `onAbort`）。
+   */
+  const exitNever = (name: "exit" | "reallyExit", code?: number): never => {
+    const exitCode = code ?? 0;
+    if (host.exit !== undefined) return host.exit(exitCode);
+    throw processExitError(name, exitCode);
   };
 
   const process: ProcessShim = {
@@ -523,21 +589,8 @@ export function createProcess(host: ProcessHost): ProcessShim {
       const text = warning instanceof Error ? warning.message : String(warning);
       console.warn(`[node] ${text}`);
     },
-    reallyExit: (code?: number): never => {
-      // 子进程宿主（runtime-host / capd）要能把退出码映射成真实 exit code 与 shell 的 $?。
-      const exitCode = code ?? 0;
-      throw Object.assign(new Error(`process.reallyExit(${String(exitCode)})`), {
-        code: "ERR_PROCESS_EXIT",
-        exitCode,
-      });
-    },
-    exit: (code?: number): never => {
-      const exitCode = code ?? 0;
-      throw Object.assign(new Error(`process.exit(${String(exitCode)})`), {
-        code: "ERR_PROCESS_EXIT",
-        exitCode,
-      });
-    },
+    reallyExit: (code?: number): never => exitNever("reallyExit", code),
+    exit: (code?: number): never => exitNever("exit", code),
     kill: (pid: number, signal?: number | string): boolean => {
       // 没有宿主进程表时返回 true（不伪造"杀掉了"）：真宿主可杀，探针/单测没有 guest 进程。
       // 浏览器里 bootstrap 注入真实的 `kill` 实现（见 process-vm.ts 的进程宿主）。

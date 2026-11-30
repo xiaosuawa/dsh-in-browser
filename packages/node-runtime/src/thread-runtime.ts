@@ -66,6 +66,26 @@ export interface ThreadRuntime {
   start(): void;
   /** 关闭端点（异常路径/宿主 teardown）。 */
   dispose(): void;
+  /**
+   * 以 `code` 结束线程（`process.exit()` 的线程语义）：只发 `thread-exit` 帧，幂等。
+   * 装配方在全局错误面里把 `ThreadExitSignal` 归到这里（见 {@link installThreadExitGuard}）。
+   */
+  exit(code: number): void;
+  /** 以错误结束线程（先发 `thread-error` 诊断帧，再以 1 退出），幂等。 */
+  fail(error: unknown): void;
+}
+
+/** 线程 Worker 的全局错误面（浏览器 `self`；Node 单测里是同形状的假对象）。 */
+export interface ThreadErrorScope {
+  addEventListener(
+    type: "error" | "unhandledrejection",
+    listener: (event: {
+      readonly error?: unknown;
+      readonly reason?: unknown;
+      readonly message?: string;
+      preventDefault?(): void;
+    }) => void,
+  ): void;
 }
 
 const errorText = (error: unknown): string =>
@@ -239,7 +259,46 @@ export function createThreadRuntime(options: CreateThreadRuntimeOptions): Thread
       closed = true;
       close();
     },
+    exit: finish,
+    fail,
   };
+}
+
+/**
+ * 把线程 Worker 的全局错误面接进线程生命周期。
+ *
+ * `process.exit()` 在我们的运行时里是"先把退出动作落地（装配方 `onProcessExit` 发
+ * `thread-exit` 并关端点），再同步抛 `ThreadExitSignal` 让当前栈停下"。同步监听里抛的信号
+ * 线程入口能接住（`thread-message` 的 try/catch），但从 `async` 的
+ * `parentPort.on("message")` 监听、timer 或其它微任务里抛时，它只会变成一个**没人处理的
+ * 拒绝**：浏览器会打出 `Uncaught (in promise) Error: process.exit(0)`（线程其实已经退出，
+ * 只是日志吓人）。
+ *
+ * 这里把哨兵（`ThreadExitSignal`，以及兜底的 `ERR_PROCESS_EXIT`）映射成线程退出并压掉日志：
+ * 其它错误**不**拦截，保持浏览器/宿主的默认上报（Node 的 uncaughtException 语义我们还没
+ * 实现，不在这里假装实现）。
+ */
+export function installThreadExitGuard(scope: ThreadErrorScope, thread: ThreadRuntime): void {
+  const exitCodeOf = (value: unknown): number | undefined => {
+    if (value instanceof ThreadExitSignal) return value.code;
+    if (typeof value !== "object" || value === null) return undefined;
+    const candidate = value as { code?: unknown; exitCode?: unknown };
+    if (candidate.code !== "ERR_PROCESS_EXIT") return undefined;
+    return typeof candidate.exitCode === "number" ? candidate.exitCode : 0;
+  };
+  scope.addEventListener("unhandledrejection", (event) => {
+    const code = exitCodeOf(event.reason);
+    if (code === undefined) return;
+    // 这是被消费掉的退出信号，不是崩溃：别让浏览器把它打成未处理拒绝。
+    event.preventDefault?.();
+    thread.exit(code);
+  });
+  scope.addEventListener("error", (event) => {
+    const code = exitCodeOf(event.error);
+    if (code === undefined) return;
+    event.preventDefault?.();
+    thread.exit(code);
+  });
 }
 
 /** 浏览器线程 Worker 的 `self` 结构面（tsconfig 不含 DOM lib，这里只描述用到的形状）。 */

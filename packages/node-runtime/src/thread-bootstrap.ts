@@ -112,6 +112,11 @@ export interface ThreadBootstrapOptions {
   readonly writeStderr: (chunk: string | Uint8Array) => void;
   /** 线程版 `node:worker_threads` 的宿主能力（parentPort/端口/子线程 spawner）。 */
   readonly workerThreads?: WorkerThreadsRuntime;
+  /**
+   * 线程 `process.exit()` 的退出动作：在抛出 `ThreadExitSignal` 之前调用（装配方用来
+   * 真正结束线程：发 `thread-exit` + 关端点）。catch 掉哨兵也不会"退而不出"。
+   */
+  readonly onProcessExit?: (code: number) => void;
 }
 
 export interface ThreadBootstrap {
@@ -148,6 +153,7 @@ export function bootstrapThreadRuntime(options: ThreadBootstrapOptions): ThreadB
     proc: false,
     installGlobals: true,
     threadId: options.threadId,
+    ...(options.onProcessExit === undefined ? {} : { onProcessExit: options.onProcessExit }),
     ...(options.workerThreads === undefined ? {} : { workerThreads: options.workerThreads }),
   });
   return {

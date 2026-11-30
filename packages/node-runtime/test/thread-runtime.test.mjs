@@ -9,6 +9,8 @@ import test, { after } from "node:test";
 import { Worker } from "node:worker_threads";
 
 import { ThreadHost } from "../src/thread-host.ts";
+import { installThreadExitGuard } from "../src/thread-runtime.ts";
+import { ThreadExitSignal } from "../src/thread-environment.ts";
 
 const FIXTURE = new URL("./lib/thread-runtime-fixture.mjs", import.meta.url);
 const EMSCRIPTEN_FIXTURE = new URL("./lib/thread-emscripten-fixture.mjs", import.meta.url);
@@ -182,4 +184,58 @@ test("Emscripten pthread 形状：监听挂上之前发的引导消息不丢（�
   const exit = await thread.exited;
   assert.equal(exit.code, 0);
   host.dispose();
+});
+
+test("installThreadExitGuard：未处理拒绝里的退出信号 → 线程按真实 code 退出（不是 Uncaught）", () => {
+  // 线程里的 process.exit() 是同步抛出的信号；async 监听/定时器里抛出时只剩一个
+  // 没人处理的拒绝，浏览器就是在这里打出 "Uncaught (in promise) Error: process.exit(0)"。
+  const listeners = new Map();
+  const scope = {
+    addEventListener(type, listener) {
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+    },
+  };
+  const exits = [];
+  const failures = [];
+  const guard = {
+    start() {},
+    dispose() {},
+    exit(code) {
+      exits.push(code);
+    },
+    fail(error) {
+      failures.push(error);
+    },
+  };
+  installThreadExitGuard(scope, guard);
+  const dispatch = (type, event) => {
+    for (const listener of listeners.get(type) ?? []) listener(event);
+  };
+  let prevented = 0;
+  const event = (extra) => ({ ...extra, preventDefault: () => (prevented += 1) });
+  dispatch("unhandledrejection", event({ reason: new ThreadExitSignal(0) }));
+  assert.deepEqual(exits, [0]);
+  assert.equal(prevented, 1, "被消费的退出信号必须 preventDefault");
+  assert.equal(failures.length, 0, "退出信号不是线程错误");
+  // 兜底：子进程哨兵形状（旧线程/嵌套运行时留下的 ERR_PROCESS_EXIT）也按退出码消费。
+  dispatch(
+    "unhandledrejection",
+    event({
+      reason: Object.assign(new Error("process.exit(4)"), {
+        code: "ERR_PROCESS_EXIT",
+        exitCode: 4,
+      }),
+    }),
+  );
+  assert.deepEqual(exits, [0, 4]);
+  // 普通异常不归 guard 管：不 preventDefault、不退出，保持默认上报。
+  dispatch("unhandledrejection", event({ reason: new Error("boom") }));
+  assert.deepEqual(exits, [0, 4]);
+  assert.equal(prevented, 2);
+  // 同步 error 事件里的哨兵同样按退出码处理。
+  dispatch("error", event({ error: new ThreadExitSignal(9) }));
+  assert.deepEqual(exits, [0, 4, 9]);
+  assert.equal(prevented, 3);
 });

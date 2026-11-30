@@ -207,3 +207,21 @@ test("execFile：spawn 失败必须走 callback（不能让 error 事件变成 u
   assert.equal(calls[0].error.code, "ENOENT");
   assert.match(String(calls[0].error.message), /xdg-open/u);
 });
+
+test("spawn 的 env 值按 Node 语义转字符串（number 不能变成 capability 的 EINVAL）", async () => {
+  // 真 Node：`spawn(cmd, {env: {A: 1}})` 子进程看到 A="1"（内部按 `${key}=${value}` 拼）。
+  // capability 的 proc-spawn 只收字符串；这里不转换的话会得到
+  // "env.VIPS_CONCURRENCY must be a string"（EINVAL），而不是 Node 的隐式转换。
+  const { host, calls } = fakeHost([
+    { code: 0, stdout: new Uint8Array(0), stderr: new Uint8Array(0) },
+  ]);
+  const { api } = createProcessShim({ require: nodeRequire, host });
+  const child = api.spawn("/usr/bin/env", [], { env: { VIPS_CONCURRENCY: 1, TAG: "t1" } });
+  await new Promise((resolve) => child.on("close", resolve));
+  assert.equal(calls[0].env.VIPS_CONCURRENCY, "1");
+  assert.equal(calls[0].env.TAG, "t1");
+  assert.ok(
+    Object.values(calls[0].env).every((value) => typeof value === "string"),
+    "下发给 capability 的 env 必须全是字符串",
+  );
+});

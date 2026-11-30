@@ -407,6 +407,41 @@ const restoreChildGlobals = (saved) => {
   }
 };
 
+test("父子两端（进程内）：脚本 catch 掉 process.exit 的哨兵也按该退出码退出", async () => {
+  // 真 Node 的 process.exit 不可 catch；我们的哨兵只是让当前栈停下。退出决定（emit exit +
+  // exit 帧）必须在抛之前落地，否则 `try { process.exit(6) } catch {}` 会退成 0。
+  const dir = mkdtempSync(join(tmpdir(), "dshweb-runtime-exit-swallow-"));
+  const work = join(dir, "work");
+  mkdirSync(work);
+  const scriptPath = join(work, "swallow.js");
+  writeFileSync(scriptPath, "try { process.exit(6); } catch (error) { /* swallow */ }\n");
+  const saved = saveChildGlobals();
+  try {
+    const host = createRuntimeHost({
+      spawnWorker: () =>
+        createInProcessEndpoint((childScope) => {
+          startRuntimeChild({
+            scope: childScope,
+            capability: createMappedTransport(dir),
+            installConsole: false,
+          });
+        }).endpoint,
+      assets,
+    });
+    const result = await host.run({
+      script: "/host/work/swallow.js",
+      cwd: "/host/work",
+      argv: ["/usr/bin/node", "/host/work/swallow.js"],
+    });
+    assert.equal(result.code, 6);
+    assert.equal(result.signal, null);
+    host.dispose();
+  } finally {
+    restoreChildGlobals(saved);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /**
  * 起一个只装监听的子运行时（不 boot）：拿到它注册到 scope 的 error/unhandledrejection
  * 监听器与它发出去的帧。用来验"退出哨兵 vs 真实异步错误"的分流。
