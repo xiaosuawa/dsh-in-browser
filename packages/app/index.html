@@ -29,6 +29,14 @@
           <pre id="error" class="boot__failure-item" hidden></pre>
           <p class="boot__failure-hint">刷新页面可重试</p>
         </section>
+
+        <!--
+          抢救面板的挂载点：DSH 起不来时页面壳仍然活着，能做的事按**卡在哪一段**给 ——
+          VM 在跑 → 交互式终端（真 PTY，与 DSH 无关）+ 导出 + 清除；VM 也没起来 → 只剩导出
+          与清除（命令没有地方跑）。内容由 `src/rescue/` 这个**懒加载**分包渲染：React 与
+          xterm 只在真的失败时才下载。不做任何自动修复，坏文件由用户自己处理。
+        -->
+        <section id="rescue" class="boot__rescue" hidden aria-label="抢救工具"></section>
       </main>
     </div>
 

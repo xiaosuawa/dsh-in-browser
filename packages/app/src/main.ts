@@ -31,6 +31,9 @@ import {
 } from "./runtime-assets.ts";
 import { installPreviewRelay, type PreviewRelay } from "./preview-relay.ts";
 import { MultiTabHub, RemoteOwner, type MultiTabOwnerInfo } from "./multi-tab.ts";
+// 只取类型：`verbatimModuleSyntax` 下 `import type` 会被完全擦除，抢救面板（React + xterm）
+// 因此不会进入首屏 bundle —— 真正的代码在 `showRescue()` 里用 `import()` 懒加载。
+import type { RescueHost } from "./rescue/panel.tsx";
 
 /**
  * 启动进度的阶段顺序：既用来算 spinner 的弧长，也是给用户看的阶段名。
@@ -830,6 +833,51 @@ function formatProgressDetail(detail: string | undefined): string {
   return detail;
 }
 
+/**
+ * 抢救面板的宿主端口。
+ *
+ * 失败可能发生在 `main()` 的任何一步（甚至在 `machine`/`control` 建立之前），所以端口先给
+ * "现在做不到"的诚实实现，再由 `main()` 逐步换成真的：面板只在失败之后才可见，点击发生时
+ * 该填的都已经填好；万一没填，用户看到的是明确错误，而不是静默什么都不做。
+ */
+const rescueHost: RescueHost = {
+  machineRunning: () => false,
+  openTerminal: () => {
+    throw new Error("the guest VM is not running");
+  },
+  exportDataDisk: () => Promise.reject(new Error("the page is not ready to export the data disk")),
+  clearData: () => Promise.reject(new Error("the page is not ready to clear the data disk")),
+  restart: () => {
+    location.reload();
+  },
+};
+
+/**
+ * 失败页的抢救面板（**懒加载**）。
+ *
+ * React 与 xterm 只在真的启动失败时才下载，正常路径一个字节都不多。失败瞬间先由启动屏的
+ * 失败区（`#error`）把原因交代清楚，面板随后挂上来；面板加载失败只记日志 —— 原因本身已经
+ * 显示在页面上了。
+ */
+let rescuePanel: { show(): void } | null = null;
+let rescueLoading: Promise<void> | null = null;
+
+function showRescue(): void {
+  if (rescuePanel !== null) {
+    rescuePanel.show();
+    return;
+  }
+  rescueLoading ??= import("./rescue/index.tsx")
+    .then((module) => {
+      rescuePanel = module.mountRescue(rescueHost);
+      rescuePanel.show();
+    })
+    .catch((error: unknown) => {
+      console.error(`[dshweb] failed to load the rescue panel: ${errorText(error)}`);
+      rescueLoading = null;
+    });
+}
+
 function createUi(state: BootState): {
   setProgress(progress: StartProgress): void;
   fail(message: string): void;
@@ -876,6 +924,8 @@ function createUi(state: BootState): {
         // 长日志在 failure 区内部滚动，打开时从第一行开始读。
         error.parentElement?.scrollTo?.({ top: 0 });
       }
+      // 页面壳还活着：把能做的事（终端/导出/清除）按"卡在哪一段"给出去。
+      showRescue();
     },
     reveal() {
       // 只切显示层，不改 phase：真正的 `live` 仍由 iframe 的 load 事件给，
@@ -1681,6 +1731,15 @@ async function main(): Promise<void> {
   // 控制面闭包读的就是这些变量（status 在机器还没起来时也能给完整快照）。
   let machine: WorkerMachine | null = null;
   let actualPersistent = false;
+  // 抢救面板的终端：VM 起来之后才有命令通道；VM 不在跑时如实报错（面板按阶段不渲染终端，
+  // 这里兜住"VM 刚好在失败后停掉"的竞态）。
+  rescueHost.machineRunning = () => machine?.state === "running";
+  rescueHost.openTerminal = (size) => {
+    if (machine === null || machine.state !== "running") {
+      throw new Error("the guest VM is not running; the terminal is unavailable");
+    }
+    return machine.openTerminal(size);
+  };
   /** guest 里 DSH 进程的真实 pid（页面在 spawn 回执里拿到）。 */
   let dshPid: number | null = null;
   /** 页面 ↔ guest 的异步 capability 通道（文件面板用；Broker 的 page lane）。 */
@@ -2273,6 +2332,16 @@ async function main(): Promise<void> {
 
       case "restart": {
         // 只重启页面（保留数据盘）：DSH 进程会在下一次启动时重新 spawn。
+        //
+        // 重载等于给 guest 断电：内核页缓存里还没回写的脏页会丢（用户刚在抢救终端里改的
+        // 文件也在里面）。所以先让 guest `sync` 一次再交出页面；VM 不在跑、或 sync 卡住时
+        // 照常重载 —— "重新启动"不能因为盘不响应就变成点了没反应。
+        if (machine?.state === "running") {
+          await Promise.race([
+            machine.exec("sync").catch(() => undefined),
+            new Promise((resolve) => setTimeout(resolve, 5_000)),
+          ]);
+        }
         const url = location.href;
         scheduleReload(url, 500);
         return { scheduled: true, url } satisfies RestartResult;
@@ -2312,19 +2381,23 @@ async function main(): Promise<void> {
       }
 
       case "exportDataDisk": {
-        if (machine === null || machine.state !== "running") {
-          throw new Error("machine is not running: the data disk is not open, cannot export");
-        }
-        if (!actualPersistent) {
-          const reason = machine.dataDiskNotice === undefined ? "" : ` (${machine.dataDiskNotice})`;
+        // 导出直接读 IndexedDB 里**已落盘**的块，不需要 VM 在跑 —— VM 起不来时这是把数据
+        // 带走的唯一路径（失败页的抢救面板）。只有"本页根本没有持久盘"（第二个标签页、
+        // 浏览器不支持 Web Locks）才真的导不出。
+        if (leaseMode !== "persistent") {
           throw new Error(
-            `this page has no persistent data disk${reason}; nothing has been committed`,
+            "this page does not own the persistent data disk; nothing has been committed",
           );
         }
         const result = await exportDataDiskImage(currentDataDiskSizeMiB());
         if ((payload as { download?: unknown } | undefined)?.download === true) {
           triggerDownload(result.bytes, result.filename);
-          showNotice(`已导出数据盘（${mib(result.bytes.byteLength)}）`, "info");
+          // 运行中导出只拿到已提交的块；VM 没在跑时盘是关着的，导出就是完整的。
+          const running = machine?.state === "running";
+          showNotice(
+            `已导出数据盘（${mib(result.bytes.byteLength)}）${running ? "：只包含已落盘的块" : ""}`,
+            "info",
+          );
         }
         return result;
       }
@@ -2515,6 +2588,18 @@ async function main(): Promise<void> {
   (
     globalThis as { __dshwebControl?: (op?: ControlOp, payload?: unknown) => Promise<unknown> }
   ).__dshwebControl = (op, payload) => control(op ?? "status", payload);
+
+  // 抢救面板的另外三件事都走控制面：导出只读 IndexedDB 里已落盘的块（不需要 VM），
+  // 清除是"下次启动前删库"（也不需要 VM），重启就是重载页面。
+  rescueHost.exportDataDisk = async () => {
+    await control("exportDataDisk", { download: true });
+  };
+  rescueHost.clearData = async () => {
+    await control("clearData");
+  };
+  rescueHost.restart = () => {
+    void control("restart");
+  };
 
   // `new Worker(new URL(...))` 必须字面量出现，Vite 才会把 vm-worker 当 worker 入口打包。
   const worker = new Worker(new URL("./vm-worker.ts", import.meta.url), {

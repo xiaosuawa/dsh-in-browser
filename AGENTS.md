@@ -80,6 +80,24 @@ main.ts（页面主线程）
 
 预览走同源 SW 反向代理：iframe 与父页面同源后，fetch/WebSocket/cookie 按普通网页语义走。
 
+**启动失败页（抢救面板）**：页面壳不会因为 DSH 失败就整页报废，能做的事按**卡在哪一段**给：
+
+- VM 在跑、DSH 没起来 → 交互式终端 + 导出 + 清除。终端是 `machine.openTerminal()` →
+  `terminal-open` 帧 → `vm.spawn(..., { pty: true })` 的**真 PTY**（行编辑、颜色、Ctrl-C、
+  全屏程序都是 guest 里的真行为），与 DSH 的 node-pty 通道（`GuestPtyFrame`）完全独立：
+  DSH 起不来时这条通道照样能用。
+- VM 也没起来 → 只剩导出与清除：这两件事只碰 IndexedDB 里已落盘的块，不需要 guest。
+  导出**不要求 VM 在跑**（`exportDataDisk` 只看本页是否持有持久盘）。
+
+面板本身在 `packages/app/src/rescue/`，是**懒加载分包**（React + xterm，`main.ts` 的
+`showRescue()` 用 `import()`），正常启动不下载一个字节；`index.html` 里只有挂载点
+`#rescue`。版式：卡片里只有说明 + 按钮，终端开在**全屏弹窗**（固定深色主题 —— ANSI 调色板
+按深色底设计，浅色底上默认白字看不见），失败页的滚动条只留给错误日志；关掉弹窗只是隐藏，
+guest 里的 shell 继续跑。终端内容在 xterm 的 canvas 上，排障/e2e 读 `__dshwebRescueText()`，
+不要读 DOM。
+**不做任何自动修复**：坏掉的 profile patch 由用户在终端里自己改（改完点「重新启动」——
+`control("restart")` 会先在 guest 里 `sync`，否则重载等于断电，刚写的脏页会丢）。
+
 **预览/API 的响应头期限**：`previewHeadTimeoutMs` 是 SW、页面 relay、VM 三层共用的唯一判定
 （任何一层更短都会变成宿主的 504）。普通预览 180 s；**`/api/**` 的 POST 30 min** —— 它是
 DSH 的 RPC（`createWebConnectionRpc` 一次 `fetch` 等最终结果），插件安装被 DSH 自己的空闲
@@ -448,8 +466,11 @@ rootfs 自带真 bash/bwrap 与 pnpm 10 + 真 npm（装配在 `build/{pnpm,npm}.
   `audit:bindings` 门禁。
 - `test:upstream` 跑 Node 上游用例；当前 checkout 里 vendored 用例会因适配层解析
   `./vendored/test/common/index.js` 失败（环境问题，与代码无关）。
-- 端到端用 Playwright（`tmp-*` 脚本不入库）：打开 `/` 等 `body.live`，`navigator.webdriver`
-  下自动挂 `__dshwebControl`/`__dshweb`（如 `__dshweb.exec("ls /opt/dsh")`）。
+- 端到端用 Playwright：套件在 `test/browser/`（`pnpm test:browser` = 构建 + 跑，
+  `pnpm test:browser:only` 复用现有 dist）。跑的是 `vite preview` 上的生产构建，一个 worker
+  起一次真 VM + 一份数据盘，整套用例共享这次冷启动；覆盖冷启动、guest 命令与
+  `process.exit` 退出码、DSH iframe 与 `/proxy/<port>/` 经 SW 的往返、失败页抢救面板
+  （真 PTY 终端里改文件后重启恢复）。失败时自动附 console 尾部与截图。
 - 中文注释、英文标识符；日志与报错用正式英文。格式：`pnpm format` / `format:check`
   （生成物/输入树/上游用例在 `.prettierignore` 里，不格式化）；Rust 用
   `cargo fmt --manifest-path packages/capd/Cargo.toml`。

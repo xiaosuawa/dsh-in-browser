@@ -48,6 +48,8 @@ import {
   type PreviewFetchReply,
   type PreviewSocketFrame,
   previewHeadTimeoutMs,
+  type TerminalInput,
+  type TerminalOutput,
   type VmMetrics,
   type WorkerToMain,
 } from "./protocol.ts";
@@ -1204,6 +1206,156 @@ function handlePtyFrame(frame: GuestPtyFrame): void {
       log(`[pty] ignoring a pty frame the VM should not receive: ${frame.op}`);
       return;
   }
+}
+
+// 抢救终端（失败页 → VM Worker，走 `terminal-open` 给出的 MessagePort）。
+//
+// 与上面的 DSH 终端是**两条独立通道**：那条由 DSH 的 node-pty 假面驱动、帧走 guest 命令
+// 端口；这条由页面直接驱动，帧走独立的 MessagePort。两者都落到同一套 `vm.spawn(pty)`，
+// 所以 guest 里看到的都是真 `/dev/pts`。一个页面只留一条：重开先挂断上一条。
+
+interface RescueTerminal {
+  readonly port: MessagePort;
+  readonly pty: Pty;
+  /** 键盘输入串行化：`Pty.write()` 是 Promise，帧可能比它先到。 */
+  writeTail: Promise<void>;
+  closed: boolean;
+}
+
+let rescueTerminal: RescueTerminal | null = null;
+
+/** 发一帧输出（端口已经关了就静默：页面卸载是正常路径）。 */
+function postTerminal(terminal: RescueTerminal, frame: TerminalOutput): void {
+  try {
+    terminal.port.postMessage(frame);
+  } catch {
+    // 端口没了。
+  }
+}
+
+/** 挂断抢救终端（幂等）：先给页面一帧 exit，再关端口与 guest 侧 pty。 */
+function closeRescueTerminal(
+  reason: string,
+  code: number | null = null,
+  signal: number | null = null,
+): void {
+  const terminal = rescueTerminal;
+  if (terminal === null) return;
+  rescueTerminal = null;
+  terminal.closed = true;
+  postTerminal(terminal, { type: "exit", code, signal });
+  try {
+    terminal.port.close();
+  } catch {
+    // 已经关闭。
+  }
+  void terminal.pty.close().catch((error: unknown) => {
+    log(`[pty] failed to close the rescue terminal (${reason}): ${errorText(error)}`);
+  });
+}
+
+/** 打开抢救终端：`vm.spawn(pty)` 成功后把输出泵到端口，输入走端口上的 `TerminalInput`。 */
+function handleTerminalOpen(message: Extract<MainToWorker, { type: "terminal-open" }>): void {
+  const port = message.channel;
+  const fail = (text: string): void => {
+    try {
+      port.postMessage({ type: "error", message: text } satisfies TerminalOutput);
+      port.close();
+    } catch {
+      // 端口没了。
+    }
+  };
+  const machine = vm;
+  if (machine === null) {
+    fail("machine is not running; cannot open a terminal");
+    return;
+  }
+  closeRescueTerminal("reopened by the page");
+  const cols = message.cols > 0 ? message.cols : 80;
+  const rows = message.rows > 0 ? message.rows : 24;
+  void (async () => {
+    const started = performance.now();
+    let pty: Pty;
+    try {
+      pty = await machine.spawn(message.shell ?? "/bin/sh", [...(message.args ?? ["-i"])], {
+        pty: true,
+        cwd: "/",
+        cols,
+        rows,
+        env: {
+          TERM: "xterm-256color",
+          HOME: "/root",
+          PATH: "/run/kw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          // 交互式 shell 的提示符：显式给一个，别依赖发行版默认（busybox 的默认提示符
+          // 在非登录 shell 里常常就是 "$"，看不出 cwd）。
+          PS1: "\\w \\$ ",
+        },
+      });
+    } catch (error) {
+      fail(`failed to open a terminal: ${errorText(error)}`);
+      return;
+    }
+    const terminal: RescueTerminal = { port, pty, writeTail: Promise.resolve(), closed: false };
+    rescueTerminal = terminal;
+    log(
+      `[pty] rescue terminal opened: pid=${String(pty.pid)} pts=${String(pty.pts)} ` +
+        `${String(cols)}x${String(rows)} / ${(performance.now() - started).toFixed(0)} ms`,
+    );
+    postTerminal(terminal, { type: "ready", pid: pty.pid, pts: pty.pts });
+    port.onmessage = (event: MessageEvent<unknown>): void => {
+      const frame = event.data as TerminalInput | null;
+      if (frame === null || typeof frame !== "object" || terminal.closed) return;
+      if (frame.type === "write") {
+        const bytes = new TextEncoder().encode(frame.data);
+        terminal.writeTail = terminal.writeTail
+          .then(() => pty.write(bytes))
+          .catch((error: unknown) => {
+            log(`[pty] rescue terminal write failed: ${errorText(error)}`);
+          });
+        return;
+      }
+      if (frame.type === "resize") {
+        try {
+          pty.resize(frame.cols > 0 ? frame.cols : 80, frame.rows > 0 ? frame.rows : 24);
+        } catch (error) {
+          log(`[pty] rescue terminal resize failed: ${errorText(error)}`);
+        }
+        return;
+      }
+      if (frame.type === "close") closeRescueTerminal("page closed it");
+    };
+    // 输出必须一直读：不读 guest 的 pty 写端会阻塞（终端里的程序看起来"卡住"）。
+    void (async () => {
+      const reader = pty.output.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || terminal.closed) return;
+        postTerminal(terminal, { type: "data", data: value });
+      }
+    })().catch((error: unknown) => {
+      if (!terminal.closed) log(`[pty] rescue terminal output failed: ${errorText(error)}`);
+    });
+    void pty.ended.then(
+      (end) => {
+        if (terminal.closed) return;
+        const code = end.type === "exit" ? end.code : null;
+        const signal = end.type === "signal" ? end.signal : null;
+        log(`[pty] rescue terminal ended (code=${String(code)} signal=${String(signal)})`);
+        closeRescueTerminal("the shell exited", code, signal);
+      },
+      (error: unknown) => {
+        if (terminal.closed) return;
+        terminal.closed = true;
+        rescueTerminal = null;
+        postTerminal(terminal, { type: "error", message: errorText(error) });
+        try {
+          port.close();
+        } catch {
+          // 已经关闭。
+        }
+      },
+    );
+  })();
 }
 
 /**
@@ -3131,6 +3283,11 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
     handlePreviewConnect(msg);
     return;
   }
+  // 抢救终端：失败页在 DSH 之外，直接跟 VM Worker 要一条真 PTY。
+  if (msg.type === "terminal-open") {
+    handleTerminalOpen(msg);
+    return;
+  }
   if (msg.type === "stop") {
     stopping = true;
     dshPid = null;
@@ -3157,6 +3314,8 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
     }
     // 真 PTY 也一样：挂断连接（guest 侧收到 SIGHUP），否则 vm.stop() 后还会留半开终端。
     closeAllPtys("VM stopping");
+    // 失败页的抢救终端同理：VM 都没了，端口上的输出不会有下文。
+    closeRescueTerminal("VM stopping");
     try {
       commandChannel?.close();
     } catch {

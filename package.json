@@ -12,7 +12,7 @@
     "build": "pnpm --filter @dshweb/app build",
     "worker:assets": "pnpm --filter @dshweb/app run worker:assets",
     "preview": "pnpm --filter @dshweb/app preview",
-    "typecheck": "tsc -p packages/runtime/tsconfig.json --noEmit && tsc -p packages/node-runtime/tsconfig.json --noEmit && tsc -p packages/image/tsconfig.json --noEmit && tsc -p packages/plugin-kit/tsconfig.json --noEmit && tsc -p packages/plugin-status/tsconfig.json --noEmit && tsc -p packages/plugin-preview/tsconfig.json --noEmit && tsc -p packages/plugin-files/tsconfig.json --noEmit && tsc -p packages/app/tsconfig.json --noEmit",
+    "typecheck": "tsc -p packages/runtime/tsconfig.json --noEmit && tsc -p packages/node-runtime/tsconfig.json --noEmit && tsc -p packages/image/tsconfig.json --noEmit && tsc -p packages/plugin-kit/tsconfig.json --noEmit && tsc -p packages/plugin-status/tsconfig.json --noEmit && tsc -p packages/plugin-preview/tsconfig.json --noEmit && tsc -p packages/plugin-files/tsconfig.json --noEmit && tsc -p packages/app/tsconfig.json --noEmit && tsc -p test/browser/tsconfig.json --noEmit",
     "lint": "oxlint",
     "lint:fix": "node packages/tools/src/lint-fix.mjs",
     "image:tree": "pnpm --filter @dshweb/image run tree",
@@ -25,10 +25,13 @@
     "image:clean": "pnpm --filter @dshweb/image run clean",
     "wisp": "node packages/tools/src/wisp-server.mjs",
     "test:wisp": "node --test packages/tools/test/*.test.mjs",
+    "test:browser": "pnpm build && playwright test --config test/browser/playwright.config.ts",
+    "test:browser:only": "playwright test --config test/browser/playwright.config.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
   "devDependencies": {
+    "@playwright/test": "1.65.1",
     "@types/node": "^22.10.0",
     "@types/react": "18.3.27",
     "node": "^24.22.3",

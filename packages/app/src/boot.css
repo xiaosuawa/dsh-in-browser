@@ -218,6 +218,29 @@ body.failed .boot__detail {
   font-size: 11px;
 }
 
+/* 失败页的版式：卡片占满视口高度，**只有错误日志那一块**滚动（页面本身不滚）。
+   抢救面板自己的样式随懒加载分包走（`src/rescue/rescue.css`），终端是弹窗，不占这里的版面。 */
+
+body.failed .boot {
+  overflow: hidden;
+}
+
+body.failed .boot__card {
+  width: min(880px, 94vw);
+  max-width: min(880px, 94vw);
+  max-height: calc(100dvh - 48px);
+}
+
+body.failed .boot__failure {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
+
+body.failed .boot__rescue {
+  flex: none;
+}
 /* 就绪后：iframe 铺满，启动屏退场 */
 
 #vm {

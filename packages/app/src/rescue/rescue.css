@@ -1,0 +1,145 @@
+/**
+ * 抢救面板自己的样式（随懒加载分包一起下载）。
+ *
+ * 版式分两层：卡片里只放**说明 + 按钮 + 状态**（不滚，失败页的滚动条只留给错误日志），
+ * 终端开在**全屏弹窗**里 —— 终端要的是整块面积，塞在卡片里只会和错误日志抢滚动条。
+ */
+
+.boot__rescue {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--boot-line);
+  text-align: left;
+}
+
+.boot__rescue-stage {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--boot-secondary);
+}
+
+.boot__rescue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.boot__rescue-button {
+  padding: 6px 12px;
+  border: 1px solid var(--boot-line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--boot-fg);
+  font: 500 12px/1.4 var(--boot-font);
+  cursor: pointer;
+}
+
+.boot__rescue-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--boot-fg) 6%, transparent);
+}
+
+.boot__rescue-button:disabled {
+  cursor: progress;
+  opacity: 0.55;
+}
+
+.boot__rescue-button--primary {
+  border-color: var(--boot-accent);
+  background: var(--boot-accent);
+  color: var(--boot-bg);
+}
+
+.boot__rescue-button--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--boot-accent) 85%, var(--boot-bg));
+}
+
+.boot__rescue-button--danger {
+  border-color: color-mix(in srgb, var(--boot-danger) 35%, transparent);
+  color: var(--boot-danger);
+}
+
+.boot__rescue-status {
+  margin: 0;
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--boot-muted);
+}
+
+.boot__rescue-status[data-kind="error"] {
+  color: var(--boot-danger);
+}
+
+/* 终端弹窗：固定深色，不跟页面主题走 —— 终端里的 ANSI 颜色按深色底设计，
+   浅色底上白字会直接看不见。 */
+
+.boot__rescue-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgb(0 0 0 / 55%);
+  backdrop-filter: blur(4px);
+}
+
+.boot__rescue-modal-card {
+  display: flex;
+  width: min(1040px, 96vw);
+  height: min(72vh, 660px);
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #101215;
+  box-shadow: 0 24px 80px rgb(0 0 0 / 45%);
+}
+
+.boot__rescue-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgb(255 255 255 / 10%);
+  color: #e6e6e6;
+  font: 500 12px/1.4 var(--boot-font);
+}
+
+.boot__rescue-modal-close {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: 18px/1 var(--boot-font);
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.boot__rescue-modal-close:hover {
+  background: rgb(255 255 255 / 12%);
+  opacity: 1;
+}
+
+.boot__rescue-terminal {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 12px 12px;
+  background: #101215;
+}
+
+.boot__rescue-terminal .xterm {
+  height: 100%;
+}
+
+.boot__rescue-terminal .xterm-viewport {
+  background: transparent !important;
+}

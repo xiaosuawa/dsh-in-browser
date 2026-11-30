@@ -101,6 +101,26 @@ export type MainToWorker =
       readonly port: number;
       readonly channel: MessagePort;
     }
+  /**
+   * 在 guest 里开一个**交互式终端**（失败页的抢救面板用）。
+   *
+   * 走真 PTY（`vm.spawn(..., { pty: true })`），所以行编辑、颜色、Ctrl-C、作业控制都是
+   * guest 里的真行为。它与 DSH 终端面板那条 `GuestPtyFrame` 通道**互不相干**：失败页在
+   * DSH 之外，页面直接跟 VM Worker 说话，不经过 DSH、不经过 host-worker。
+   *
+   * 一个页面只保留一条：再次打开会先挂断上一条（端口关掉、guest 侧收 SIGHUP）。
+   */
+  | {
+      readonly type: "terminal-open";
+      readonly id: number;
+      readonly cols: number;
+      readonly rows: number;
+      /** 要跑的程序；缺省 `/bin/sh`。 */
+      readonly shell?: string;
+      /** 程序参数；缺省 `["-i"]`。 */
+      readonly args?: readonly string[];
+      readonly channel: MessagePort;
+    }
   /** 关掉机器。 */
   | { readonly type: "stop" }
   /**
@@ -1015,6 +1035,36 @@ export type GuestPtyReply =
 
 /** 直连端口上的一条 pty 帧（两个方向同属一个联合类型，按 `op` 区分）。 */
 export type GuestPtyFrame = GuestPtyRequest | GuestPtyReply;
+
+// 抢救终端（失败页 ↔ VM Worker，走 `terminal-open` 给出的那条 MessagePort）。
+//
+// 与上面的 `GuestPtyFrame` 是**两条独立通道**：那条属于 DSH 的 node-pty 假面，这条属于
+// 页面自己的失败页。帧形状刻意简单（结构化克隆，不搬 SAB、不做 credit 窗口）：终端只有
+// 一个读者，输出量由人打字决定。
+
+/** 页面 → VM：终端输入。 */
+export type TerminalInput =
+  /** 键盘输入（字符串，VM 侧编码成 UTF-8 字节）。 */
+  | { readonly type: "write"; readonly data: string }
+  /** 尺寸变化（xterm 的 fit 之后发；guest 前台进程收到 SIGWINCH）。 */
+  | { readonly type: "resize"; readonly cols: number; readonly rows: number }
+  /** 挂断（页面卸载/面板销毁）：guest 侧收 SIGHUP。 */
+  | { readonly type: "close" };
+
+/** VM → 页面：终端输出。 */
+export type TerminalOutput =
+  /** 起来了：`pid`/`pts` 都是 guest 里的真值。 */
+  | { readonly type: "ready"; readonly pid: number; readonly pts: number }
+  /** 输出字节（可能被合并成较大的块）。 */
+  | { readonly type: "data"; readonly data: Uint8Array }
+  /** 程序结束（`signal` 是 guest 信号编号；正常退出时 `code` 有值）。 */
+  | {
+      readonly type: "exit";
+      readonly code: number | null;
+      readonly signal: number | null;
+    }
+  /** 打不开或中途出错（真原因，页面原样展示）。 */
+  | { readonly type: "error"; readonly message: string };
 
 export type GuestCommandFrame = GuestCommandRequest | GuestCommandReply | GuestPtyFrame;
 

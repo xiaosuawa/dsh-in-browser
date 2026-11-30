@@ -340,6 +340,35 @@ export class WorkerMachine {
     return channel.port1;
   }
 
+  /**
+   * 在 guest 里开一个**交互式终端**（失败页的抢救面板用）。
+   *
+   * 走真 PTY（`vm.spawn(..., { pty: true })`）：行编辑、颜色、Ctrl-C、作业控制都是 guest
+   * 里的真行为。它**不经过 DSH** —— DSH 起不来时这条通道照样能用，这正是它存在的理由。
+   *
+   * 返回的端口上是 {@link TerminalInput}/{@link TerminalOutput} 协议；页面关端口 = 挂断
+   * （guest 侧收 SIGHUP）。一个页面只保留一条：再开一条会先挂断上一条。
+   */
+  openTerminal(options: {
+    cols: number;
+    rows: number;
+    shell?: string;
+    args?: readonly string[];
+  }): MessagePort {
+    const channel = new MessageChannel();
+    const message: MainToWorker = {
+      type: "terminal-open",
+      id: this.nextId++,
+      cols: options.cols,
+      rows: options.rows,
+      ...(options.shell === undefined ? {} : { shell: options.shell }),
+      ...(options.args === undefined ? {} : { args: options.args }),
+      channel: channel.port2,
+    };
+    this.worker.postMessage(message, [channel.port2]);
+    return channel.port1;
+  }
+
   private nextId = 1;
   private readonly execs = new Map<
     number,
