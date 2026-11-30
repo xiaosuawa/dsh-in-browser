@@ -19,13 +19,18 @@ export { SYNC_DATA_BYTES_SUB } from "./broker.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 /**
+ * 同步帧除 body 之外的空间：24 B wire 头 + op + JSON meta（以及响应帧同样的头/meta）。
+ * body 若占满整块 lane，请求帧请求会被 `sync` 判为 TOO_LARGE，响应也会被 Broker 退成
+ * `ERR_DSH_CAP_SYNC_TOO_LARGE`。pnpm 5.7 MB tarball 的 `fs.writeSync` 分片正是踩在这里。
+ */
+const SYNC_FRAME_RESERVE_BYTES = 64 * 1024;
+/**
  * `Response` 构造函数拒绝带 body 的状态码（Fetch 规范的 null body status）。
  *
  * 103 也被规范列为 null-body，但 `Response` 构造函数的 status 只接受 200–599，
  * 能力通道不会出现；这里按浏览器/undici 的共同行为收口。
  */
 const NULL_BODY_STATUS: ReadonlySet<number> = new Set([101, 204, 205, 304]);
-const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 interface PendingFetch {
@@ -380,9 +385,9 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
   const client: AttachableClient = {
     request: requestCapability,
     sync,
-    /** 同步请求体上限（整块共享内存）：fs 宿主按它分片写大文件。 */
+  /** 同步请求体上限：整块共享内存减去 wire 帧头/op/JSON meta 的余量，fs 宿主按它分片写大文件。 */
     get syncBodyLimit(): number {
-      return dataBytes;
+      return Math.max(0, dataBytes - SYNC_FRAME_RESERVE_BYTES);
     },
     openData,
     get connected(): boolean {
@@ -436,7 +441,7 @@ export function installDshCapabilityClient(scope: {
 /**
  * 子运行时客户端：端口来自 boot 帧，直接接上并 `sync-init`。
  *
- * 子进程用 `SYNC_DATA_BYTES_SUB`（1 MiB）—— 它和 DSH 主客户端各有独立 lane。
+ * 子进程用 `SYNC_DATA_BYTES_SUB`（2 MiB）—— 它和 DSH 主客户端各有独立 lane。
  */
 export function attachDshCapabilityClient(
   port: MessagePort,
