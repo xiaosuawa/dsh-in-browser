@@ -85,7 +85,7 @@ main.ts（页面主线程）
 
 - 实现在 `packages/app/src/rescue/`（懒加载分包，`main.ts` 的 `showRescue()` 用 `import()` 挂载到 `#rescue`）。
 - **VM 在跑、DSH 未起**：交互式终端 + 导出 + 清除。终端走 `machine.openTerminal()` → `terminal-open` 帧 → `vm.spawn(..., { pty: true })` 真 PTY，独立于 DSH 的 `GuestPtyFrame`。
-- **VM 未起**：仅导出 + 清除；`exportDataDisk` 直接读 IndexedDB 块，不依赖 VM。
+- **VM 未起**：仅导出 + 清除；`exportDataDisk` 由数据盘维护 worker 独占打开 OPFS 盘（此时没有内核 worker 持有它），不依赖 VM。
 - 终端开在深色主题全屏弹窗（关闭仅隐藏，shell 继续运行）；内容在 xterm canvas 上，e2e/排障读 `__dshwebRescueText()`，不读 DOM。
 - 不做自动修复；`control("restart")` 须先在 guest 执行 `sync` 再重载，防止脏页丢失。
 
@@ -228,9 +228,12 @@ src/
 
 ## 7. 持久化
 
-- **数据盘**：unkernel `CowDisk`（IndexedDB `kwdisk:dshweb-data-v1`）挂 `/data`，`$DSH_HOME = /data/dshhome`。
-- **单主标签**：`claimDataDisk()` 使用 Web Lock `dshweb-data-disk-owner`；未获锁走 follower（SharedWorker）；不支持 Web Locks/SharedWorker 时退回临时内存盘并提示。
-- **生命周期**：IDB `dshweb-data` 的 `kv/lifecycle` 标记；启动标 `unclean`，`pagehide` 先写 `clean` 再 `machine.sync()`；`reload` 导航不提示异常关闭。
+- **数据盘**：unkernel `OpfsDisk` 挂 `/data`，`$DSH_HOME = /data/dshhome`。后端只有 **OPFS**（`kwdisk/<name>-<version>` 目录里的 extent 文件，块 I/O 走 worker 的同步文件句柄）；没有 IndexedDB 回退：OPFS 不可用（隐私窗口、非安全上下文、配额被拒）时启动如实失败并说清原因，不会悄悄换一块"看起来能用"的盘。同一时刻只有一个写者：Web Locks 决定哪个标签页跑 VM，OPFS 的 meta 文件锁再兜一层（第二个标签页打不开盘）。
+- **老盘自动迁移**：启动时若 `dataDiskInfo({backend:"opfs"})` 没有盘而 IndexedDB 有老盘，VM Worker 在 `createKernel` **之前**跑一次 `migrateDataDisk()`（迁移要求盘没被挂载）。搬完老盘被 fence 成 `… moved=opfs` 墓碑，块由后台 `clearMovedDataDisk()` 分批删除（可中断、下次接着删）。迁移失败就是启动失败，不退回 IndexedDB。
+- **导出**：机器在跑时走内核 worker 的 `WorkerKernel.exportDisk(0)` —— 内核同时握着内存页与 OPFS 文件，**不需要停机器**，只是要先 `sync()` 才能拿到 guest 已确认落盘的内容；分片是 `Blob`，页面用 `gzipBlob()` 压成 `.kwsparse.gz` 下载。机器没起来（失败页）时才退回一次性 dedicated worker（`runtime/src/data-disk-worker.ts`）独占打开盘、按 1 MiB 扫全盘导出。
+- **导入/重置**：导入前必须先 `WorkerKernel.detachDisk(0)` 把盘从运行中的内核摘下来（guest 之后的 I/O 会失败），再由维护 worker 用 `importDataDisk({backend:"opfs"})` 写入，页面紧接着重载 —— 同样不需要停机器。`resetDataDisk({backend:"opfs"})` 只在机器没起来时跑（开机前、`clearData`），清掉 OPFS 目录；老的 IndexedDB 盘由 `resetPersistentData()` 按 `kwdisk:*` 前缀一起删。
+- **单主标签**：`claimDataDisk()` 使用 Web Lock `dshweb-data-disk-owner`；未获锁走 follower（SharedWorker，不建 VM）。没有 Web Locks 的浏览器仍用持久盘：OPFS 的 meta 文件锁保证只有一个写者，第二个标签页会打不开盘并如实报错。
+- **生命周期**：localStorage 的 `dshweb-data:lifecycle` 标记（`pagehide` 阶段 IDB 事务不保证落盘，所以必须是同步写入）；启动标 `unclean`，`pagehide` 先写 `clean` 再 `machine.sync()`；`reload` 导航不提示异常关闭。
 - **Tailscale 节点身份**：IndexedDB `dshweb-tailscale`（`kv/node`：machine/node/disco 三把私钥 + 注册信息）。只在 VM Worker 里读写，页面永远拿不到；节点身份丢了就等于换了一台设备（旧节点会留在 tailnet 里）。
 - **重置**：`control("clearData")` 写 `sessionStorage`，下次启动在创建 Worker 前由 `resetPersistentData()` 删除 `dshweb-*`（含 `dshweb-data`、`dshweb-tailscale`）与全部 `kwdisk:*`。
 

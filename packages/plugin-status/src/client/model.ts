@@ -45,6 +45,8 @@ export interface MachineStatus {
     readonly identity?: string | null;
     readonly notice?: string | null;
     readonly storagePersisted?: boolean | null;
+    /** 实际后端：`opfs`（默认）或 `idb`（快照模式 / 环境不支持）。 */
+    readonly backend?: string | null;
   };
   readonly dsh?: {
     readonly state?: string;
@@ -242,7 +244,7 @@ export function describeStatus(status: MachineStatus | null): {
     { label: "运行时长", value: formatUptime(status.uptimeMs) },
     {
       label: "数据盘",
-      value: `${pick(DISK_MODE_TEXT[disk.mode ?? ""], pick(disk.mode, "—"))} · ${formatMiB(disk.sizeMiB)}`,
+      value: `${pick(DISK_MODE_TEXT[disk.mode ?? ""], pick(disk.mode, "—"))} · ${formatMiB(disk.sizeMiB)}${disk.backend === undefined || disk.backend === null ? "" : ` · ${disk.backend}`}`,
     },
     {
       label: "网络",

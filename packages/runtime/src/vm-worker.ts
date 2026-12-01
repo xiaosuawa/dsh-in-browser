@@ -4,9 +4,12 @@
  * Worker 里原生跑，文件操作回这边。没有机器快照：数据盘（IndexedDB 里的 CowDisk）是唯一跨会话状态。
  */
 import {
+  clearMovedDataDisk,
   createKernel,
   bundledKernelUrl,
+  dataDiskInfo,
   loadKernelModule,
+  migrateDataDisk,
   type CreateKernelOptions,
   type DiskSpec,
   type HostCommandContext,
@@ -128,8 +131,14 @@ let nodeVersion: string | null = null;
 let starting: Promise<void> | null = null;
 /** 只编译一次内核：盘 spec 与 createKernel 用的是同一份 module。 */
 let kernelModule: WebAssembly.Module | null = null;
-let dataDiskMode: "persistent" | "snapshot" = "persistent";
 let dataDiskSizeMiB = 512;
+/**
+ * 数据盘后端：只有 OPFS（后端可写的同步文件句柄，不再是每块一次 IndexedDB 事务）。
+ *
+ * 没有 IndexedDB 回退：OPFS 不可用时机器起不来并如实报错，不会悄悄换一块"看起来能用"的盘。
+ * 老 IndexedDB 盘在启动时被自动搬到 OPFS（见 {@link migrateDataDiskToOpfs}）。
+ */
+const DATA_DISK_BACKEND = "opfs" as const;
 /**
  * 数据盘的实况。
  *
@@ -217,13 +226,46 @@ async function sh(
 }
 
 /**
+ * 把老的 IndexedDB 数据盘一次性搬到 OPFS（老用户自动迁移）。
+ *
+ * 只在"OPFS 还没有盘 + IndexedDB 有一块没被 fence 的盘"时发生。搬完 unkernel 会把
+ * IndexedDB 那份 fence 掉（身份改成 `… moved=opfs` 的墓碑，旧 SDK 再也不会往里写），
+ * 块在后台分批删；删到一半页面关掉，下次启动接着删。
+ *
+ * 必须在 `createKernel` 之前跑：迁移要求盘没有被挂载。
+ */
+async function migrateDataDiskToOpfs(): Promise<void> {
+  const spec = { name: DATA_DISK_NAME, version: DATA_DISK_VERSION };
+  const opfs = await dataDiskInfo({ ...spec, backend: "opfs" });
+  if (opfs.exists) return;
+  const idb = await dataDiskInfo({ ...spec, backend: "idb" });
+  if (!idb.exists || idb.fenced === true) return;
+  progress("迁移数据盘到 OPFS");
+  const result = await migrateDataDisk({
+    ...spec,
+    log,
+    onProgress: ({ done, total }) => {
+      if (total > 0) progress(`迁移数据盘到 OPFS（${String(done)}/${String(total)}）`);
+    },
+  });
+  log(
+    `[data] migrated ${String(result.blocks)} blocks ` +
+      `(${String(Math.round(result.bytes / 1048576))} MiB) from IndexedDB to OPFS`,
+  );
+  // 后台删已 fence 的块：分批事务、可中断，页面中途关掉下次接着删。
+  void clearMovedDataDisk({ ...spec, log }).catch((error: unknown) => {
+    log(`[data] cannot clear the moved IndexedDB blocks yet: ${errorText(error)}`);
+  });
+}
+
+/**
  * 内核参数：`/dev/wda` 是发行版，`wdb` 是数据盘，`wdc` 是 `/opt/dsh` 的只读 erofs。
  * 没有 9p、也没有宿主侧的文件副本。
  *
  * 盘/网全部是 **spec**（内核 worker 模式只收纯数据：`BlockDevice`/`NetBackend` 对象不能跨
  * 线程），由内层 Worker 自己构建：
  * `{kind:"http", readOnly:true}` → `BaseDisk` + `HttpBase.open(strict)`，
- * `{kind:"data"}` → `openDataDisk` 的 IndexedDB 后端。
+ * `{kind:"data"}` → `openDataDisk` 的 OPFS / IndexedDB 后端。
  */
 async function kernelOptions(memoryMiB: number, cpus: number): Promise<CreateKernelOptions> {
   // 发行版（wda）之后依次是：数据盘（wdb）、`/opt/dsh` 的 erofs（wdc）。erofs 必须单文件
@@ -233,11 +275,10 @@ async function kernelOptions(memoryMiB: number, cpus: number): Promise<CreateKer
     {
       kind: "data",
       template: "bundled",
-      backend: "idb",
+      backend: DATA_DISK_BACKEND,
       name: DATA_DISK_NAME,
       version: DATA_DISK_VERSION,
       size: dataDiskSizeMiB * 1024 * 1024,
-      mode: dataDiskMode,
     },
     // 只读 erofs spec：逻辑 URL 走 Service Worker 的 `serveSplitAsset`（SW 把 `Range` 翻译到
     // `.part-NN.bin` 分片并应答 `206` + `Content-Range`）。`readOnly` 让 unkernel 用
@@ -2325,6 +2366,8 @@ function resetMetrics(): void {
 
 async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   progress("启动内核");
+  // 老 IndexedDB 盘要在盘被挂载之前搬完；搬不动就让启动失败（没有 IndexedDB 回退）。
+  await migrateDataDiskToOpfs();
   const options = await kernelOptions(memoryMiB, cpus);
   const startedAt = performance.now();
   // 内核跑在内层 Worker；`shared: true` 让 console/输入/帧/vsock 走 SAB
@@ -3244,7 +3287,6 @@ async function start(message: Extract<MainToWorker, { type: "start" }>): Promise
   capabilityPool.reset();
   previewPool.reset();
   guestProcess.reset();
-  dataDiskMode = message.dataDiskMode ?? "persistent";
   dataDiskSizeMiB =
     message.dataDiskSizeMiB !== undefined &&
     Number.isInteger(message.dataDiskSizeMiB) &&
@@ -3341,6 +3383,7 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
           capabilityPort,
           ...(tcpDataPort > 0 ? { tcpDataPort } : {}),
           dataDiskPersistent: workerDataDisk?.persistent,
+          dataDiskBackend: DATA_DISK_BACKEND,
           dataDiskIdentity: workerDataDisk?.identity,
           dataDiskSizeMiB:
             workerDataDisk?.size === undefined
@@ -3507,6 +3550,35 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
         });
       } catch (error) {
         post({ type: "tailscale-result", id, ok: false, message: errorText(error) });
+      }
+    })();
+    return;
+  }
+  // 数据盘维护：导出走内核 worker 里的盘（机器在跑也能导出），detach 把盘摘下来给导入让路。
+  if (msg.type === "data-disk") {
+    const id = msg.id;
+    void (async () => {
+      try {
+        if (vm === null) {
+          throw new Error("the kernel is not running: it has no data disk to export or detach");
+        }
+        if (msg.op === "detach") {
+          await vm.detachDisk(0);
+          log("[data] detached the data disk from the running kernel");
+          post({ type: "data-disk-result", id, ok: true });
+          return;
+        }
+        const result = await vm.exportDisk(0);
+        post({
+          type: "data-disk-result",
+          id,
+          ok: true,
+          parts: result.parts,
+          blocks: result.blocks,
+          size: result.size,
+        });
+      } catch (error) {
+        post({ type: "data-disk-result", id, ok: false, message: errorText(error) });
       }
     })();
     return;

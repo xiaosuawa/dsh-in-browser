@@ -85,8 +85,6 @@ export type MainToWorker =
       readonly type: "start";
       readonly memoryMiB: number;
       readonly cpus: number;
-      /** 数据盘模式；第二个标签页应传 `snapshot`，避免两个标签页同时写同一块 IndexedDB 盘。 */
-      readonly dataDiskMode?: "persistent" | "snapshot";
       /** 数据盘大小（MiB）。默认 512；只在新建或扩容时生效。 */
       readonly dataDiskSizeMiB?: number;
       /** 网络配置；缺省为关闭。只服务 guest 里的命令（curl/apk 等）。 */
@@ -125,6 +123,14 @@ export type MainToWorker =
     }
   /** 试连一个 guest 端口，只看成不成（调试用）。 */
   | { readonly type: "connect-probe"; readonly id: number; readonly port: number }
+  /**
+   * 数据盘维护（导出 / 摘盘）。
+   *
+   * `export` 由**内核 worker** 读盘（`WorkerKernel.exportDisk`）：机器在跑也能导出，不需要
+   * 停机器；`detach` 把盘从运行中的内核摘下来（guest 之后的 I/O 会失败），给"导入前必须先
+   * 释放句柄"用 —— 页面紧接着就会重载。
+   */
+  | { readonly type: "data-disk"; readonly id: number; readonly op: "export" | "detach" }
   /**
    * Tailscale 节点控制。
    *
@@ -291,6 +297,19 @@ export type WorkerToMain =
       readonly snapshot?: TailscaleSnapshot | null;
     }
   /**
+   * `data-disk` 的回执：`export` 带 kwsparse 分片（`Blob` 能直接结构化克隆，不必自己搬
+   * 字节）、块数与盘大小。
+   */
+  | {
+      readonly type: "data-disk-result";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly message?: string;
+      readonly parts?: BlobPart[];
+      readonly blocks?: number;
+      readonly size?: number;
+    }
+  /**
    * Tailscale 的异步事件：交互登录 URL，或状态变化。
    *
    * `"state"` 事件不在这里 —— 它带节点的三把私钥，由 VM Worker 直接写 IndexedDB。
@@ -314,8 +333,13 @@ export type WorkerToMain =
        * 诚实报"数据面没就绪"，而不是假装成功）。
        */
       readonly tcpDataPort?: number;
-      /** 数据盘是否真的在 IndexedDB 里（false 表示降级为内存盘）。 */
+      /** 数据盘是否真的持久（false 表示降级为内存盘）。 */
       readonly dataDiskPersistent?: boolean;
+      /**
+       * 数据盘实际后端：`opfs`（默认，同步文件句柄）或 `idb`（快照模式 / 这个环境跑不了
+       * OpfsDisk / 打开时被拒）。降级原因见 `log`，不在这里猜。
+       */
+      readonly dataDiskBackend?: "opfs";
       /** 数据盘身份（诊断用）。 */
       readonly dataDiskIdentity?: string;
       /** 数据盘实际大小（MiB；模板本身可能有下限，因此不一定等于请求值）。 */

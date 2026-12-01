@@ -48,6 +48,14 @@ export interface MachineStatus {
     readonly debug: boolean;
   };
   readonly boot: { readonly currentPhase: string | null; readonly liveMs: number | null };
+  readonly dataDisk: {
+    readonly mode: "persistent" | "snapshot" | null;
+    readonly persistent: boolean;
+    readonly sizeMiB: number;
+    /** `opfs`（默认）或 `idb`（快照模式 / 环境不支持）；机器没起来时 null。 */
+    readonly backend: "idb" | "opfs" | null;
+    readonly notice: string | null;
+  };
 }
 
 /** 一条 guest 命令的结果（`vm.exec` 的原样返回）。 */

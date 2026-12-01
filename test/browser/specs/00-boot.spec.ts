@@ -21,6 +21,11 @@ test("boots to a live DSH with a running VM", async ({ session }) => {
   // cross-origin isolation 是 unkernel 的硬要求；服务端头丢了这里会先炸。
   expect(status.page.crossOriginIsolated).toBe(true);
 
+  // 数据盘默认落在 OPFS（同步文件句柄），不是 IndexedDB。静默降级会让这条先炸：
+  // 快照模式、非安全上下文或环境不支持时才会是 idb，那种情况要能在日志里看到原因。
+  expect(status.dataDisk.persistent).toBe(true);
+  expect(status.dataDisk.backend).toBe("opfs");
+
   const classes = await session.page.evaluate(() => [...document.body.classList]);
   expect(classes).toContain("live");
   expect(classes).not.toContain("failed");
@@ -43,4 +48,38 @@ test("the guest mounted the DSH erofs and the data disk", async ({ session }) =>
   expect(mounts.code).toBe(0);
   expect(mounts.stdout).toMatch(/ \/opt\/dsh erofs /u);
   expect(mounts.stdout).toMatch(/ \/data /u);
+});
+
+/**
+ * 导出数据盘**不需要停机器**：内核 worker 同时握着内存页与 OPFS 文件，`exportDisk` 直接
+ * 把内容交回来。这条同时验证导出确实是 gzip 的 kwsparse，而且导完机器仍在跑。
+ */
+test("exports the data disk while the machine keeps running", async ({ session }) => {
+  const probe = await session.exec("echo dshweb-export-probe > /data/dshhome/export-probe.txt");
+  expect(probe.code).toBe(0);
+
+  const result = await session.page.evaluate(async () => {
+    const exported = (await (globalThis as any).__dshwebControl("exportDataDisk")) as {
+      filename: string;
+      sizeBytes: number;
+      bytes: Uint8Array;
+    };
+    return {
+      filename: exported.filename,
+      sizeBytes: exported.sizeBytes,
+      length: exported.bytes.byteLength,
+      magic: [exported.bytes[0] ?? 0, exported.bytes[1] ?? 0],
+    };
+  });
+
+  expect(result.filename).toMatch(/^dshweb-data\.\d{4}-\d{2}-\d{2}\.kwsparse\.gz$/u);
+  expect(result.sizeBytes).toBeGreaterThan(0);
+  expect(result.length).toBeGreaterThan(0);
+  // gzip 魔数：导出的是压缩后的 kwsparse。
+  expect(result.magic).toEqual([0x1f, 0x8b]);
+
+  // 导出路径不许把机器停掉：内核 worker 的盘还挂在那儿。
+  const status = await session.status();
+  expect(status.vm.state).toBe("running");
+  expect(status.phase).toBe("live");
 });

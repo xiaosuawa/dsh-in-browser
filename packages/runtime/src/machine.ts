@@ -30,6 +30,9 @@ export const DEFAULT_CPUS = 2;
 /** Tailscale 控制请求（status / set-exit-node / forget）的等待上限。 */
 const TAILSCALE_TIMEOUT_MS = 15_000;
 
+/** 数据盘导出/摘盘的等待上限：大盘要读整盘并把分片交回来。 */
+const DATA_DISK_TIMEOUT_MS = 10 * 60 * 1000;
+
 /** 建议的 CPU 数：宿主线程数的一半，最多 {@link DEFAULT_CPUS}，至少 1。 */
 export function suggestedCpus(hardwareConcurrency = navigator.hardwareConcurrency): number {
   const half = Math.floor((hardwareConcurrency || 4) / 2);
@@ -49,8 +52,6 @@ export interface MachineOptions {
   readonly memoryMiB?: number;
   /** CPU 数。默认 {@link DEFAULT_CPUS}。 */
   readonly cpus?: number;
-  /** 数据盘模式；第二个标签页用 `snapshot`，避免并发写同一块 IndexedDB 盘。 */
-  readonly dataDiskMode?: "persistent" | "snapshot";
   /** 数据盘大小（MiB）。 */
   readonly dataDiskSizeMiB?: number;
   /** 网络配置；缺省关闭。 */
@@ -176,9 +177,6 @@ export class WorkerMachine {
         type: "start",
         memoryMiB: this.options.memoryMiB ?? 3072,
         cpus: this.options.cpus ?? DEFAULT_CPUS,
-        ...(this.options.dataDiskMode === undefined
-          ? {}
-          : { dataDiskMode: this.options.dataDiskMode }),
         ...(this.options.dataDiskSizeMiB === undefined
           ? {}
           : { dataDiskSizeMiB: this.options.dataDiskSizeMiB }),
@@ -223,6 +221,8 @@ export class WorkerMachine {
   tcpDataPort: number | undefined;
   /** 当前数据盘是否持久化；只用于诊断和 UI 提示。 */
   dataDiskPersistent: boolean | undefined;
+  /** 数据盘实际后端（`opfs` / `idb`）；ready 之前为 undefined。 */
+  dataDiskBackend: "opfs" | undefined;
   /** 数据盘身份；快照不匹配时可展示真实原因。 */
   dataDiskIdentity: string | undefined;
   /** 数据盘实际大小（MiB）。 */
@@ -330,6 +330,54 @@ export class WorkerMachine {
   /** 删掉保存在本机的节点身份（登录信息、私钥）。 */
   async tailscaleForget(): Promise<TailscaleSnapshot | null> {
     return await this.tailscaleRequest("forget");
+  }
+
+  /**
+   * 导出数据盘：由**内核 worker** 读盘并交回 kwsparse 分片。
+   *
+   * 机器在跑也能导出（内核 worker 同时握着内存页与存储），不需要停机器；导出的是已经
+   * flush 过的内容，调用方要先 `sync()` 才能拿到 guest 的最新写入。
+   */
+  async exportDataDisk(): Promise<{ parts: BlobPart[]; blocks: number; size: number }> {
+    const id = this.nextId++;
+    const result = deferred<{ parts: BlobPart[]; blocks: number; size: number }>();
+    this.dataDiskRequests.set(id, result);
+    this.worker.postMessage({ type: "data-disk", id, op: "export" } satisfies MainToWorker);
+    return await this.withDataDiskTimeout(id, result, "export");
+  }
+
+  /**
+   * 把数据盘从运行中的内核摘下来（guest 之后的 I/O 会失败）。
+   *
+   * 导入前必须这么做：OPFS 的句柄是独占的，内核 worker 不放手，别的 worker 打不开盘。
+   * 调用方紧接着就重载页面。
+   */
+  async detachDataDisk(): Promise<void> {
+    const id = this.nextId++;
+    const result = deferred<{ parts: BlobPart[]; blocks: number; size: number }>();
+    this.dataDiskRequests.set(id, result);
+    this.worker.postMessage({ type: "data-disk", id, op: "detach" } satisfies MainToWorker);
+    await this.withDataDiskTimeout(id, result, "detach");
+  }
+
+  private async withDataDiskTimeout<T extends { parts: BlobPart[]; blocks: number; size: number }>(
+    id: number,
+    result: ReturnType<typeof deferred<T>>,
+    op: string,
+  ): Promise<T> {
+    // 大盘导出可能很慢（读整盘 + 交回分片）：给 10 分钟，超时按真实错误 reject。
+    const timer = setTimeout(() => {
+      if (this.dataDiskRequests.delete(id)) {
+        result.reject(
+          new Error(`data disk ${op} timed out after ${DATA_DISK_TIMEOUT_MS / 1000} s`),
+        );
+      }
+    }, DATA_DISK_TIMEOUT_MS);
+    try {
+      return await result.promise;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private tailscaleRequest(
@@ -450,6 +498,10 @@ export class WorkerMachine {
     number,
     ReturnType<typeof deferred<TailscaleSnapshot | null>>
   >();
+  private readonly dataDiskRequests = new Map<
+    number,
+    ReturnType<typeof deferred<{ parts: BlobPart[]; blocks: number; size: number }>>
+  >();
 
   /** 关掉机器（释放内存）。 */
   stop(): void {
@@ -460,6 +512,10 @@ export class WorkerMachine {
       pending.reject(new Error("machine stopped"));
     }
     this.tailscaleRequests.clear();
+    for (const pending of this.dataDiskRequests.values()) {
+      pending.reject(new Error("machine stopped"));
+    }
+    this.dataDiskRequests.clear();
     this.state = "cold";
     this.started = null;
     this.capabilityPort = undefined;
@@ -517,6 +573,21 @@ export class WorkerMachine {
         resolve?.({ ok: message.ok, detail: message.detail });
         return;
       }
+      case "data-disk-result": {
+        const pending = this.dataDiskRequests.get(message.id);
+        this.dataDiskRequests.delete(message.id);
+        if (pending === undefined) return;
+        if (!message.ok) {
+          pending.reject(new Error(message.message ?? "data disk request failed"));
+        } else {
+          pending.resolve({
+            parts: message.parts ?? [],
+            blocks: message.blocks ?? 0,
+            size: message.size ?? 0,
+          });
+        }
+        return;
+      }
       case "tailscale-result": {
         const pending = this.tailscaleRequests.get(message.id);
         this.tailscaleRequests.delete(message.id);
@@ -543,6 +614,7 @@ export class WorkerMachine {
         this.capabilityPort = message.capabilityPort;
         this.tcpDataPort = message.tcpDataPort;
         this.dataDiskPersistent = message.dataDiskPersistent;
+        this.dataDiskBackend = message.dataDiskBackend;
         this.dataDiskIdentity = message.dataDiskIdentity;
         this.dataDiskSizeMiB = message.dataDiskSizeMiB;
         this.dataDiskNotice = message.dataDiskNotice;

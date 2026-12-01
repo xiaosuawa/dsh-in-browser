@@ -7,6 +7,7 @@
  * DSH 的 JS 在浏览器 Worker 里原生执行；页面自己的产物在 `/app-assets/`。
  */
 import type { PreviewFetchRequest } from "@dshweb/runtime/protocol";
+import { gzipBlob } from "unkernel/web";
 import { BUILD_ID } from "virtual:runtime-assets";
 import {
   WorkerMachine,
@@ -22,6 +23,10 @@ import {
   type TailscaleSnapshot,
 } from "@dshweb/runtime";
 import { createPageCapability, type PageCapability } from "@dshweb/runtime/capability/page-client";
+import {
+  createDataDiskMaintenance,
+  type DataDiskMaintenance,
+} from "@dshweb/runtime/data-disk-maintenance";
 import {
   announcePageAssets,
   loadRuntimeAssets,
@@ -859,6 +864,11 @@ interface MachineStatus {
     identity: string | null;
     /** 不是持久盘时的真实原因。 */
     notice: string | null;
+    /**
+     * 实际后端：`opfs`（默认，同步文件句柄）或 `idb`（快照模式 / 这个环境跑不了
+     * OpfsDisk / 打开时被拒）。机器没起来时为 null。
+     */
+    backend: "opfs" | null;
     /** 是否拿到 navigator.storage.persist()（null = 尚未申请）。 */
     storagePersisted: boolean | null;
   };
@@ -1104,17 +1114,18 @@ interface DataDiskLease {
 }
 
 /**
- * 单主标签：用 Web Locks 保证同一时刻只有一个页面写 `dshweb-data`。
- * Web Locks 直接提供"持有到页面关闭为止"的语义，不需要自己处理心跳与竞态；
- * 没有 Web Locks 的浏览器退到临时数据盘，不能让两个标签页同时写同一块盘。
+ * 单主标签：用 Web Locks 保证同一时刻只有一个页面跑 VM（也就只有一个写数据盘的人）。
+ * Web Locks 直接提供"持有到页面关闭为止"的语义，不需要自己处理心跳与竞态；没有 Web Locks
+ * 的浏览器没有这层保护，但 OPFS 盘自己是独占打开的（第二个标签页会打不开盘并如实报错）。
  */
 async function claimDataDisk(): Promise<DataDiskLease> {
   if (navigator.locks?.request === undefined) {
     showNotice(
-      "这个浏览器不支持 Web Locks；为避免两个标签页同时写坏数据盘，本页使用临时数据盘。",
+      "这个浏览器不支持 Web Locks；数据盘仍挂在 OPFS 上，OPFS 自己是独占的（第二个标签页打不开），" +
+        "所以这里直接使用持久数据盘。",
       "warn",
     );
-    return { mode: "snapshot", release: () => {} };
+    return { mode: "persistent", release: () => {} };
   }
 
   let settle!: (acquired: boolean) => void;
@@ -1294,34 +1305,60 @@ async function waitForControllerChange(timeoutMs: number): Promise<void> {
 // 数据盘数据面（HUD 按钮与 bridge 控制面共用同一份实现）
 
 /**
- * 导出 IndexedDB 里**已落盘**的数据盘块，编码成 unkernel 的 kwsparse 稀疏镜像。
+ * 数据盘维护（导出/导入/重置）。
  *
- * `write:false` + `onMismatch:"refuse"`：只读、绝不改盘；格式不匹配把真实原因抛给调用方。
- * 运行中导出可能漏掉页缓存里的最新写入（导出的是已提交的块），提示语里要说清。
+ * 全部走一个**一次性** dedicated worker（`data-disk-worker.ts`）：`OpfsDisk` 只能在那种
+ * worker 里读写，而且这些操作要独占打开盘 —— 机器运行时盘被内核 worker 拿着。
  */
-async function exportDataDiskImage(sizeMiB: number): Promise<DataDiskExport> {
-  const { dataDiskStore, encodeKwsparse } = await import("unkernel/web");
-  const sizeBytes = sizeMiB * 1024 * 1024;
-  const { store, identity } = dataDiskStore(sizeBytes, DATA_DISK_SPEC);
-  const index = await store.open(identity, { onMismatch: "refuse", write: false });
-  if (index.mismatch !== undefined) throw new Error(`data disk format mismatch: ${index.mismatch}`);
-  const blocks = await store.getBlocks([...index.keys]);
-  const image = encodeKwsparse({ size: sizeBytes, blockSize: 4096, blocks });
-  const filename = `dshweb-data.${new Date().toISOString().slice(0, 10)}.kwsparse`;
-  return { bytes: image, sizeBytes, filename };
+function dataDiskMaintenance(): DataDiskMaintenance {
+  return createDataDiskMaintenance({
+    name: DATA_DISK_SPEC.name,
+    version: DATA_DISK_SPEC.version,
+    createWorker: () =>
+      new Worker(new URL("./data-disk-worker.ts", import.meta.url), { type: "module" }),
+  });
 }
 
 /**
- * 用 kwsparse 字节替换持久数据盘。
+ * 导出数据盘，编码成 unkernel 的 kwsparse（gzip 后下载）。
  *
- * 必须先导入、再**重启**：unkernel 要求导入时盘没有被挂载；页面导航后新页面的
- * VM Worker 才会从新盘启动。
+ * 机器在跑时走内核 worker 的 `exportDisk`：内核同时握着内存页与 OPFS 文件，**不需要停
+ * 机器**；先 `sync` 再导出，拿到的就是 guest 已经确认落盘的内容。机器没起来（失败页）
+ * 才退回独占打开盘的维护 worker。
  */
-async function importDataDiskImage(bytes: Uint8Array, sizeMiB: number): Promise<DataDiskImport> {
+async function exportDataDiskImage(
+  sizeMiB: number,
+  machine: WorkerMachine | null,
+): Promise<DataDiskExport> {
+  let parts: BlobPart[];
+  if (machine !== null && machine.state === "running") {
+    await machine.sync().catch(() => undefined);
+    parts = (await machine.exportDataDisk()).parts;
+  } else {
+    // 维护 worker 交回的是普通 ArrayBuffer 上的字节；BlobPart 的泛型不接受
+    // 可能建在 SharedArrayBuffer 上的 Uint8Array，这里显式收窄。
+    parts = [(await dataDiskMaintenance().exportImage()) as unknown as BlobPart];
+  }
+  const blob = await gzipBlob(parts);
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const stamp = new Date().toISOString().slice(0, 10);
+  return { bytes, sizeBytes: sizeMiB * 1024 * 1024, filename: `dshweb-data.${stamp}.kwsparse.gz` };
+}
+
+/**
+ * 用 kwsparse 字节（可 gzip）替换持久数据盘。
+ *
+ * 机器在跑时要先把它从内核摘下来（`detachDisk`）：OPFS 的句柄是独占的，内核 worker 不
+ * 放手，别的 worker 打不开盘。摘完就导入，然后由调用方重载页面 —— 不需要停机器。
+ */
+async function importDataDiskImage(
+  bytes: Uint8Array,
+  sizeMiB: number,
+  machine: WorkerMachine | null,
+): Promise<DataDiskImport> {
   if (bytes.byteLength === 0) throw new Error("imported data disk image is empty");
-  const { importDataDisk } = await import("unkernel/web");
-  const result = await importDataDisk(bytes, { ...DATA_DISK_SPEC, size: sizeMiB * 1024 * 1024 });
-  return { blocks: result.blocks, sizeBytes: result.size };
+  if (machine !== null && machine.state === "running") await machine.detachDataDisk();
+  return await dataDiskMaintenance().importImage(bytes, sizeMiB * 1024 * 1024);
 }
 
 /** 触发浏览器下载；控制面（`download:true`）与 HUD 按钮共用。 */
@@ -1688,6 +1725,13 @@ async function main(): Promise<void> {
     ui.setProgress({ phase: "清理持久数据", detail: "重置数据盘" });
     const resetT0 = performance.now();
     const removed = await resetPersistentData();
+    // 数据盘可能在 OPFS 里（`kwdisk/<name>-<version>` 目录），那不是 IndexedDB 库，
+    // `resetPersistentData()` 看不到它：交给维护 worker 把两种后端都清掉。
+    try {
+      await dataDiskMaintenance().reset();
+    } catch (error) {
+      console.warn(`[dshweb] cannot reset the OPFS data disk: ${String(error)}`);
+    }
     state.freshMs = Math.round(performance.now() - resetT0);
     console.log(`[dshweb] data disk reset: removed ${removed.join(", ") || "(nothing)"}`);
   }
@@ -1994,6 +2038,7 @@ async function main(): Promise<void> {
       sizeMiB: currentDataDiskSizeMiB(),
       identity: machine?.dataDiskIdentity ?? null,
       notice: machine?.dataDiskNotice ?? null,
+      backend: machine?.dataDiskBackend ?? null,
       storagePersisted: state.storagePersisted,
     },
     dsh: {
@@ -2570,15 +2615,10 @@ async function main(): Promise<void> {
             "this page does not own the persistent data disk; nothing has been committed",
           );
         }
-        const result = await exportDataDiskImage(currentDataDiskSizeMiB());
+        const result = await exportDataDiskImage(currentDataDiskSizeMiB(), machine);
         if ((payload as { download?: unknown } | undefined)?.download === true) {
           triggerDownload(result.bytes, result.filename);
-          // 运行中导出只拿到已提交的块；VM 没在跑时盘是关着的，导出就是完整的。
-          const running = machine?.state === "running";
-          showNotice(
-            `已导出数据盘（${mib(result.bytes.byteLength)}）${running ? "：只包含已落盘的块" : ""}`,
-            "info",
-          );
+          showNotice(`已导出数据盘（${mib(result.bytes.byteLength)}，gzip）`, "info");
         }
         return result;
       }
@@ -2591,7 +2631,7 @@ async function main(): Promise<void> {
           );
         }
         const bytes = await toByteArray(payload);
-        const result = await importDataDiskImage(bytes, currentDataDiskSizeMiB());
+        const result = await importDataDiskImage(bytes, currentDataDiskSizeMiB(), machine);
         scheduleReload(location.href, 600);
         return result;
       }
@@ -2912,7 +2952,6 @@ async function main(): Promise<void> {
     worker,
     memoryMiB,
     cpus,
-    dataDiskMode: lease.mode,
     dataDiskSizeMiB: dataDiskMiB,
     // 网络：wisp 服务器、HTTP 路由或启用 tailnet 任一成立才装网卡。
     ...(machineNetwork === undefined ? {} : { network: machineNetwork }),
@@ -2993,8 +3032,8 @@ async function main(): Promise<void> {
     const reason =
       lease.mode === "snapshot"
         ? "另一个标签页持有持久数据盘。"
-        : (machine.dataDiskNotice ?? "IndexedDB 不可用。");
-    showNotice(`本页使用临时数据盘，会话/插件/配置的改动不会保留。${reason}`, "warn");
+        : (machine.dataDiskNotice ?? "OPFS 不可用。");
+    showNotice(`本页没有持久数据盘，会话/插件/配置的改动不会保留。${reason}`, "warn");
   } else if (wasUnclean && navigationType !== "reload") {
     showNotice("上次页面未正常关闭；已从持久数据盘启动，会话和配置应仍在。", "info");
   }
