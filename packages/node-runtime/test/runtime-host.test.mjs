@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { gzipSync } from "node:zlib";
 import test from "node:test";
 
 import {
@@ -16,7 +15,7 @@ import {
   encodeRuntimeFrame,
   startRuntimeChild,
 } from "../src/index.ts";
-import { encodeTreeBlob } from "../src/fs-tree.ts";
+import { encodeDshIndex } from "../src/dsh-index.ts";
 import { createHostTransport } from "./host-fs.mjs";
 
 const vendor = join(import.meta.dirname, "..", "vendor");
@@ -31,7 +30,7 @@ const toShared = (bytes) => {
 };
 
 const TREE_PROBE_CONTENT = "#!/bin/sh\necho fake-dsh\n";
-const treeBlob = encodeTreeBlob([
+const dshIndexBytes = encodeDshIndex([
   { path: "dshweb", type: "d", mode: 0o755, size: 0, mtimeMs: 0 },
   {
     path: "dshweb/boot.sh",
@@ -39,13 +38,12 @@ const treeBlob = encodeTreeBlob([
     mode: 0o644,
     size: Buffer.byteLength(TREE_PROBE_CONTENT),
     mtimeMs: 0,
-    compressed: gzipSync(Buffer.from(TREE_PROBE_CONTENT)),
   },
 ]);
 const assets = {
   index,
   nodeLib: toShared(libBytes),
-  tree: toShared(treeBlob),
+  dshIndex: toShared(dshIndexBytes),
 };
 
 /**
@@ -58,15 +56,32 @@ const assets = {
 function createMappedTransport(realRoot, extraSync) {
   const inner = createHostTransport();
   const keys = ["path", "from", "to", "existing", "next", "prefix"];
-  const map = (value) =>
-    typeof value === "string" && (value === "/host" || value.startsWith("/host/"))
-      ? `${realRoot}${value.slice("/host".length)}`
-      : value;
+  const map = (value) => {
+    if (typeof value !== "string") return value;
+    if (value === "/host" || value.startsWith("/host/")) {
+      return `${realRoot}${value.slice("/host".length)}`;
+    }
+    // `/opt/dsh` 的字节由 capd 提供（镜像盘），测试里落在一个临时目录。
+    if (value === "/opt/dsh" || value.startsWith("/opt/dsh/")) {
+      return `${realRoot}/dsh${value.slice("/opt/dsh".length)}`;
+    }
+    return value;
+  };
   /** 反向映射：capability 后端必须回 posix 名字空间（capd 本来就是），否则模块加载器拿到的 realpath 是平台路径。 */
   const unmap = (value) =>
     typeof value === "string" && value.startsWith(realRoot)
       ? `/host${value.slice(realRoot.length).replaceAll("\\", "/")}`
       : value;
+  // `statv`/`readv` 的路径在 JSON body 里：只映 params 会让批量请求拿到没映射的 `/host/...`。
+  const mapBody = (method, body) => {
+    if (body === undefined || body.byteLength === 0) return body;
+    if (method !== "statv" && method !== "readv") return body;
+    const request = JSON.parse(new TextDecoder().decode(body));
+    if (!Array.isArray(request.paths)) return body;
+    return new TextEncoder().encode(
+      JSON.stringify({ ...request, paths: request.paths.map((path) => map(path)) }),
+    );
+  };
   return {
     sync(method, params = {}, body) {
       // 测试注入的额外能力（proc-dump/kill 等）：返回 undefined 表示"没接管，走真实宿主 fs"。
@@ -78,7 +93,7 @@ function createMappedTransport(realRoot, extraSync) {
       for (const key of keys) {
         if (typeof next[key] === "string") next[key] = map(next[key]);
       }
-      const result = inner.sync(method, next, body);
+      const result = inner.sync(method, next, mapBody(method, body));
       if (method === "realpath" && result.value !== null && typeof result.value === "object") {
         result.value = { ...result.value, path: unmap(result.value.path) };
       }
@@ -170,7 +185,7 @@ test("帧编解码：binary chunk 走 transfer；陌生消息返回 null；坏�
   );
   assert.throws(
     () => decodeRuntimeFrame({ v: 1, k: "boot", index: { version: "24.22.3" }, pid: 1 }),
-    /nodeLib\/tree must be SharedArrayBuffer/,
+    /nodeLib\/dshIndex must be SharedArrayBuffer/,
   );
 
   // start 帧：script / eval 二选一（eval 是 guest `node -e` 的执行体）。
@@ -229,7 +244,7 @@ test("supervisor：boot 带 SAB 资产 → hello → start-ok → stdout/stderr 
   assert.equal(boot.k, "boot");
   assert.equal(boot.index.version, index.version);
   assert.ok(boot.nodeLib instanceof SharedArrayBuffer);
-  assert.ok(boot.tree instanceof SharedArrayBuffer);
+  assert.ok(boot.dshIndex instanceof SharedArrayBuffer);
   assert.deepEqual(boot.capPort, { fake: "port" });
   assert.equal(typeof boot.pid, "number");
 
@@ -300,10 +315,10 @@ test("supervisor：boot-fail / 坏帧不静默", async () => {
   scripted.child.send({
     v: 1,
     k: "boot-fail",
-    message: "DSH tree container magic mismatch",
+    message: "DSH index is not valid JSON",
     code: "ERR_TREE_BAD",
   });
-  await assert.rejects(pending, /tree container magic mismatch/);
+  await assert.rejects(pending, /DSH index is not valid JSON/);
   host.dispose();
 });
 
@@ -311,6 +326,8 @@ test("父子两端（进程内）：hello 自检读只读树 + 脚本经自己�
   const dir = mkdtempSync(join(tmpdir(), "dshweb-runtime-host-"));
   const work = join(dir, "work");
   mkdirSync(work);
+  mkdirSync(join(dir, "dsh", "dshweb"), { recursive: true });
+  writeFileSync(join(dir, "dsh", "dshweb", "boot.sh"), TREE_PROBE_CONTENT);
   const scriptPath = join(work, "a.js");
   writeFileSync(
     scriptPath,
@@ -411,6 +428,8 @@ test("父子两端（进程内）：脚本 catch 掉 process.exit 的哨兵也�
   // 真 Node 的 process.exit 不可 catch；我们的哨兵只是让当前栈停下。退出决定（emit exit +
   // exit 帧）必须在抛之前落地，否则 `try { process.exit(6) } catch {}` 会退成 0。
   const dir = mkdtempSync(join(tmpdir(), "dshweb-runtime-exit-swallow-"));
+  mkdirSync(join(dir, "dsh", "dshweb"), { recursive: true });
+  writeFileSync(join(dir, "dsh", "dshweb", "boot.sh"), TREE_PROBE_CONTENT);
   const work = join(dir, "work");
   mkdirSync(work);
   const scriptPath = join(work, "swallow.js");

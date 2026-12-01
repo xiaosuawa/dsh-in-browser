@@ -35,8 +35,11 @@ const MANIFEST_OUT = join(APP_ROOT, ".generated", "runtime-assets.json");
 /** 文件名里的哈希长度：sha256 前 16 位十六进制（64 bit），碰撞概率可忽略且 URL 短。 */
 const HASH_CHARS = 16;
 
-/** 单个静态文件必须小于 Cloudflare Pages 的 25 MiB 上限；16 MiB 给压缩/代理留余量。 */
-const PART_BYTES = 16 * 1024 * 1024;
+/**
+ * 单个静态文件必须小于 Cloudflare Pages 的 25 MiB 上限；8 MiB 给压缩/代理留余量，也让
+ * "服务器不支持 Range" 时的整片回退不至于一次就下掉半个镜像。
+ */
+const PART_BYTES = 8 * 1024 * 1024;
 
 interface AssetPart {
   readonly path: string;
@@ -140,8 +143,8 @@ mkdirSync(dirname(MANIFEST_OUT), { recursive: true });
 // 只保留本轮发布的 hash 文件；旧固定名/旧 hash 全部清掉。
 resetDirectory(
   IMAGES,
-  /^(?:dsh-tree\.[0-9a-f]{16}(?:\.part-\d{2})?\.bin|alpine\.[0-9a-f]{16}(?:\.part-\d{2})?\.(?:bin|erofs))$/u,
-  ["dsh-tree.bin", "alpine.erofs"],
+  /^(?:dsh-index\.[0-9a-f]{16}\.json|(?:dsh|alpine)\.[0-9a-f]{16}(?:\.part-\d{2})?\.(?:bin|erofs))$/u,
+  ["dsh-index.json", "dsh.erofs", "alpine.erofs"],
 );
 resetDirectory(
   OUT,
@@ -169,11 +172,27 @@ const assets = {
     ".bundle.gz",
     "/node-runtime",
   ),
-  tree: publishParts(
-    resolve(REPO, "packages", "image", "dist", "dsh-tree.bin"),
+  /**
+   * `/opt/dsh` 的索引（~1 MB）：宿主需要的唯一一份元数据。
+   *
+   * 内容是 `dshErofs`（guest 的只读盘），页面**不**下载它 —— VM Worker 按 Range 懒读。
+   */
+  dshIndex: publish(
+    resolve(REPO, "packages", "image", "dist", "dsh-index.json"),
     IMAGES,
-    "dsh-tree",
-    { logical: ".bin", part: ".bin" },
+    "dsh-index",
+    ".json",
+    "/images",
+  ),
+  /**
+   * `/opt/dsh` 的 erofs。同样按 8 MiB 分片发布：逻辑 URL 由 Service Worker 的
+   * `serveSplitAsset` 应答（它把 `Range` 翻译到具体分片），所以分片不会让 Range 失效。
+   */
+  dshErofs: publishParts(
+    resolve(REPO, "packages", "image", "dist", "dsh.erofs"),
+    IMAGES,
+    "dsh",
+    { logical: ".erofs", part: ".bin" },
     "/images",
   ),
   distro: publishParts(

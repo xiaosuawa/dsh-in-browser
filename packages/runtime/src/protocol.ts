@@ -11,8 +11,8 @@ import type { LibIndex } from "@dshweb/node-runtime";
 /** 主线程 → VM worker。 */
 export type MainToWorker =
   /**
-   * 起机器。没有镜像参数：`/opt/dsh` 的只读树由 VM worker 自己取宿主容器并挂成 9p
-   * （capd 与 boot.sh 都在树里）。
+   * 起机器。没有镜像参数：`/opt/dsh` 是 erofs 只读盘（`/dev/wdc`），由 VM worker 自己按
+   * Range 懒读并挂载（capd 与 boot.sh 都在盘里）。
    *
    * 没有快照、没有密钥：这台机器是可丢弃的，持久状态只在数据盘上。
    */
@@ -153,7 +153,8 @@ export type MainToWorker =
   /** 把 guest 的脏页刷盘（pagehide 的 best-effort）。 */
   | { readonly type: "sync" }
   /**
-   * 页面统一投递的运行时资产（树容器 + Node 库）；VM Worker 用它做 9p 的数据源。
+   * 页面统一投递的运行时资产（`/opt/dsh` 索引 + Node 库）。VM Worker 只接收不用（`/opt/dsh`
+   * 的内容在那块 erofs 盘上），DSH Worker 用索引建只读树视图。
    * 形状与 DSH Worker 收到的完全一致，见文件末尾 {@link PageAssetsMessage}。
    *
    * 这条消息**不是**机器命令：它由页面在创建 Worker 后单独投递，DSH Worker 也收同一份。
@@ -237,7 +238,17 @@ export type WorkerToMain =
       readonly cpus?: number;
     }
   /** 起不来。`message` 必须是**真实原因**，不要包装。 */
-  | { readonly type: "failed"; readonly message: string }
+  | {
+      readonly type: "failed";
+      readonly message: string;
+      /**
+       * 失败时内核是否还活着。
+       *
+       * 启动分两段：内核起来之后的失败（挂盘、capd、DSH）通常**不拆 VM**，guest 里的 shell
+       * 仍然可用 —— 抢救面板据此决定要不要给"打开终端"。
+       */
+      readonly vmRunning?: boolean;
+    }
   /**
    * guest 里的能力进程退出了（运行期崩溃，或启动阶段没起来）。
    *
@@ -529,8 +540,8 @@ export interface PageRuntimeAssets {
   readonly index: LibIndex;
   /** `node-runtime/node-lib.bundle` 的字节（Node 自己的 lib 源码）。 */
   readonly nodeLib: SharedArrayBuffer;
-  /** `images/dsh-tree.bin` 的字节（`DSHTREE1` 容器）。 */
-  readonly tree: SharedArrayBuffer;
+  /** `images/dsh-index.json` 的字节（`/opt/dsh` 的索引：元数据 + 模块提示）。 */
+  readonly dshIndex: SharedArrayBuffer;
   /** rustls wasm（可选；缺失时 node:tls 保持不可用）。 */
   readonly tlsWasm?: SharedArrayBuffer;
 }
@@ -627,7 +638,7 @@ export function createPageAssetsReceiver(
         settle?.({
           index: message.index,
           nodeLib: message.nodeLib,
-          tree: message.tree,
+          dshIndex: message.dshIndex,
           ...(message.tlsWasm === undefined ? {} : { tlsWasm: message.tlsWasm }),
         });
         settle = null;

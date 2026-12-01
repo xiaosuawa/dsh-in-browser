@@ -13,7 +13,7 @@ import { assembleThreadRuntime, type AssembledRuntime } from "./assemble.ts";
 import type { LibIndex } from "./bundle.ts";
 import { runEvalEntry } from "./eval-entry.ts";
 import type { CapabilitySyncTransport } from "./fs-capd.ts";
-import { parseTreeBlob, type TreeVolume } from "./fs-tree.ts";
+import { parseDshIndex, type DshIndex } from "./dsh-index.ts";
 import type { ThreadEnvironment } from "./thread-message-codec.ts";
 import type { WorkerThreadsRuntime } from "./worker-threads.ts";
 
@@ -25,14 +25,14 @@ export interface ThreadBootAssets {
   readonly nodeLib: ThreadBytes;
 }
 
-export interface ThreadBootTree {
+export interface ThreadBootDshIndex {
   readonly mountPath: string;
   readonly volume: ThreadBytes;
 }
 
 export interface ThreadBootPayload {
   readonly assets: ThreadBootAssets;
-  readonly tree?: ThreadBootTree;
+  readonly dshIndex?: ThreadBootDshIndex;
 }
 
 const invalid = (detail: string): never => {
@@ -50,7 +50,7 @@ const bytesOf = (value: unknown, field: string): Uint8Array => {
 
 export interface ParsedThreadBootPayload {
   readonly assets: { readonly index: LibIndex; readonly bytes: Uint8Array };
-  readonly tree?: { readonly mountPath: string; readonly volume: TreeVolume };
+  readonly dshIndex?: { readonly mountPath: string; readonly index: DshIndex };
 }
 
 /**
@@ -75,22 +75,23 @@ export function parseThreadBootPayload(value: unknown): ParsedThreadBootPayload 
     return invalid("assets.index must be the lib bundle index ({version, modules, ...})");
   }
   const bytes = bytesOf(assetRecord.nodeLib, "assets.nodeLib");
-  const rawTree = record.tree;
-  let tree: ParsedThreadBootPayload["tree"];
-  if (rawTree !== undefined) {
-    if (typeof rawTree !== "object" || rawTree === null) return invalid("tree must be an object");
-    const treeRecord = rawTree as Record<string, unknown>;
-    if (typeof treeRecord.mountPath !== "string" || !treeRecord.mountPath.startsWith("/")) {
-      return invalid("tree.mountPath must be an absolute guest path");
+  const rawIndex = record.dshIndex;
+  let dshIndex: ParsedThreadBootPayload["dshIndex"];
+  if (rawIndex !== undefined) {
+    if (typeof rawIndex !== "object" || rawIndex === null)
+      return invalid("dshIndex must be an object");
+    const indexRecord2 = rawIndex as Record<string, unknown>;
+    if (typeof indexRecord2.mountPath !== "string" || !indexRecord2.mountPath.startsWith("/")) {
+      return invalid("dshIndex.mountPath must be an absolute guest path");
     }
-    tree = {
-      mountPath: treeRecord.mountPath,
-      volume: parseTreeBlob(bytesOf(treeRecord.volume, "tree.volume")),
+    dshIndex = {
+      mountPath: indexRecord2.mountPath,
+      index: parseDshIndex(bytesOf(indexRecord2.volume, "dshIndex.volume")),
     };
   }
   return {
     assets: { index: index as unknown as LibIndex, bytes },
-    ...(tree === undefined ? {} : { tree }),
+    ...(dshIndex === undefined ? {} : { dshIndex }),
   };
 }
 
@@ -149,7 +150,7 @@ export function bootstrapThreadRuntime(options: ThreadBootstrapOptions): ThreadB
     env: options.environment.env,
     stdout: { write: options.writeStdout },
     stderr: { write: options.writeStderr },
-    ...(boot.tree === undefined ? {} : { tree: boot.tree }),
+    ...(boot.dshIndex === undefined ? {} : { dshIndex: boot.dshIndex }),
     proc: false,
     installGlobals: true,
     threadId: options.threadId,

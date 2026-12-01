@@ -5,7 +5,6 @@
 # 与 `vite.config.ts` 的 dev/preview 头保持一致；Pages 上不能漏。
 #
 # 大产物 `/images/*.part-NN.bin` 是构建期切出的静态分片（内容 hash 命名），可长期缓存。
-# 树容器与 erofs 的拼装/懒读在页面与 VM Worker 里完成，不需要 Functions。
 
 /*
   Cross-Origin-Opener-Policy: same-origin

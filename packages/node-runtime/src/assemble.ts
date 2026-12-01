@@ -22,13 +22,10 @@ import type { NodePtyBackend } from "./pty-shim.ts";
 
 import { createWorkerThreadsModule, type WorkerThreadsRuntime } from "./worker-threads.ts";
 import { createProcFsHost, type ProcFsOptions } from "./proc-fs.ts";
-import {
-  createOverlayFsHost,
-  createTreeFsHost,
-  normalizeAbsolute,
-  type FsAlias,
-  type TreeVolume,
-} from "./fs-tree.ts";
+import type { DshIndex } from "./dsh-index.ts";
+import { createIndexFsHost } from "./fs-index.ts";
+import { createOverlayFsHost, type FsAlias } from "./fs-overlay.ts";
+import type { FsHost } from "./fs-host.ts";
 import { createTreeLocalRoute, type TreeLocalRoute } from "./fs-local-route.ts";
 import { FdTable } from "./fs/fd-table.ts";
 import { createNodeRuntime, type NodeRuntime } from "./index.ts";
@@ -83,9 +80,10 @@ export interface AssembleRuntimeOptions {
    * `aliases` 把宿主侧软链路径（`$DSH_HOME/.../node_modules/<官方 scope>`）也归到树里，
    * 否则从 profile 目录出发的模块解析会整条绕过树。
    */
-  readonly tree?: {
+  readonly dshIndex?: {
     readonly mountPath: string;
-    readonly volume: TreeVolume;
+    /** guest 里那棵只读树的索引（只有元数据；字节在 erofs 里，走 capd 读）。 */
+    readonly index: DshIndex;
     readonly aliases?: readonly FsAlias[];
   };
   /**
@@ -155,12 +153,16 @@ function createCapdKillHost(
  * （挂载点下、别名前缀、挂载链祖先都归树），否则 `fs.promises` 会绕回 capd，比同步路径更慢。
  * 这里另建一个 tree host 实例：共享同一个 `TreeVolume`，只有 fd 表独立，不额外占内存。
  */
-function createAsyncLocalRoute(tree: AssembleRuntimeOptions["tree"]): TreeLocalRoute | undefined {
-  if (tree === undefined) return undefined;
+function createAsyncLocalRoute(
+  options: AssembleRuntimeOptions["dshIndex"],
+  host: FsHost | undefined,
+): TreeLocalRoute | undefined {
+  if (options === undefined || host === undefined) return undefined;
   return createTreeLocalRoute({
-    mountPath: tree.mountPath,
-    host: createTreeFsHost(tree.volume, normalizeAbsolute(tree.mountPath)),
-    ...(tree.aliases === undefined ? {} : { aliases: tree.aliases }),
+    mountPath: options.mountPath,
+    host,
+    metadataOnly: true,
+    ...(options.aliases === undefined ? {} : { aliases: options.aliases }),
   });
 }
 
@@ -168,14 +170,21 @@ export function assembleRuntime(options: AssembleRuntimeOptions): AssembledRunti
   // 父侧运行时（探针/宿主 transport/测试）同样只有一张 fd 表；tag 用默认 1。
   const fdTable = new FdTable();
   const capdFs = createCapdFsHost(options.transport, fdTable);
-  const treeFs =
-    options.tree === undefined
+  // 索引宿主：元数据来自索引（JSON），内容来自 capd；`/opt/dsh` 的字节在 guest 的 erofs 里。
+  const indexFs =
+    options.dshIndex === undefined
       ? undefined
-      : createTreeFsHost(options.tree.volume, options.tree.mountPath, fdTable);
+      : createIndexFsHost(options.dshIndex.index, options.dshIndex.mountPath, capdFs, fdTable);
   const rawHost =
-    options.tree === undefined || treeFs === undefined
+    options.dshIndex === undefined || indexFs === undefined
       ? capdFs
-      : createOverlayFsHost(options.tree.mountPath, treeFs, capdFs, options.tree.aliases, fdTable);
+      : createOverlayFsHost(
+          options.dshIndex.mountPath,
+          indexFs,
+          capdFs,
+          options.dshIndex.aliases,
+          fdTable,
+        );
   // `/proc` 虚拟视图**在最外层**：终端 inspector 的 readdir/stat/readlink 走 capd 的
   // 批量快照（TTL 100/50 ms），缓存独立，数据盘写操作不会影响它。
   const procHost =
@@ -192,14 +201,14 @@ export function assembleRuntime(options: AssembleRuntimeOptions): AssembledRunti
   // 真异步 fs（fs.promises）：只有传输层带异步 fetch 时才装，否则 binding 退回
   // "microtask 包同步"（探针/宿主 fs 单测行为不变）。挂到最外层 fsHost 上，
   // binding 由 `createFsBinding(host.fs)` 建，拿到的就是这一个对象；属性不可枚举。
-  const localRoute = createAsyncLocalRoute(options.tree);
+  const localRoute = createAsyncLocalRoute(options.dshIndex, indexFs);
   let asyncFs: AsyncFsHost | undefined;
   if (typeof options.transport.request === "function") {
     asyncFs = createAsyncCapdFsHost(options.transport, {
       fdTable,
       cwd: () => options.cwd,
       selfPid: () => runtimePid,
-      ...(treeFs === undefined ? {} : { treeHost: treeFs }),
+      ...(indexFs === undefined ? {} : { treeHost: indexFs }),
       ...(procHost === undefined ? {} : { procHost }),
       ...(localRoute === undefined ? {} : { local: localRoute.route, localLink: localRoute.link }),
     });
@@ -275,7 +284,7 @@ export function assembleRuntime(options: AssembleRuntimeOptions): AssembledRunti
     builtinRequire: runtime.require,
     process: runtime.process,
     // 容器索引：树内文件的 format/预降级结果直接可用，免运行期 acorn（见 module-loader 的 stats）。
-    ...(options.tree === undefined ? {} : { tree: options.tree }),
+    ...(options.dshIndex === undefined ? {} : { dshIndex: options.dshIndex }),
   };
   const loader = new ModuleLoader(loaderOptions);
   runtime.setModuleLoader(loader);

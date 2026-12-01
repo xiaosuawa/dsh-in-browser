@@ -27,7 +27,7 @@ test("parseThreadBootPayload：缺资产/树路径不对一律 EINVAL", () => {
     () =>
       parseThreadBootPayload({
         assets: { index: { version: "x", modules: {} }, nodeLib: new ArrayBuffer(0) },
-        tree: { mountPath: "relative", volume: new ArrayBuffer(0) },
+        dshIndex: { mountPath: "relative", volume: new ArrayBuffer(0) },
       }),
     (error) => error.code === "EINVAL",
   );
@@ -35,7 +35,7 @@ test("parseThreadBootPayload：缺资产/树路径不对一律 EINVAL", () => {
     assets: { index: { version: "x", modules: {} }, nodeLib: new Uint8Array([1, 2, 3]) },
   });
   assert.deepEqual([...parsed.assets.bytes], [1, 2, 3]);
-  assert.equal(parsed.tree, undefined);
+  assert.equal(parsed.dshIndex, undefined);
 });
 
 test("真线程里 bootstrapThreadRuntime + runEntry：线程身份/env/脚本执行", async () => {

@@ -8,14 +8,11 @@ import * as hostFs from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { tmpdir } from "node:os";
 import test, { after } from "node:test";
-import { gzipSync } from "node:zlib";
 import { createCapdFsHost } from "../src/fs-capd.ts";
-import {
-  createOverlayFsHost,
-  createTreeFsHost,
-  encodeTreeBlob,
-  parseTreeBlob,
-} from "../src/fs-tree.ts";
+import { encodeDshIndex, parseDshIndex } from "../src/dsh-index.ts";
+import { createIndexFsHost } from "../src/fs-index.ts";
+import { createOverlayFsHost } from "../src/fs-overlay.ts";
+import { createIndexContent } from "./lib/index-content.mjs";
 import { createNodeRuntime } from "../src/index.ts";
 import { createNodeAddonShim } from "../src/addon-shim.ts";
 import { ModuleLoader, toFileUrl } from "../src/module-loader.ts";
@@ -294,21 +291,23 @@ function createContainerLoader(files) {
     mode: 0o644,
     size: encoder.encode(file.content).byteLength,
     mtimeMs: 1_700_000_000_000 + index,
-    compressed: gzipSync(encoder.encode(file.content)),
     ...(file.format === undefined ? {} : { format: file.format }),
     ...(file.lowered === undefined ? {} : { lowered: file.lowered }),
   }));
-  const volume = parseTreeBlob(encodeTreeBlob(records));
-  const treeFs = createTreeFsHost(volume, "/");
+  const index = parseDshIndex(encodeDshIndex(records));
+  const contents = Object.fromEntries(
+    Object.entries(files).map(([path, file]) => [`/${path}`, file.content]),
+  );
+  const treeFs = createIndexFsHost(index, "/", createIndexContent(contents).host);
   const loader = new ModuleLoader({
     fs: treeFs,
     path: posix,
     als: runtime.als,
     builtinRequire: runtime.require,
     process: { cwd: () => "/" },
-    tree: { mountPath: "/", volume },
+    dshIndex: { mountPath: "/", index },
   });
-  return { loader, volume };
+  return { loader, index };
 }
 
 test("容器 v2：命中构建期 format/预降级 → 运行期零 acorn", () => {
@@ -464,7 +463,8 @@ test("profile 软链别名：模块身份用 realpath，import.meta.resolve 找�
     mode: 0o644,
     size: encoder.encode(content).byteLength,
     mtimeMs,
-    compressed: gzipSync(encoder.encode(content)),
+    // 只给测试用：内容宿主的字节来源（`encodeDshIndex` 忽略这个字段）。
+    source: content,
   });
   const records = [
     dir("node_modules"),
@@ -486,8 +486,13 @@ test("profile 软链别名：模块身份用 realpath，import.meta.resolve 找�
       4,
     ),
   ];
-  const volume = parseTreeBlob(encodeTreeBlob(records));
-  const treeFs = createTreeFsHost(volume, mount);
+  const index = parseDshIndex(encodeDshIndex(records));
+  const contents = Object.fromEntries(
+    records
+      .filter((record) => record.type === "f" && record.source !== undefined)
+      .map((record) => [`${mount}/${record.path}`, record.source]),
+  );
+  const treeFs = createIndexFsHost(index, mount, createIndexContent(contents).host);
   const overlay = createOverlayFsHost(mount, treeFs, fsHost, [
     {
       from: "/data/dshhome/profiles/web/node_modules/@deepseek-ai",
@@ -500,7 +505,7 @@ test("profile 软链别名：模块身份用 realpath，import.meta.resolve 找�
     als: runtime.als,
     builtinRequire: runtime.require,
     process: { cwd: () => "/" },
-    tree: { mountPath: mount, volume },
+    dshIndex: { mountPath: mount, index },
   });
   const aliasEntry =
     "/data/dshhome/profiles/web/node_modules/@deepseek-ai/dsh-web-app/lib/index.js";
@@ -527,14 +532,30 @@ test("profile 软链别名：模块身份用 realpath，import.meta.resolve 找�
 /** 记下宿主往返的方法名；`sync()` 是唯一会过 capability lane 的入口。 */
 function countingTransport() {
   const calls = [];
+  /** 每次 `readv` 带了几个路径：用来断言"批量读 manifest"没有被重复发起。 */
+  const readvBatchSizes = [];
   const base = createHostTransport();
+  // 同步 lane 的请求与响应共用一块共享内存：响应超了整单失败（真实实现是
+  // ERR_DSH_CAP_SYNC_TOO_LARGE）。不模拟这条，`readv` 读大文件的退回路径就测不到。
+  const syncBodyLimit = 1024 * 1024;
   const transport = {
     sync(method, params, body) {
       calls.push(method);
-      return base.sync(method, params, body);
+      if (method === "readv" && body !== undefined && body.byteLength > 0) {
+        const request = JSON.parse(new TextDecoder().decode(body));
+        if (Array.isArray(request.paths)) readvBatchSizes.push(request.paths.length);
+      }
+      const result = base.sync(method, params, body);
+      if (result.body.byteLength > syncBodyLimit) {
+        throw Object.assign(new Error("ERR_DSH_CAP_SYNC_TOO_LARGE"), {
+          code: "ERR_DSH_CAP_SYNC_TOO_LARGE",
+        });
+      }
+      return result;
     },
+    syncBodyLimit,
   };
-  return { calls, transport };
+  return { calls, readvBatchSizes, transport };
 }
 
 /** 关掉批量原语的同一份宿主：走逐条回退路径（用来对照语义与往返次数）。 */
@@ -631,8 +652,9 @@ test("600 KiB 未超 readv 单文件上限：一次 readv 预取，内容仍然�
 });
 
 test("超过 readv 单文件上限（7 MiB）：退回 fd-open + fd-read 分片，内容仍然完整", () => {
-  // 上限在 fs-capd 的 MAX_READV_BATCH_BYTES（7 MiB）；这里写一个 8 MiB 的模块，
-  // 断言预取被拒绝后真的退化成 open/read 循环，而不是静默截断。
+  // 上限在 fs-capd 的 MAX_READV_BATCH_BYTES（7 MiB）；这里写一个 8 MiB 的模块。
+  // 加载器不再自己记尺寸（`readFileBytes` 是唯一实现），所以会先试一次 readv、被拒之后
+  // 退化成 open/read 循环 —— 代价是大文件多一次失败往返，换来"读文件"只有一套逻辑。
   const bigPath = join(root, "huge.cjs");
   const padBytes = 8 * 1024 * 1024;
   hostFs.writeFileSync(
@@ -656,6 +678,37 @@ test("超过 readv 单文件上限（7 MiB）：退回 fd-open + fd-read 分片�
   assert.equal(exports.marker, "huge");
   assert.equal(exports.pad, padBytes, "大文件内容必须完整读回");
   const kinds = calls.reduce((all, method) => ({ ...all, [method]: (all[method] ?? 0) + 1 }), {});
-  assert.equal(kinds["readv"], undefined, "超过单文件上限不该尝试 readv");
+  assert.equal(kinds["readv"], 1, `超过上限只试一次 readv：${JSON.stringify(kinds)}`);
   assert.ok(kinds["fd-read"] >= 2, `8 MiB 要分片读：${JSON.stringify(kinds)}`);
+});
+test("nearestManifestEntry 命中缓存：同目录的第二个文件不再重读祖先 package.json", () => {
+  // 一个包里成百上千个 `.js` 都要问"最近的 package.json 在哪"。以前每次都从当前目录
+  // 读到 `/`，发一次批量 readv；缓存之后第二个文件不该再发批量读。
+  const dir = hostFs.mkdtempSync(join(tmpdir(), "dshweb-manifest-"));
+  try {
+    hostFs.mkdirSync(join(dir, "pkg"), { recursive: true });
+    hostFs.writeFileSync(join(dir, "package.json"), '{"name":"root"}');
+    hostFs.writeFileSync(join(dir, "pkg", "package.json"), '{"name":"pkg"}');
+    hostFs.writeFileSync(join(dir, "pkg", "a.js"), "module.exports = 1;\n");
+    hostFs.writeFileSync(join(dir, "pkg", "b.js"), "module.exports = 2;\n");
+    const { readvBatchSizes, transport } = countingTransport();
+    const loader = new ModuleLoader({
+      fs: createCapdFsHost(transport),
+      path: runtime.require("node:path"),
+      als: runtime.als,
+      builtinRequire: runtime.require,
+      process: runtime.process,
+    });
+    loader.load(join(dir, "pkg", "a.js"));
+    const afterFirst = readvBatchSizes.length;
+    assert.ok(afterFirst >= 1, "第一个文件要读一次祖先链");
+    loader.load(join(dir, "pkg", "b.js"));
+    assert.deepEqual(
+      readvBatchSizes.slice(afterFirst),
+      [1],
+      `第二个文件只该读它自己：${JSON.stringify(readvBatchSizes)}`,
+    );
+  } finally {
+    hostFs.rmSync(dir, { recursive: true, force: true });
+  }
 });

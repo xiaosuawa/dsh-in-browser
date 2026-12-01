@@ -7,6 +7,7 @@
  * DSH 的 JS 在浏览器 Worker 里原生执行；页面自己的产物在 `/app-assets/`。
  */
 import type { PreviewFetchRequest } from "@dshweb/runtime/protocol";
+import { BUILD_ID } from "virtual:runtime-assets";
 import {
   WorkerMachine,
   indexedDbLifecycleMarker,
@@ -50,7 +51,7 @@ const PHASES: readonly string[] = [
   "启动内核",
   "挂载 /opt/dsh",
   "挂载数据盘",
-  "等待环境就绪",
+  "等待操作服务就绪",
   "启动 DSH",
   "连接主机",
 ];
@@ -64,9 +65,9 @@ const PHASE_HINTS: Readonly<Record<string, string>> = {
   加载内核: "正在加载 Linux 内核…",
   准备数据盘: "正在准备数据盘…",
   启动内核: "正在启动内核…",
-  挂载数据盘: "正在挂载数据盘…",
   "挂载 /opt/dsh": "正在挂载 DeepSeek Harness 镜像…",
-  等待环境就绪: "等待文件与进程服务就绪…",
+  挂载数据盘: "正在挂载数据盘…",
+  等待操作服务就绪: "等待操作服务就绪…",
   "启动 DSH": "正在启动 DeepSeek Harness…",
   连接主机: "正在连接另一个标签页里的主机…",
 };
@@ -1099,8 +1100,13 @@ async function installServiceWorker(): Promise<ServiceWorkerState> {
     throw new Error("Service Worker is unavailable in this browser");
   // dev 下 Vite 只转译源码路径（`/sw.ts`）；生产构建产出 `/sw.js`。
   // SW 源码放在包根，这样它的默认 scope 才能到 `/`（放 src/ 里最大只到 /src/）。
+  //
+  // 注册 URL 带构建号：模块 SW 的更新只比对**入口脚本**字节，而资产清单是入口 import 的
+  // `virtual:runtime-assets` —— 镜像重建后 `sw.ts` 一个字节都没变，浏览器就不会装新 SW，
+  // 页面拿到新清单、SW 还用旧清单（分片 URL 对不上 → 读盘 EIO）。构建号进 URL 后，
+  // 清单一变就一定有新 SW。
   const url = import.meta.env.DEV ? "/sw.ts" : "/sw.js";
-  const registration = await navigator.serviceWorker.register(url, {
+  const registration = await navigator.serviceWorker.register(`${url}?v=${BUILD_ID}`, {
     type: "module",
     scope: "/",
     // module SW 的 import 默认按 "imports" 走 HTTP 缓存：只改 sw 的依赖会拿旧模块，
@@ -1731,11 +1737,13 @@ async function main(): Promise<void> {
   // 控制面闭包读的就是这些变量（status 在机器还没起来时也能给完整快照）。
   let machine: WorkerMachine | null = null;
   let actualPersistent = false;
-  // 抢救面板的终端：VM 起来之后才有命令通道；VM 不在跑时如实报错（面板按阶段不渲染终端，
-  // 这里兜住"VM 刚好在失败后停掉"的竞态）。
-  rescueHost.machineRunning = () => machine?.state === "running";
+  // 抢救面板的终端：VM 起来之后才有命令通道。**判据是"内核还活着"**，不是"整机就绪"——
+  // 挂盘/capd/DSH 阶段的失败不拆 VM（见 `vm-worker` 的 `failed.vmRunning`），那正是最需要
+  // 终端去排障的时候。VM 不在跑时如实报错。
+  rescueHost.machineRunning = () =>
+    machine !== null && (machine.state === "running" || machine.kernelRunning);
   rescueHost.openTerminal = (size) => {
-    if (machine === null || machine.state !== "running") {
+    if (machine === null || (machine.state !== "running" && !machine.kernelRunning)) {
       throw new Error("the guest VM is not running; the terminal is unavailable");
     }
     return machine.openTerminal(size);
@@ -1922,7 +1930,7 @@ async function main(): Promise<void> {
   const FS_COPY_MAX_DEPTH = 64;
   /** 不浏览/不编辑的内核伪文件系统。 */
   const FS_BLOCKED: readonly string[] = ["/proc", "/sys", "/dev"];
-  /** 9p 只读镜像树：读写都直接给明确原因，不让用户对着 EROFS 猜。 */
+  /** `/opt/dsh` 只读 erofs 镜像：读写都直接给明确原因，不让用户对着 EROFS 猜。 */
   const FS_READONLY: readonly string[] = ["/opt/dsh"];
 
   const pageCap = (): PageCapability => {
@@ -2014,7 +2022,7 @@ async function main(): Promise<void> {
     guardReadPath(path);
     if (underAny(path, FS_READONLY)) {
       throw new Error(
-        `${path} is inside the read-only /opt/dsh image tree (9p read-only) and cannot be modified`,
+        `${path} is inside the read-only /opt/dsh image (erofs, mounted read-only) and cannot be modified`,
       );
     }
     return path;
@@ -2610,9 +2618,10 @@ async function main(): Promise<void> {
   // 声明必须在 `new Worker` 之后立刻发，否则 Worker 会先进入自己的 fetch fallback。
   announcePageAssets(worker);
 
-  // DSH Worker 与 VM 并行起：它要 Node 运行时资源与 `/opt/dsh` 的只读树，这些都不依赖 VM；
-  // DSH 启动器本身等页面把 capability 端口接好之后再放行。树由页面统一取一次、用 SAB
-  // 共享给两边（VM 侧做 9p 数据源），所以两边都不依赖对方的事件循环。
+  // DSH Worker 与 VM 并行起：它要 Node 运行时资源与 `/opt/dsh` 的索引，这些都不依赖 VM；
+  // DSH 启动器本身等页面把 capability 端口接好之后再放行。资产由页面统一取一次、用 SAB
+  // 共享给两个 Worker（VM 只接收不用：`/opt/dsh` 的内容在那块 erofs 盘上），所以两边都不
+  // 依赖对方的事件循环。
   state.dshCreatedAtMs = elapsedMs();
   const dsh = new Worker(new URL("./host-worker.ts", import.meta.url), {
     type: "module",
@@ -2664,7 +2673,7 @@ async function main(): Promise<void> {
 
   // 运行时资产：页面取一次，SAB 共享给两个 Worker。取失败时广播失败消息，让两个 Worker
   // 各自走 fetch fallback —— 页面不因此失败，错误仍由 fallback 给出（例如树缺失时提示
-  // 先跑 `pnpm image:blob`）。
+  // 先跑 `pnpm image:index`）。
   const assetsStartedAt = elapsedMs();
   void loadRuntimeAssets()
     .then((assets) => {

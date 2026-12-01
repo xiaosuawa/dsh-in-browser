@@ -9,12 +9,18 @@
  */
 
 import type { FsHost } from "../fs-host.ts";
-import { normalizeAbsolute } from "../fs-tree.ts";
+import { normalizeAbsolute } from "../fs-paths.ts";
 
 /** 命中本地只读树时异步宿主实际调用的宿主与路径（别名已经映射到树内）。 */
 export interface AsyncFsLocalRoute {
   readonly host: FsHost;
   readonly path: string;
+  /**
+   * `false`：这个宿主只回答**元数据**（stat/readdir/realpath/access）。`open`/`read` 必须
+   * 落回异步 lane —— 索引宿主的内容操作会转给同步 capd 宿主，在异步 lane 上调它会堵住
+   * 事件循环。
+   */
+  readonly content?: false;
 }
 
 /** 一条路径由哪个 backing 回答。 */

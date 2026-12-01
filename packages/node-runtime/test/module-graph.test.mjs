@@ -6,14 +6,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { gzipSync } from "node:zlib";
-import {
-  createOverlayFsHost,
-  createTreeFsHost,
-  encodeTreeBlob,
-  parseTreeBlob,
-  TREE_VERSION,
-} from "../src/fs-tree.ts";
+import { encodeDshIndex, parseDshIndex } from "../src/dsh-index.ts";
+import { createIndexFsHost } from "../src/fs-index.ts";
+import { createOverlayFsHost } from "../src/fs-overlay.ts";
+import { createIndexContent } from "./lib/index-content.mjs";
 import { createNodeRuntime } from "../src/index.ts";
 import { ModuleLoader } from "../src/module-loader.ts";
 
@@ -28,15 +24,19 @@ const runtime = createNodeRuntime({
 
 const encoder = new TextEncoder();
 const text = (value) => encoder.encode(value);
-const file = (path, content, format) => ({
-  path,
-  type: "f",
-  mode: 0o644,
-  size: text(content).byteLength,
-  mtimeMs: 1_700_000_000_000,
-  compressed: gzipSync(text(content)),
-  ...(format === undefined ? {} : { format }),
-});
+/** 索引里的路径 → 内容（"内容宿主"用它；生产里内容是 capd）。 */
+const contents = {};
+const file = (path, content, format) => {
+  contents[path] = content;
+  return {
+    path,
+    type: "f",
+    mode: 0o644,
+    size: text(content).byteLength,
+    mtimeMs: 1_700_000_000_000,
+    ...(format === undefined ? {} : { format }),
+  };
+};
 
 /** 两个包 a → b 的树；c 声明了镜像里不存在的 missing。 */
 const records = [
@@ -80,8 +80,11 @@ const graphData = {
   stats: { packages: 3, ambiguous: 0, dependencies: 1, missing: 1 },
 };
 
-const volume = parseTreeBlob(encodeTreeBlob(records, graphData));
-const tree = createTreeFsHost(volume, "/opt/dsh");
+const dshIndex = parseDshIndex(encodeDshIndex(records, graphData));
+const content = createIndexContent(
+  Object.fromEntries(Object.entries(contents).map(([path, text]) => [`/opt/dsh/${path}`, text])),
+);
+const tree = createIndexFsHost(dshIndex, "/opt/dsh", content.host);
 
 const createLoader = () =>
   new ModuleLoader({
@@ -90,24 +93,23 @@ const createLoader = () =>
     als: runtime.als,
     builtinRequire: runtime.require,
     process: runtime.process,
-    tree: { mountPath: "/opt/dsh", volume },
+    dshIndex: { mountPath: "/opt/dsh", index: dshIndex },
   });
 
-test("容器 v3 往返：模块图解析成 Map，索引/目录/依赖边都对得上", () => {
-  assert.equal(volume.version, TREE_VERSION);
-  assert.notEqual(volume.graph, undefined);
-  assert.equal(volume.graph.installRoot, "/opt/dsh");
-  assert.equal(volume.graph.packages.get("a"), "node_modules/a");
-  assert.equal(volume.graph.packages.get("b"), "node_modules/b");
-  assert.deepEqual([...volume.graph.packageRoots], ["node_modules"]);
-  assert.equal(volume.graph.dependencies.get("node_modules/a").get("b"), "node_modules/b");
-  assert.equal(volume.graph.dependencies.get("node_modules/c").get("missing"), null);
+test("索引往返：模块图解析成 Map，索引/目录/依赖边都对得上", () => {
+  assert.notEqual(dshIndex.graph, undefined);
+  assert.equal(dshIndex.graph.installRoot, "/opt/dsh");
+  assert.equal(dshIndex.graph.packages.get("a"), "node_modules/a");
+  assert.equal(dshIndex.graph.packages.get("b"), "node_modules/b");
+  assert.deepEqual([...dshIndex.graph.packageRoots], ["node_modules"]);
+  assert.equal(dshIndex.graph.dependencies.get("node_modules/a").get("b"), "node_modules/b");
+  assert.equal(dshIndex.graph.dependencies.get("node_modules/c").get("missing"), null);
 });
 
-test("没有模块图的容器仍能解析（v2/v1 兼容）：graph 为 undefined", () => {
-  const legacy = parseTreeBlob(encodeTreeBlob(records));
+test("没有模块图的索引仍能解析：graph 为 undefined", () => {
+  const legacy = parseDshIndex(encodeDshIndex(records));
   assert.equal(legacy.graph, undefined);
-  assert.equal(legacy.files, volume.files);
+  assert.equal(legacy.files, dshIndex.files);
 });
 
 test("模块图命中：裸说明符直接拿目标，不沿搜索链探测", () => {

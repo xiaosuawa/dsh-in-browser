@@ -17,9 +17,12 @@ test("mounts the DSH frontend in the preview iframe", async ({ session }) => {
   const mounted = await frame.evaluate(() => ({
     root: document.getElementById("root")?.childElementCount ?? 0,
     title: document.title,
+    text: document.body.innerText ?? "",
   }));
   expect(mounted.root).toBeGreaterThan(0);
-  expect(mounted.title.length).toBeGreaterThan(0);
+  expect(mounted.title).toMatch(/DeepSeek|Harness/u);
+  // 侧栏真的渲染了（不是只有骨架）：至少要有这两块界面文案之一。
+  expect(mounted.text).toMatch(/New Session|Workspaces/u);
 });
 
 test("serves the DSH frontend through the service-worker proxy", async ({ session }) => {
@@ -37,4 +40,32 @@ test("serves the DSH frontend through the service-worker proxy", async ({ sessio
   expect(result.status).toBe(200);
   expect(result.contentType ?? "").toContain("text/html");
   expect(result.body).toContain('id="root"');
+});
+
+/**
+ * **"DSH 起来了"的硬标志**（不看 console，看它自己干了什么）：
+ *
+ * 1. 前端加载的每一条请求都成功（≥10 条，且没有 4xx/5xx/网络错误）；
+ * 2. 它自己的 RPC 网关真的应答：`POST /api/session/list` 返回 200 + JSON 信封
+ *    （`{"type":"server-response",…}`，说明 webserver、会话认证、路由都通了）；
+ * 3. 页面没有未捕获异常。
+ *
+ * 之前只断言 `body.live`，DSH 内部报错时套件仍然全绿 —— 这条是补上的真验证。
+ */
+test("the DSH app really runs: no failed requests and a live RPC gateway", async ({ session }) => {
+  const status = await session.status();
+  expect(status.dsh.state).toBe("ready");
+
+  // 它在启动时发起的请求：数量够多（真的把前端资源拉全了），且没有一条失败。
+  expect(session.frameAudit.requests).toBeGreaterThan(10);
+  expect(session.frameAudit.failures).toEqual([]);
+
+  const rpc = await session.dshRequest("/api/session/list", { method: "POST", body: "{}" });
+  expect(rpc.status).toBe(200);
+  expect(rpc.contentType).toContain("application/json");
+  const payload = JSON.parse(rpc.body) as { type?: string };
+  // 请求体是空的，业务上必然失败；关键是**网关应答了**（认证/路由/序列化这条链是通的）。
+  expect(payload.type).toBe("server-response");
+
+  expect(session.errors).toEqual([]);
 });

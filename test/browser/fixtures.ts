@@ -66,6 +66,10 @@ export interface Session {
   readonly logs: ConsoleLine[];
   /** 未捕获异常（`pageerror`）；启动成功的套件里它必须是空的。 */
   readonly errors: string[];
+  /**
+   * DSH iframe（`/proxy/<port>/`）自己发出的请求：总数与失败（HTTP ≥ 400 或网络错误）。
+   */
+  readonly frameAudit: { requests: number; failures: string[] };
   status(): Promise<MachineStatus>;
   control<T = unknown>(op: string, payload?: unknown): Promise<T>;
   exec(command: string): Promise<ExecResult>;
@@ -90,6 +94,15 @@ export interface Session {
   runRescueCommand(command: string): Promise<{ screen: string; code: number }>;
   /** 等 DSH 前端 iframe（`/proxy/<port>/`）出现并返回它。 */
   dshFrame(timeoutMs?: number): Promise<import("@playwright/test").Frame>;
+  /**
+   * 在 DSH iframe 里发一条真实请求（带浏览器的会话 cookie），返回状态 + 响应体。
+   *
+   * 用来验证"web 服务 + 会话认证 + RPC 网关"这条链真的通：静态 HTML 能出来不代表它活着。
+   */
+  dshRequest(
+    path: string,
+    init?: { method?: string; body?: string },
+  ): Promise<{ status: number; contentType: string; body: string }>;
 }
 
 /** 冷启动预算：真 VM + DSH 冷启动在无头 Chromium 里是分钟级。 */
@@ -186,11 +199,31 @@ export const test = base.extend<object, { session: Session }>({
         logs.push(`[pageerror] ${error.message}`);
       });
 
+      // DSH iframe 自己的请求（不是页面主框架的）：前端启动会拉十几个资源 + RPC 调用，
+      // 有失败就说明它没正常起来。这比"console 里有没有 error"可靠得多。
+      const frameAudit: { requests: number; failures: string[] } = { requests: 0, failures: [] };
+      page.on("response", (response) => {
+        const request = response.request();
+        if (request.frame() === page.mainFrame()) return;
+        frameAudit.requests += 1;
+        if (response.status() >= 400) {
+          const path = new URL(response.url()).pathname;
+          frameAudit.failures.push(`${String(response.status())} ${request.method()} ${path}`);
+        }
+      });
+      page.on("requestfailed", (request) => {
+        if (request.frame() === page.mainFrame()) return;
+        frameAudit.failures.push(
+          `FAILED ${new URL(request.url()).pathname} ${request.failure()?.errorText ?? ""}`.trim(),
+        );
+      });
+
       const session: Session = {
         page,
         context,
         logs,
         errors,
+        frameAudit,
         status: () =>
           page.evaluate(() => (globalThis as any).__dshwebControl("status") as MachineStatus),
         control: <T>(op: string, payload?: unknown) =>
@@ -281,6 +314,33 @@ export const test = base.extend<object, { session: Session }>({
           )) as string;
           const match = new RegExp(`${marker}(\\d+)`).exec(screen);
           return { screen, code: match === null ? Number.NaN : Number(match[1]) };
+        },
+        dshRequest: async (path: string, init) => {
+          const frame = page.frames().find((candidate) => /\/proxy\/\d+\//u.test(candidate.url()));
+          if (frame === undefined) throw new Error("the DSH iframe is not mounted yet");
+          return frame.evaluate(
+            async ({ target, options }) => {
+              const headers: Record<string, string> = { accept: "application/json" };
+              if (options.body !== undefined) headers["content-type"] = "application/json";
+              const response = await fetch(target, {
+                method: options.method ?? "GET",
+                headers,
+                ...(options.body === undefined ? {} : { body: options.body }),
+              });
+              return {
+                status: response.status,
+                contentType: response.headers.get("content-type") ?? "",
+                body: await response.text(),
+              };
+            },
+            {
+              target: path,
+              options: {
+                method: init?.method ?? "GET",
+                ...(init?.body === undefined ? {} : { body: init.body }),
+              },
+            },
+          );
         },
         dshFrame: async (timeoutMs = BOOT_TIMEOUT_MS) => {
           const deadline = Date.now() + timeoutMs;

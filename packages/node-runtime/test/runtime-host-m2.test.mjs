@@ -10,7 +10,7 @@ import test from "node:test";
 
 import { createRuntimeHost, createStdioFsHost, startRuntimeChild } from "../src/runtime-host.ts";
 import { createCapdFsHost } from "../src/fs-capd.ts";
-import { encodeTreeBlob } from "../src/fs-tree.ts";
+import { encodeDshIndex } from "../src/dsh-index.ts";
 
 const vendor = join(import.meta.dirname, "..", "vendor");
 const index = JSON.parse(readFileSync(join(vendor, "index.json"), "utf8"));
@@ -21,7 +21,7 @@ const toShared = (bytes) => {
   return sab;
 };
 const TREE_PROBE = "#!/bin/sh\necho fake-dsh\n";
-const treeBlob = encodeTreeBlob([
+const dshIndexBytes = encodeDshIndex([
   { path: "dshweb", type: "d", mode: 0o755, size: 0, mtimeMs: 0 },
   {
     path: "dshweb/boot.sh",
@@ -32,7 +32,7 @@ const treeBlob = encodeTreeBlob([
     compressed: gzipSync(Buffer.from(TREE_PROBE)),
   },
 ]);
-const assets = { index, nodeLib: toShared(libBytes), tree: toShared(treeBlob) };
+const assets = { index, nodeLib: toShared(libBytes), dshIndex: toShared(dshIndexBytes) };
 
 /** 进程内假管道（与 runtime-host.test.mjs 同一套思路的最小版）。 */
 function createInProcessEndpoint(onChildScope) {

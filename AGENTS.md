@@ -1,20 +1,16 @@
 # AGENTS.md
 
-给在本仓库里干活的 agent：架构、边界、约束与踩坑依据。`README.md` 只讲“是什么、怎么跑”。
+面向本仓库的 agent 与开发者的架构、边界与硬约束说明。
 
 ---
 
-## 1. 不变量（改之前先读）
+## 1. 不变量
 
-1. **浏览器 Worker 里原生跑 DSH 的 JS**。VM 只提供真实边界（文件系统、进程、内核），不要让
-   DSH 回到模拟 CPU 上执行。
-2. **官方 DSH 一行不改**。平台差异只能落在：构建期（`packages/image`）、guest（`capd`）、
-   浏览器壳（`packages/app`）、Node 假面（`packages/node-runtime`）。
-3. **不伪造能力**：跑不了就返回真实错误并写清缺什么，不静默成功；错误与日志用正式英文。
-4. **Worker 里的 DSH webserver 不对网络暴露**。唯一客户端是页面桥；认证状态（launch token、
-   browser-session secret）只在 Worker 内、从 cordis 上下文实时读，不解析日志、不读快照。
-5. **每次改动都要能验证**（见 §9）。
-6. `packages/image/dsh/package.json` 与根 `catalog` 的 DSH 版本必须一致（`install.ts` 强校验）。
+1. **浏览器 Worker 原生执行 DSH JS**：VM 只提供文件系统、进程与内核边界。
+2. **官方 DSH 一行不改**：平台适配只能落在构建期（`packages/image`）、guest（`capd`）、浏览器壳（`packages/app`）与 Node 假面（`packages/node-runtime`）。
+3. **不伪造能力**：不支持的功能直接返回真实错误并写清缺项，不静默成功；错误与日志使用正式英文。
+4. **Worker 内 DSH webserver 不对外网暴露**：唯一客户端是页面桥；认证状态（launch token、browser-session secret）只在 Worker 内从 cordis 上下文实时读取，不解析日志、不读快照。
+5. **每次改动都需验证**（见 §9）。
 
 ---
 
@@ -24,24 +20,24 @@
 packages/
   app/            浏览器壳：启动 UI、VM Worker、host-worker（Broker + RuntimeHost）、Service Worker、iframe
   runtime/        机器生命周期、数据盘租约、capability broker/client、vm-worker 入口
-  node-runtime/   浏览器里的 Node：vendored Node 24 lib + bindings 假面 + 模块加载器
+  node-runtime/   浏览器内 Node：vendored Node 24 lib + bindings 假面 + 模块加载器
   capd/           Rust guest 守护进程（aarch64-musl），fs 能力 + AF_VSOCK
-  image/          镜像目录（dist/image = /opt/dsh）+ 树容器 + 构建/探针
+  image/          镜像目录（dist/image = /opt/dsh）+ 索引/erofs + 构建/探针
   guest/          guest 启动脚本 boot.sh / xdg-user-dir.sh
   tools/          开发期工具
 ```
 
-| 位置                                 | 性质                                                        | 删了会怎样                                          |
-| ------------------------------------ | ----------------------------------------------------------- | --------------------------------------------------- |
-| `packages/image/dsh/node_modules`    | 输入（约 470 MB / 42k 文件）                                | `pnpm image:tree` 重装                              |
-| `packages/image/dist/image`          | 最终镜像目录（= guest 的 `/opt/dsh`）                       | `pnpm image:build` 重建                             |
-| `packages/image/.work/deps/capd`     | capd 交叉编译产物                                           | `pnpm image:capd`                                   |
-| `packages/image/dist/dsh-tree.bin`   | `/opt/dsh` 的宿主只读容器（**发布物**）                     | `pnpm image:blob`                                   |
-| `packages/image/dist/alpine.erofs`   | 页面实际加载的 guest 发行版（worker:assets 发布为 hash 名） | `packages/image/distro/build-alpine.sh`             |
-| `packages/image/distro/`             | 自建 Alpine 发行版构建脚本/pins                             | 用 `build-alpine.sh` 重建                           |
-| `packages/node-runtime/vendor/`      | Node lib bundle（`index.json` + `node-lib.bundle`）         | `pnpm --filter @dshweb/node-runtime build:lib`      |
-| `packages/node-runtime/rustls-wasm/` | `assets/rustls.wasm` 的 Rust 源码（rustls 客户端 TLS）      | `pnpm --filter @dshweb/node-runtime build:tls-wasm` |
-| `packages/app/public/node-runtime/`  | 上面两份资源的拷贝                                          | `worker:assets` 重新拷                              |
+| 位置                                 | 性质                                                | 重建方式                                            |
+| ------------------------------------ | --------------------------------------------------- | --------------------------------------------------- |
+| `packages/image/dsh/node_modules`    | 输入树（只读）                                      | `pnpm image:tree`                                   |
+| `packages/image/dist/image`          | 最终镜像目录（= guest `/opt/dsh`）                  | `pnpm image:build`                                  |
+| `packages/image/.work/deps/capd`     | capd 交叉编译产物                                   | `pnpm image:capd`                                   |
+| `packages/image/dist/dsh-index.json` | `/opt/dsh` 元数据索引（发布物）                     | `pnpm image:index`                                  |
+| `packages/image/dist/dsh.erofs`      | `/opt/dsh` 只读镜像（发布物，挂为 wdc）             | `pnpm image:erofs`                                  |
+| `packages/image/dist/alpine.erofs`   | guest 发行版镜像（`worker:assets` 发布为 hash 名）  | `packages/image/distro/build-alpine.sh`             |
+| `packages/node-runtime/vendor/`      | Node lib bundle（`index.json` + `node-lib.bundle`） | `pnpm --filter @dshweb/node-runtime build:lib`      |
+| `packages/node-runtime/rustls-wasm/` | `assets/rustls.wasm` Rust 源码（客户端 TLS）        | `pnpm --filter @dshweb/node-runtime build:tls-wasm` |
+| `packages/app/public/node-runtime/`  | 上述两份资产的发布拷贝                              | `pnpm worker:assets`                                |
 
 ---
 
@@ -50,510 +46,222 @@ packages/
 ```text
 main.ts（页面主线程）
   ├─ installServiceWorker()
-  ├─ claimDataDisk()            ← 单主标签；拿不到锁 → follower（见多标签）
-  ├─ vm-worker (Worker)         ← unkernel SMP VM；取 dsh-tree.bin 挂成 9p，起 capd
-  ├─ host-worker (Worker)       ← 唯一的 host：Broker（SAB 同步/异步帧转发）
-  │                               + 一个 RuntimeHost（DSH 与普通 guest `node` 都从这里 spawn）
-  │                               + 每个子进程的线程服务 + 帧 relay
-  ├─ node-host-worker ×N        ← 唯一 NodeRuntime（DSH 主进程、guest `node` 命令）
-  │                               （线程是 node-thread-worker，由 host 侧 ThreadHost 起）
+  ├─ claimDataDisk()            ← 单主标签 Web Lock；未获锁走 follower
+  ├─ vm-worker (Worker)         ← unkernel SMP VM；/opt/dsh 为 erofs 盘（wdc），拉起 capd
+  ├─ host-worker (Worker)       ← 唯一 host：Broker（SAB 帧转发）+ RuntimeHost + 线程/relay 服务
+  ├─ node-host-worker ×N        ← 单进程 NodeRuntime（DSH 主进程及 guest `node` 命令）
+  │                               （线程为 node-thread-worker，由 host 侧 ThreadHost 创建）
   └─ iframe(/proxy/<port>)      ← 官方 DSH 前端（同源反向代理）
 ```
 
-| 环境             | 跑什么                                                                             | 关键约束                                                                                                                                  |
-| ---------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| 页面主线程       | 进度 UI、VM 生命周期、数据盘租约、桥接与 iframe 注入                               | 不能跑 unkernel（`Atomics.wait` 会冻死 UI）                                                                                               |
-| VM Worker        | unkernel 内核、9p 服务端（`/opt/dsh` 宿主树）、vsock 代理、`exec`/`sync`           | 9p handler 必须是本 Worker 自己的树（同步调用会卡住它的事件循环，依赖它会死锁 capd）                                                      |
-| host-worker      | Broker 转发循环 + supervisor + 一个 RuntimeHost + 每子进程线程服务、http/pty relay | **本线程绝不 `Atomics.wait`**（Broker 循环同线程，阻塞会死锁所有 lane）；`/data`、`/tmp` 走 capability（子进程用 async lane）；长任务要拆 |
-| node-host-worker | 一个 NodeRuntime：DSH CLI、guest `node` 命令（**同参数同能力**）                   | 同步 fs 只在这里；pty open 的阻塞也只在这里                                                                                               |
-| iframe           | 官方前端（`/proxy/<port>/` 同源反向代理）                                          | 静态资源走站点根/SW 缓存，`/api`、SSE、WS 走预览 relay                                                                                    |
+| 环境             | 职责                                                                        | 关键约束                                                                                   |
+| ---------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| 页面主线程       | UI、VM 生命周期、数据盘租约、桥接与 iframe                                  | 禁止跑 unkernel（`Atomics.wait` 会冻死 UI）                                                |
+| VM Worker        | unkernel、`/opt/dsh` erofs 盘（HTTP Range 懒读）、vsock 代理、`exec`/`sync` | 无 9p、无宿主侧文件副本                                                                    |
+| host-worker      | Broker 循环、supervisor、唯一 `RuntimeHost`、线程服务、http/pty relay       | **严禁 `Atomics.wait`**（同线程转发，阻塞即全局死锁）；`/data`、`/tmp` 走 async capability |
+| node-host-worker | 单个 `NodeRuntime`（DSH 与 guest `node` 同参数同能力）                      | 同步 fs 与 pty open 阻塞仅限此线程                                                         |
+| iframe           | 官方前端（`/proxy/<port>/`）                                                | 静态资源走根路径/SW 缓存，`/api`、SSE、WS 走预览 relay                                     |
 
-请求路由：
+### 请求路由
 
-| 流量                                          | 走哪条路                                                                                   |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `/`、`/app-assets/**`、`/images/**`、`/sw.js` | 页面自己的产物，SW 不拦                                                                    |
-| `/assets/**`、manifest/icon                   | SW：cache → 网络（`dsh-frontend.mjs` 构建期发射到根）                                      |
-| `/plugins/**`、插件绝对路径                   | SW → `clients.matchAll`（**必须 top-level**）→ 页面 `MessageChannel` → `pageFetch` → guest |
-| `/api/*`、SSE、`/plugins/events`              | SW `/proxy/<port>/` → 页面 relay → guest 真 listener                                       |
-| `ws://`                                       | `/proxy-ws.js` shim（SW 拦不到 WS）→ BroadcastChannel → 页面 relay → guest 原始 TCP        |
+| 流量                                          | 路由                                                                                   |
+| --------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `/`、`/app-assets/**`、`/images/**`、`/sw.js` | 页面自有产物，SW 不拦截                                                                |
+| `/assets/**`、manifest/icon                   | SW：cache → 网络（`dsh-frontend.mjs` 构建期生成到根）                                  |
+| `/plugins/**`、插件绝对路径                   | SW → `clients.matchAll`（必须 top-level）→ 页面 `MessageChannel` → `pageFetch` → guest |
+| `/api/*`、SSE、`/plugins/events`              | SW `/proxy/<port>/` → 页面 relay → guest 真 listener                                   |
+| `ws://`                                       | `/proxy-ws.js` shim → `BroadcastChannel` → 页面 relay → guest 原始 TCP                 |
 
-预览走同源 SW 反向代理：iframe 与父页面同源后，fetch/WebSocket/cookie 按普通网页语义走。
+### 启动失败页（抢救面板）
 
-**启动失败页（抢救面板）**：页面壳不会因为 DSH 失败就整页报废，能做的事按**卡在哪一段**给：
+- 实现在 `packages/app/src/rescue/`（懒加载分包，`main.ts` 的 `showRescue()` 用 `import()` 挂载到 `#rescue`）。
+- **VM 在跑、DSH 未起**：交互式终端 + 导出 + 清除。终端走 `machine.openTerminal()` → `terminal-open` 帧 → `vm.spawn(..., { pty: true })` 真 PTY，独立于 DSH 的 `GuestPtyFrame`。
+- **VM 未起**：仅导出 + 清除；`exportDataDisk` 直接读 IndexedDB 块，不依赖 VM。
+- 终端开在深色主题全屏弹窗（关闭仅隐藏，shell 继续运行）；内容在 xterm canvas 上，e2e/排障读 `__dshwebRescueText()`，不读 DOM。
+- 不做自动修复；`control("restart")` 须先在 guest 执行 `sync` 再重载，防止脏页丢失。
 
-- VM 在跑、DSH 没起来 → 交互式终端 + 导出 + 清除。终端是 `machine.openTerminal()` →
-  `terminal-open` 帧 → `vm.spawn(..., { pty: true })` 的**真 PTY**（行编辑、颜色、Ctrl-C、
-  全屏程序都是 guest 里的真行为），与 DSH 的 node-pty 通道（`GuestPtyFrame`）完全独立：
-  DSH 起不来时这条通道照样能用。
-- VM 也没起来 → 只剩导出与清除：这两件事只碰 IndexedDB 里已落盘的块，不需要 guest。
-  导出**不要求 VM 在跑**（`exportDataDisk` 只看本页是否持有持久盘）。
+### 预览/API 超时与连接池
 
-面板本身在 `packages/app/src/rescue/`，是**懒加载分包**（React + xterm，`main.ts` 的
-`showRescue()` 用 `import()`），正常启动不下载一个字节；`index.html` 里只有挂载点
-`#rescue`。版式：卡片里只有说明 + 按钮，终端开在**全屏弹窗**（固定深色主题 —— ANSI 调色板
-按深色底设计，浅色底上默认白字看不见），失败页的滚动条只留给错误日志；关掉弹窗只是隐藏，
-guest 里的 shell 继续跑。终端内容在 xterm 的 canvas 上，排障/e2e 读 `__dshwebRescueText()`，
-不要读 DOM。
-**不做任何自动修复**：坏掉的 profile patch 由用户在终端里自己改（改完点「重新启动」——
-`control("restart")` 会先在 guest 里 `sync`，否则重载等于断电，刚写的脏页会丢）。
+- **响应头期限**：`previewHeadTimeoutMs` 在 SW、页面 relay、VM 三层保持一致。普通预览 `180 s`；`/api/**` POST（DSH RPC）`30 min`。
+- **数据面**：预览走 capd TCP（`/tcp-connect` → token → 第二 vsock 端口 `token\n`/`OK\n` 握手 + 信用窗口；`OK\n` 同批多读字节属于载荷）。协议在 `node-runtime/src/net/capd-tcp.ts`，VM 侧连接器在 `runtime/src/capd-connect.ts`。
+- **连接池（`GuestConnectionPool`）**：每端口 12 条、idle `3 s`（须小于 guest keep-alive 的 `5 s`）。`GuestSocket.closed` 须同时 race `data.closed` 与 `streamFrom` 预读 EOF 的 `markPeerClosed()`，避免半关闭连接滞留池中；借出前核对 `since` 墙钟驱逐冻结期间超期连接（`stats.staleIdle`）；`reset()` 递增 generation 作废旧租约。桥接层不按方法特判、不自动重试。
+- **Transfer 安全**：Buffer `transfer` 前必须独立复制（`slice()` 只是 subarray）。
+- **保活与回收**：
+  - 页面每 `15 s` 在 `PreviewFetchReply` / `PreviewSocketFrame` 发 `ping`，VM 立即回 `pong {at}`（VM 不自建无请求定时器）。VM 侧 `5 min` 无页面帧回收（`pagehide` 显式 `dispose()`）；`visibilitychange` 发 `visibility(hidden)` 暂停看门狗，上限 `8 h`。
+  - 页面侧以 `pong.at`（VM 发送时刻）判活：`30 s` 无 pong 发一次 probe `ping`，`10 s` 内仍无新 pong 则关闭本地流/WS；若被关闭的是 `/api/remote.mux`，用当前无 token URL 重载 DSH iframe。
+  - WebSocket 升级超时 `WS_HANDSHAKE_TIMEOUT_MS` = `10 s`。
+- **SW 定向投递**：若已登记 `dshweb-preview-ready`（owner），SW 仅先问 owner（`PREVIEW_OWNER_ACCEPT_MS`），超时再广播给所有顶层页面，避免落选页泄漏 guest 连接。
 
-**预览/API 的响应头期限**：`previewHeadTimeoutMs` 是 SW、页面 relay、VM 三层共用的唯一判定
-（任何一层更短都会变成宿主的 504）。普通预览 180 s；**`/api/**` 的 POST 30 min** —— 它是
-DSH 的 RPC（`createWebConnectionRpc` 一次 `fetch` 等最终结果），插件安装被 DSH 自己的空闲
-计时器允许跑到 10 min 以上（`idleTimeoutMs`，每有输出就重置、没有总超时）。把 `pnpm view`
-的 10~22 s 当上限（60 s）或者把安装卡在 180 s，都会让前端先看到 504，再在
-`waitForInstall` 落空时显示"后端当前没有此安装任务"。
+### Service Worker 更新
 
-**SW 更新（永远不需要硬刷新）**：
+- `sw.ts` 的 `install` 必须 `event.waitUntil(scope.skipWaiting())`，`activate` 必须 `event.waitUntil(clients.claim())`。
+- 页面以 `{ updateViaCache: "none" }` 注册后主动调 `registration.update()`；`installing`/`waiting` 均为空时立即返回，不阻塞启动。
+- 新 SW 在 VM 启动前激活时重载页面一次（`sessionStorage` `10 s` 防环）；VM 已 live 后 SW 被替换不重载，仅记 warning。
+- 注入 iframe 的 `/proxy-ws.js?v=<BUILD_ID>` 须带版本参数防缓存钉死。
+- SW 更新逻辑须在生产构建（`vite preview`）下验证，dev 下 Vite HMR 会直接重载页面。
 
-- `sw.ts` 的 install 必须 `event.waitUntil(scope.skipWaiting())`：**不挂 `waitUntil`** 时 install
-  事件返回即可判活结束，裸 `skipWaiting()` 的 promise 会被丢掉，新版停在 `waiting` ——
-  表现就是"改了 SW 只有关掉所有标签页/硬刷新才生效"。activate 里的 `clients.claim()` 同理。
-- 页面启动时 `register(…, { updateViaCache: "none" })` 之后**主动** `registration.update()`。
-  module SW 的 import 默认按 `imports` 走 HTTP 缓存；浏览器自己的更新检查又按 24 h 节流，
-  软刷新可能一整晚都拿不到新版。**没有新版时必须零等待**（`installing`/`waiting` 都空就立即
-  返回），只有确实装上了新版才等它激活。
-- 新 worker 一接手就在 **VM 启动之前**把页面重载一次（`sessionStorage` 10 s 防环）：SW 与
-  应用是同一份协议的两半（预览 relay 的帧、`/plugins/**` 代取、`/proxy/<port>` 路由各写一份），
-  旧页面配新 SW 才是"改完不生效"的来源。已经 live 之后被换掉**不重载**（那等于凭空重启一台
-  正在跑的 VM），只打一条 warning，下一次刷新自动收敛。
-- 注入 iframe 的 shim URL 带 `?v=<BUILD_ID>`：`/proxy-ws.js` 没有内容 hash，不带版本会被
-  HTTP 缓存钉在旧版本 —— 页面换了而 shim 还是旧的，等于 WS 两端协议不一致。
-- 测这条路径必须在**生产构建**上跑：dev 下改 `sw.ts` 会触发 Vite 自己的 `page reload`，把
-  "页面自己发现新版"和"Vite 重载页面"混在一起（`tmp-sw-update-prod.mjs` 就是为这个写的）。
+### 多标签（owner + follower）
 
-**多标签（owner + follower）**：
-
-- owner 是唯一 VM/DSH 宿主（`claimDataDisk()` 抢 Web Lock）；follower 不建 VM。
-- `multi-tab-broker.js` 只做端口交换机（SharedWorker 不能创建子 Worker），负责登记 owner、
-  transfer `MessageChannel`、用 ping/pong 发现 owner 关闭/冻结。
-- follower 经 `RemoteOwner` RPC 让 owner 调真实 `WorkerMachine`，把 VM 端口 transfer 回来；
-  之后 HTTP/WS 数据面直连 VM。`owner-bye` 只会让 follower 进失败态，**不自动抢锁接管**
-  （owner 可能只是被冻结，抢锁会损坏数据盘）。
-- `/proxy-ws.js` 的 BroadcastChannel 是全标签共享的：顶层页面在设置 iframe `src` 前把本标签页
-  唯一的 tab id 写进 `sessionStorage`（同源 iframe 共享；**不要写 `contentWindow.name`** ——
-  iframe 可能已经导航到外部 origin，跨源属性赋值会抛异常并打断启动），所有 `ws-*` 消息带 `tab`。
-- **follower 的预览 WebSocket 要借 owner 的会话 cookie**（`preview-cookie` RPC）：cookie jar
-  是每页的（由本页见过的 `Set-Cookie` 建立），而 SW 只把预览 HTTP 问 owner —— follower 一条
-  响应都没见过，jar 永远空。它自己的 WS 却是本地数据面，升级请求于是不带会话，guest 的
-  `admit()` 回 **401**、`remote.mux` 无限重连（HTTP 一切正常，很容易误判成数据面坏了）。
-  guest 回 401 时丢掉本地缓存再借一次，否则一个轮换过的会话同样只能硬刷新恢复。
+- owner 持有 `claimDataDisk()` Web Lock；follower 不建 VM。
+- `multi-tab-broker.js`（SharedWorker）仅作端口交换机并用 ping/pong 探测 owner 关闭/冻结。
+- follower 经 `RemoteOwner` RPC 借 `WorkerMachine` 端口，之后 HTTP/WS 数据面直连 VM；收到 `owner-bye` 进失败态，不自动抢锁接管。
+- `/proxy-ws.js` 的 `BroadcastChannel` 全标签共享：顶层页面在设置 iframe `src` 前须将唯一 `tab` ID 写入 `sessionStorage`（禁止写 `contentWindow.name`，跨源导航后赋值会抛异常），所有 `ws-*` 消息携带 `tab`。
+- follower 的预览 WS 经 `preview-cookie` RPC 向 owner 借用会话 cookie；guest 返回 `401` 时清除本地缓存并重借一次。
 
 ---
 
-## 4. capability 协议（页面/子运行时 ↔ capd）
+## 4. capability 协议（页面 / 子运行时 ↔ capd）
 
-- 子运行时经 Broker 的 SAB lane 发**同步**请求（`Atomics.wait`，单次上限 30 s）→ VM Worker →
-  AF_VSOCK → capd；`request()` 是异步面，`sync()` 是同步面。**host-worker 自己绝不
-  `Atomics.wait`**：它只转发帧，页面只有异步 lane。
-- **lane 由宿主注册**：`CapabilityBroker.registerLane(id, port)` / `detachLane(id)`，端口由
-  宿主建、另一端随 boot 帧 transfer 给子 Worker。**没有"主客户端"特权**（没有
-  `MAIN_CLIENT_ID`、没有 `attach-client`/`detach-client` 帧）：子运行时自己注册不了别人的 lane。
-- **二进制帧，不是 HTTP**（`capability/wire.ts` / `capd/src/wire.rs`）：24 字节头（含 realm）+
-  op + JSON meta（标量）+ 二进制 body。op 是短名（`stat`/`read`/`tcp-connect`…，不带前导
-  斜杠，capd 的 `into_request()` 自己拼）；大块内容与批量 `statv`/`readv` 的 JSON 都放 body。
-- SAB 同步 lane 的控制字：0 state、1 请求帧字节数、6 requestId（**帧从偏移 0 连续存放**，
-  没有 jsonOffset/JSON 区）；响应帧同样从 0 写入、长度在 word 3。
-- **进程只有一条创建路径**：`proc-spawn`（真 guest 进程）。等待方式是薄适配：流式用异步
-  `proc-poll`（`child_process.spawn`），同步用 `proc-wait` 的短切片循环
-  （`spawnSync`/`execSync`）。**没有 `proc-run`** —— 一次调用等完整个进程会把传输期限变成
-  命令期限。参数是 JSON（`{op, params, body}` 帧，`args` 是数组、`env` 是对象），不要再
-  摊平成 query string/伪 URL。
-- **期限只属于传输**：capability 单次往返 30 s 兜底；命令自己的 `timeout` 由客户端适配层
-  到点 `proc-kill`（`ETIMEDOUT`），进程跑多久由命令自己/父进程决定。Broker 必须能**放弃**
-  客户端已经不等的那条请求（generation 变了就回循环开头），否则被放弃的请求会堵住 lane。
-- **符号链接只替换一个路径分量**：`/a/link/b/c` → `target/b/c`，剩余分量不能丢。
-- `/access` 要按 mode 真校验（`libc::access`），不能只看存在性。
-- capd 的根是 `/`；**地址不做改写**（`0.0.0.0`/`localhost`/IPv4 字面量原样），host 侧只做
-  非 loopback 拒绝与 IPv6 诚实报错。错误映射成 Node errno 名字，不返回裸数字。
-- **进程能力不在 capd**：`proc-spawn/poll/wait/stdin/kill` 由 VM Worker 直接服务
-  （`runtime/src/guest-process.ts`），capability 分发处拦截；宿主侧适配在
-  `node-runtime/src/process-vm.ts`。
-- 页面也是一条普通客户端：Broker 的 `page` lane 只发异步 `cap-call`（主线程不能
-  `Atomics.wait`），fs 语义仍全在 capd；页面只做参数校验、路径保护（`/proc|/sys|/dev` 拒绝、
-  `/opt/dsh` 只读）与 errno 翻译。**不要**在 VM Worker 里另实现文件协议。
+- **通路**：子运行时 SAB 同步 lane（`Atomics.wait`，单次上限 `30 s`）→ Broker（`host-worker`，纯异步转发，**严禁 `Atomics.wait`**）→ VM Worker → `AF_VSOCK` → capd。页面仅使用异步 `cap-call`。
+- **Lane 注册**：仅由宿主 `CapabilityBroker.registerLane(id, port)` / `detachLane(id)` 注册并随 boot 帧 transfer；无 `MAIN_CLIENT_ID` 或子运行时自注册接口。
+- **二进制帧**（`capability/wire.ts` / `capd/src/wire.rs`）：24 字节头（含 realm）+ 短 op 名（无前导 `/`）+ 标量 JSON meta + 二进制 body（大块数据与 `statv`/`readv` JSON 放 body）。
+- **SAB 同步控制字**：word `0` state、`1` 请求帧字节数、`3` 响应帧字节数、`6` requestId；请求与响应帧均从偏移 `0` 连续存放。
+- **进程模型**：仅提供 `proc-spawn`（流式 `proc-poll`、同步短切片 `proc-wait`，无 `proc-run`），参数为 JSON（`{op, params, body}`，`args` 为数组、`env` 为对象）。
+  - `proc-spawn/poll/wait/stdin/kill` 由 VM Worker（`runtime/src/guest-process.ts`）直接服务，不进 capd；宿主适配在 `node-runtime/src/process-vm.ts`。
+  - `30 s` 期限只属传输层；命令级 `timeout` 由客户端适配层到期发 `proc-kill`（`ETIMEDOUT`）。Broker 须在 `generation` 变化时放弃已超期请求，防止阻塞 lane。
+- **FS 与网络语义**：
+  - capd 根为 `/`；符号链接只替换单个路径分量（`/a/link/b/c` → `target/b/c`）；`/access` 按 `libc::access` 校验 mode。
+  - 地址不做改写（`0.0.0.0`/`localhost`/IPv4 原样透传）；host 侧拒绝非 loopback 并对 IPv6 诚实报错；错误映射为 Node errno 名。
+  - 页面经 `page` lane 调异步 `cap-call`，页面仅做参数校验、路径保护（拒绝 `/proc|/sys|/dev`，`/opt/dsh` 只读）与 errno 翻译；禁止在 VM Worker 另实现文件协议。
 
 ---
 
 ## 5. Node 运行时（`packages/node-runtime`）
 
-**原则：不实现第二套标准库**。复用 Node 24 的 `lib/**`（约 392 模块 / 9.7 MB），只补
-`internalBinding` 与宿主差异。
+**原则**：复用 vendored Node 24 `lib/**`，不实现第二套标准库，仅补 `internalBinding` 与宿主差异。
 
-### 公共层（新增的东西都放这里，不要再各写一份）
+### 公共层
 
-- `src/bytes.ts`：`toBytes`/`toBytesOrNull`/`concatBytes`/`encodeString`/`decodeBytes`/
-  `bytesFromBase64`/`base64FromBytes`/`hexFromBytes`/`utf8Encode`。编码语义对齐 Node：
-  `ascii` **编码**取低 8 位（等价 latin1），只有**解码**抹最高位；hex/base64 遇非法字符宽松
-  处理；`concatBytes` 总是返回独立副本（transfer 前必须复制）。
-- `src/errno.ts`：唯一错误码表。
-  - `UV_*` 是 **Linux 负数 errno**（`UV_ENOENT = -2`、`UV_ECONNREFUSED = -111`；libuv 在
-    Unix 上就是 `-errno`），`EOF/-4095`、`UNKNOWN/-4094` 是 libuv 自定义码；
-  - fs 错误对象用**同一域**（`errno: -2`），`errnoFromCode()` 兜底 `EIO/-5`（不要写 0，0 在
-    Node 里等于成功）；
-  - `os.constants.errno` 是从 `errno.ts` 生成的**正** POSIX 表；
-  - `uv.getErrorMap()` 同时登记两个域（85 项，与 Node 一致），否则
-    `util.getSystemErrorName()` 会翻译成 UNKNOWN；
-  - `READV_ERRORS` 只在这里定义，`test/errno.test.mjs` 与 `capd/src/fs.rs` 逐字对表。
-- `src/ast.ts`：`walkAst`/`applyEdits`/`declaredNames`/`hashbangEdit`/`stripHashBang`
-  （transform、vm-shim、module-loader、image 的 module-index 共用）。
-- `src/fs-local-route.ts`：异步 fs 的本地树路由（别名 + 挂载链祖先），父/子运行时共用；
-  **不要**再手写“只判 `/opt/dsh` 前缀”，那会让 `fs.promises` 绕回 capd。
-- fs 栈的模块边界：
-  - `src/fs/semantics.ts`：两条 lane 共用的语义（错误形状/构造器、`stat`/`statv`/`readv` 载荷、
-    `PrefetchedFile`、capability 统计）；改 fs 语义先改这里，别在某个 transport 里另写一份。
-  - `src/fs/path-resolve.ts`：唯一的路径解析流水线（normalize → cwd → `/proc/self` → 树别名
-    → backing 判定）。**异步 lane** 在 transport 里走它；**同步 lane** 的 cwd/proc/overlay 改写
-    仍在组合层（`fs-cwd.ts` / `mapFsPaths` / `createOverlayFsHost` / `createTreeFsHost`），两层
-    落点不同但语义一致（`fs-async-path` / `fs-fd-shared` 测试钉住）。要动其中一层，先确认
-    另一层不需要对应改（重复改写 = 行为变化）。
-  - `src/fs/sync-transport.ts` / `src/fs/async-transport.ts`：只负责“怎么等”（SAB 同步 /
-    批量 `statv`+`readv`、并发闸门、预取）。新增 fs op：语义放 semantics，两边各接一次传输。
-  - `src/fs/fd-table.ts`：运行时唯一的一张 fd 表（见下面“fd 虚拟化”）。
+- `src/bytes.ts`：对齐 Node 编码语义（`ascii` 编码等价 latin1、解码抹最高位；hex/base64 宽松解码；`concatBytes` 总是返回独立副本）。
+- `src/errno.ts`：唯一错误码表。`UV_*` 为负数 Linux errno（`UV_ENOENT = -2`，`EOF = -4095`，`UNKNOWN = -4094`）；fs 错误用负数 errno（兜底 `EIO = -5`，禁止用 `0`）；`os.constants.errno` 为正 POSIX 表；`uv.getErrorMap()` 同时登记两域（85 项）；`READV_ERRORS` 须与 `capd/src/fs.rs` 一致（`test/errno.test.mjs` 校验）。
+- `src/ast.ts`：共用 AST 工具（`walkAst`/`applyEdits`/`declaredNames`/`hashbangEdit`/`stripHashBang`）。
+- `src/dsh-index.ts`：`/opt/dsh` 索引唯一编解码。禁止手写“只判 `/opt/dsh` 前缀”分支，否则 `fs.promises` 会绕回 capd。
+- `src/fs/`：
+  - `semantics.ts`：双 lane 共用的错误形状、载荷（`stat`/`statv`/`readv`/`PrefetchedFile`）与统计，改语义只改此处。
+  - `path-resolve.ts`：路径流水线（normalize → cwd → `/proc/self` → tree aliases → backing）。异步 transport 直接调用；同步 lane 由组合层（`fs-cwd.ts` / `mapFsPaths` / `createOverlayFsHost` / `createIndexFsHost`）完成，禁止重复改写。
+  - `sync-transport.ts` / `async-transport.ts`：仅负责传输调度（SAB 同步 / 批量 `statv`+`readv`、并发闸门、预取）。
+  - `fd-table.ts`：每个运行时唯一一张 `FdTable`。
 
 ### 关键契约
 
-- `primordials` 作为编译参数注入；`internalBinding`/`getInternalBinding`/`Buffer` 必须是全局。
-- `internalBinding('options')` 的 CLI 选项表是生成物（`tools/generate-cli-options.mjs` → 219
-  项）。缺失键会被 `getOptionValue()` 当 `undefined` 而 Node 代码当默认值用，静默换分支；
-  我们没有的能力在生成器 `DOWNGRADES` 里关掉并写明原因。升级 pinned Node 后重跑
-  `build:cli-options`（版本不符直接报错）。
-- `internal/bootstrap/realm` 用 `requireBuiltin(selfId)` 导出，loader 要特殊处理。
-- fs binding：同步调用没有 `req`，异步最后一个是 `FSReqCallback`，promise 模式是
-  `kUsePromises`；stat 缓冲 **18 字段**（10 数值 + 4 对 `(sec, nsec)`）；`mkdir` 带
-  `recursive`；`access` 要真校验 mode；`FileHandleHandle(fd, ops)` 的 `ops` **必传**
-  （不再有模块级兜底，否则两个 runtime 会串）。
-- `node:buffer`：`byteLength*`/`isUtf8`/`isAscii`/`copy`/`compare`/`fill`/`swap*`/`indexOf*`
-  都是运行时真的会调的；缺项由 `binding-coverage` 门禁跟踪（缺 `copy` 会让所有
-  `/plugins/**` 静态资源 Failed to fetch）。
-- 全局定时器返回 Node 风格句柄（`unref/ref/hasRef/refresh`）：api-gateway 的心跳直接
-  `setInterval(...).unref()`。
-- **`process.env` 是字符串表**（`createProcess` 里用 Proxy 还原 Node 语义）：赋值隐式
-  `String()`、`delete` 才是删除。库会直接往它里面写非字符串（`@img/sharp-wasm32` 的
-  Emscripten `ENV` 合并写 `VIPS_CONCURRENCY = 1` 这个 number）；不还原的话之后每一次继承
-  env 的 spawn 都会在 capability 侧变成 `env.VIPS_CONCURRENCY must be a string`（EINVAL）。
-  同理，`child_process` 的 `env`（`process-shim.ts` 的 `combinedEnv`）与 capability wire
-  （`process-capd.ts` 的 `execParams`）都要按 Node 的 `${key}=${value}` 语义转字符串。
-  `process.env` 是 **Proxy**：它能被 spread / 枚举，但**不能被结构化克隆**，任何进
-  `postMessage`/`structuredClone` 的载荷（线程 spawn 请求的 `environment.env` 就是一条）
-  都要先复制成普通对象，否则 `DataCloneError`。
-- **线程里的 `process.exit()` 只结束线程**：装配时通过 `ProcessHost.exit` 抛
-  `ThreadExitSignal`（不是子进程那条 `ERR_PROCESS_EXIT` 哨兵），线程入口把它映射成
-  `thread-exit`；async 监听/定时器里抛出的信号会变成未处理拒绝，必须由装配方
-  `installThreadExitGuard(self, thread)` 消费，否则浏览器只打一行
-  `Uncaught (in promise) Error: process.exit(0)`。线程和主线程共享
-  同一个 guest `kwcmd` 进程（`process.pid` 相同），线程里的 exit 绝不能去动它。
-  主运行时的 `ERR_PROCESS_EXIT` 不是"没有真进程"：它由 runtime-host 消费成 exit 帧，
-  退出码经 host command 的返回值交回仍在 wait 的 `kwcmd`，由它真实退出（shell 的 `$?`）。
-- **`process.exit()` 的退出动作在抛哨兵之前落地**：线程侧 `onProcessExit` → `thread.exit`
-  （发 `thread-exit` + 关端点）；子进程侧 `onProcessExit` → emit `exit` + 发 exit 帧。
-  抛哨兵只负责让当前栈停下——浏览器 Worker 的 `self.close()` 只丢弃后续任务、**不会**
-  中止当前同步栈，所以"原地销毁"替代不了抛。脚本把哨兵 `catch` 掉也不会"退而不出"
-  （真 Node 的 `process.exit()` 本来就不可 catch）。
-- 模块加载器（`module-loader.ts`）：
-  - acorn 判 ESM；支持 `import.meta.*`、export getter、package subpath exports；
-  - 静态 import 含 TLA 拒绝（`ERR_REQUIRE_ASYNC_MODULE`）；动态 `import()` 的 TLA 支持
-    （`loadAsync()` + `asyncCache`），循环 TLA 抛 `ERR_TLA_CYCLE`；
-  - 编译期只做区间编辑拼接，不重打印源码；
-  - **纯 CJS 的 `await` 也要包 `__als.aw`**（否则 `getStore()` 读到别人的帧，DSH 的
-    `runExclusive` 守卫假失败）；ALS 必须走 `AsyncContextFrame` 支路（`--async-context-frame`）；
-  - `require.resolve.paths` 要给 Node 风格搜索链；
-  - HMR 形状：`node-addon-require-builtin` 门面必须带 `loadCache`
-    （`Map<url,{module:job}>`，job 有 `getStatus()/getNamespace()/linked`），
-    `require.cache` 是加载器缓存的对象视图（枚举 + `delete` 逐出）；逐出只删条目，
-    所以 `cascaded.import` 发现“发布过但 cache 没了”要 `loader.invalidate()` 重读。
-- `crypto`：hash/hmac 用 `@noble/hashes`（非对称/证书/服务端 TLS 是桩）。
-- `zlib`：fflate 做 gzip/deflate，fzstd 解真实 zstd，brotli 只解压；zstd 编码是合法 store 帧。
-- `http`：子进程里就是真模块，`listen` 由 capd 在 guest 真 bind。
-- `node:vm`：contextify/realm、`Script`/`compileFunction` 的 `importModuleDynamically`、
-  `SourceTextModule`/`SyntheticModule` 可用；`{type:'default'}` 仍缺 `registerHooks`/
-  `import.meta.resolve`。
+- `primordials` 作为编译参数注入；`internalBinding`、`getInternalBinding`、`Buffer` 须为全局。
+- `internalBinding('options')` 由 `tools/generate-cli-options.mjs` 生成（219 项）；缺失键会静默回退默认值；不支持选项在 `DOWNGRADES` 显式关闭。升级 Node 后重跑 `build:cli-options`。
+- `internal/bootstrap/realm` 通过 `requireBuiltin(selfId)` 导出。
+- fs binding：同步无 `req`、异步末参 `FSReqCallback`、promise 模式 `kUsePromises`；stat 缓冲 18 字段（10 数值 + 4 对 `(sec, nsec)`）；`mkdir` 支持 `recursive`；`access` 真校验 mode；`FileHandleHandle(fd, ops)` 必传 `ops`。
+- `node:buffer` 运行时方法由 `binding-coverage` 门禁跟踪；全局定时器返回 Node 句柄（`unref`/`ref`/`hasRef`/`refresh`）。
+- `process.env` 是 Proxy（赋值转 `String()`、仅 `delete` 删除）。`process-shim.ts`（`combinedEnv`）与 `process-capd.ts`（`execParams`）须将 env 值转字符串；进入 `postMessage`/`structuredClone`（如线程 `environment.env`）前必须拷贝为普通对象。
+- `process.exit()`：
+  - 线程内：`ProcessHost.exit` 抛 `ThreadExitSignal`（线程入口映射为 `thread-exit`，异步未处理拒绝由 `installThreadExitGuard(self, thread)` 消费），不动共享 guest `kwcmd` 进程。
+  - 子进程内：先执行 `onProcessExit`（emit `exit` + 发 exit 帧）再抛 `ERR_PROCESS_EXIT` 中止当前同步栈（`self.close()` 不中止同步栈），退出码交回 `kwcmd`。
+- `module-loader.ts`：acorn 判 ESM；支持 `import.meta.*`、export getter、package `exports`；静态 import TLA 抛 `ERR_REQUIRE_ASYNC_MODULE`，动态 `import()` 支持 TLA（`loadAsync()` + `asyncCache`，环抛 `ERR_TLA_CYCLE`）；源码仅做区间编辑不重打印；纯 CJS `await` 也须包 `__als.aw`，ALS 走 `--async-context-frame`；`require.resolve.paths` 给 Node 搜索链；HMR 要求 `node-addon-require-builtin` 带 `loadCache`（`Map<url, {module: job}>`）与可枚举/删除的 `require.cache`（`cascaded.import` 遇逐出须调 `loader.invalidate()`）。
+- `crypto`：hash/hmac 用 `@noble/hashes`（非对称/证书/TLS 服务端为桩）。
+- `zlib`：fflate（gzip/deflate）、fzstd（zstd 解码）、brotli 仅解压、zstd 编码输出 store 帧。
+- `http` / `node:vm`：子进程内 `http.listen` 经 capd 真 bind；`node:vm` 支持 `Script`/`compileFunction`/`SourceTextModule`/`SyntheticModule`，缺 `{type:'default'}`、`registerHooks`、`import.meta.resolve`。
 
 ### fetch 与无 wisp 回退
 
-- 子运行时的全局 `fetch` 是**树内 undici**（`internal/deps/undici/undici`），经 `node:net`/`node:tls` →
-  `NetworkRouter` → transport（wisp）。因此 Node 代码看到的是 Node 语义（不丢 `Host`/`User-Agent`、
-  不受 CORS 限制）。装法见 `fetch-globals.ts`；**不要**整段跑 `internal/bootstrap/web/exposed-window-or-worker`
-  ——它会把 timers/MessagePort/WebSocket/crypto 换成需要 binding 的假实现（`hasOpenSSL=false`、
-  `wasm_web_api` 只有诚实的错误桩）。
-- 没有 external transport（没配 wisp）时 `fetch` 回退宿主（浏览器）fetch，并按 host 记住；
-  只有"transport 不可用"（`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`、wisp 握手超时、all wisp servers
-  unavailable、退避窗口的 `wisp server unavailable`）才回退，目标自己拒绝（`wisp: connection
-refused`）必须原样抛出。宿主响应要重建成 Node 世界（见下），所以两条路都要加载 undici。
-- 宿主 fetch 必须 `.bind(globalThis)` 再用：`fetch` 是全局对象上的方法，`const f = fetch; f(url)` 在
-  浏览器 `WorkerGlobalScope` 上直接抛 `Illegal invocation`（回退一条都走不通）。
-- 装 fetch 的那段**必须放在所有 `setOverride` 之后**：`installHttpFetchFallback` 会加载
-  `node:https`，而 `node:https` 在加载时就 `require("node:tls")` 并缓存 —— 早于 tls 覆盖装它，
-  https 拿到的是真 `node:tls`（`SecureContext` 是报错桩），于是 `https.request` 全报
-  "no TLS implementation"，同进程的 `tls.connect` 却是好的。
-- 装 fetch 时**要把 Web Streams 相关全局换成 Node 实现**：`ReadableStream`/`WritableStream`/
-  `TransformStream`（含两个 QueuingStrategy，来自 `node:stream/web`）+ `TextDecoderStream`/
-  `TextEncoderStream`（`internal/webstreams/encoding`）+ `CompressionStream`/`DecompressionStream`
-  （`internal/webstreams/compression`）。undici 的 fetch 是 Node 实现，响应体用全局
-  `new ReadableStream(...)` 交付；浏览器 Worker 的实现换不上，表现为响应体永远不交付（`pull` 只
-  来一次，连接随后被 fetch 自己 terminate）。而只换一部分更糟：`nodeBody.pipeThrough(new
-TextDecoderStream())` 会 brand-check 失败——DSH 的 SSE 解析正是这个写法，报出来是
-  "DeepSeek Messages transport failed"。见 `installNodeWebStreams`。
-- 因此**整个子运行时只有"Node 流"一个世界**：宿主 fetch 的响应也要重建。`hostResponse` 把浏览器
-  `Response.body` 泵成 Node `Readable` 再包一层 undici 的 `Response`（状态/头原样搬），
-  `web-globals.ts` 的 `Response[Symbol.hasInstance]` 也因此要认 undici 的 Response 实例。
-- 换了流全局之后，`web-globals.ts` 的 `Response`/`Request` 垫片**必须把外来流桥接成宿主流**
-  （`toNativeBody`）：浏览器原生 Response 按 WebIDL 的 `BodyInit` 会把不认识的流当字符串，
-  `new Response(nodeStream)` 的 body 变成 `"[object ReadableStream]"` —— DSH 的 client-modules
-  正是这样交付插件 bundle，前端把这段当 JS 解析会报
-  `Unexpected identifier 'ReadableStream'`。
-- `tls.connect` 的握手在 **TCP connect 时就发起**（Node 语义）。推迟到第一次 `_write` 会让
-  undici 的 connector 互等（它 `socket.once("secureConnect")` 之后才写请求头）——所有 HTTPS
-  请求挂死、上层只看到 timeout。
-- `TLSSocket._write` 必须**分片 + 排队**：rustls 的 writer 一次只接受 64 KiB（超出返回
-  `Ok(0)`，wasm 侧报 `writer returned 0`），而 Node 的 `socket.write()` 经常一次交出整个
-  请求体；握手完成前它还不接受应用数据。所以按 16 KiB 分片、逐片 flush，握手前的写排队到
-  `secureConnect` 之前放行。否则超过 64 KiB 的 HTTPS POST（DSH 的 Messages 请求体）整条失败，
-  上层只剩 `fetch failed`，DSH 再裹成 "DeepSeek Messages transport failed"。
-- wisp 的"目标拒绝"发生在流上（CLOSE 0x44）；`transport.connect()` 自己 reject 只可能是**代理
-  不可用**。`tcp-wrap` 对外网路由的 `TransportError` 原样上抛（不被压成
-  `connect ECONNREFUSED <假IP>:<port>`），fetch 的回退判定才有依据。
-- `http.request`/`https.request` 在无 wisp 时走 `net/http-fetch.ts`：缓冲请求 → 宿主 fetch →
-  合成 `IncomingMessage`。限制：HTTP/1.1 子集、无 upgrade/WS/h2、响应受 CORS；loopback 仍走 guest。
-  失败码 `ERR_FETCH_FALLBACK`（带下一步提示）。
-- guest 侧的无 wisp 回退是 unkernel 的 `fetchRoutes`：`network.routes`（host → baseURL），
-  只有 **HTTP:80**；有 routes 时即使 `mode=off` 也装网卡（`vm-worker.ts` 的 `wantsNetwork`）。
-- DoH 必须显式注入宿主 fetch（`doh.ts` 的 `fetch` 选项，`node-host-worker.ts` 的 `BROWSER_FETCH`），
-  否则换成 undici 后会 fetch→net→DoH→fetch 递归，解析永不返回。
+- 全局 `fetch` 使用树内 undici（`internal/deps/undici/undici`）经 `node:net`/`node:tls` → `NetworkRouter` → wisp，装配在 `fetch-globals.ts`（勿执行 `internal/bootstrap/web/exposed-window-or-worker`）。
+- 仅在 transport 不可用（`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`、wisp 握手超时、无可用 wisp/退避）时按 host 回退到 `fetch.bind(globalThis)`；目标拒绝（`wisp: connection refused`）必须原样抛出。
+- `fetch` 安装**必须在所有 `setOverride` 之后**：`installHttpFetchFallback` 会加载并缓存 `node:https` → `node:tls`。
+- `installNodeWebStreams` 须成套替换 Web Streams 全局（`ReadableStream`/`WritableStream`/`TransformStream`、QueuingStrategy、`TextDecoderStream`/`TextEncoderStream`、`CompressionStream`/`DecompressionStream`）。
+- 宿主响应须用 `hostResponse` 泵成 Node `Readable` + undici `Response`（`Response[Symbol.hasInstance]` 兼容 undici 实例）；`web-globals.ts` 的 `Response`/`Request` 垫片须用 `toNativeBody` 将 Node 流桥接为宿主流。
+- `tls.connect` 在 TCP connect 时立即启动握手；`TLSSocket._write` 按 `16 KiB` 分片并排队握手前写入，在 `secureConnect` 前放行（rustls 单次写入上限 `64 KiB`）。
+- `tcp-wrap` 须原样上抛外网路由的 `TransportError` 供回退逻辑识别。
+- 无 wisp 时 `http.request`/`https.request` 走 `net/http-fetch.ts`（HTTP/1.1 子集、无 upgrade/WS/h2、受 CORS 限制、loopback 仍走 guest，失败码 `ERR_FETCH_FALLBACK`）；guest 侧走 unkernel `fetchRoutes`（`network.routes`，仅 HTTP:80，`vm-worker.ts` `wantsNetwork` 有 routes 即装网卡）。
+- DoH（`doh.ts`）必须显式注入宿主 `BROWSER_FETCH`（`node-host-worker.ts`），防止 `fetch → net → DoH → fetch` 递归。
 
-### 装配
+### 装配与 DSH 集成
 
-- `assembleRuntime()`（测试/探针/宿主 transport）与 `createChildRuntime()`（runtime-host）装配同一套 fs 栈
-  （capd → tree → overlay → proc → 子进程的 cwd/selfProc/stdio）；异步 lane 走
-  `fs-local-route.ts`。
-- 异步宿主**显式传**：`createNodeRuntime({ asyncFs })` / `BindingHost.asyncFs`；不要往
-  `FsHost` 上挂隐藏属性。
-- 路径改写用 `mapFsPaths(base, mapPath, { mapTarget })`（cwd、`/proc/self`）；新增 `FsHost`
-  路径方法时生成器会编译报错——按它补，不要写 `{...base}` 静默漏映射。
-
-### DSH 集成（app 侧 `dsh-launcher.ts` + `host-worker.ts`）
-
-node-runtime 不含 DSH 逻辑（`grep -r "@deepseek-ai" packages/node-runtime/src` 为空）。DSH
-就是一个普通 guest `node` 进程：页面 `dsh-spawn` → VM `spawn("/run/kw/bin/node", [..bin.js,
-"web"])` → runtime-host 子运行时跑真 CLI。
-
-- **通用 supervisor**：start 帧按 `exec.script` 查“受管启动注册表”（DSH launcher 注册它自己
-  的 `bin.js`），其余走普通 `node` 路径；**没有 `name === "dsh"` 之类的特判**。
-- **guest pid 锚定**：子运行时 `process.pid` == guest pid（`ps` 可见、`kill` 可停）。
-- 启动前准备 `$DSH_HOME/profiles/web`、软链 `node_modules/<scope>`、清理坏 manifest、写 LLM
-  provider patch、算 tree aliases、注入 `dshweb/status.patch.yml`（存在才加，不静默失败）。
-- **一个 host、一套能力**：`host-worker` 只建一个 `createRuntimeHost`，`channels: ["pty",
-"threads"]`、外网、lane 大小都在 host 上；DSH 主进程与普通 guest `node` 从同一个
-  `spawnChild()` 出来，**同参数同能力**（唯一差异是 DSH 多一份 `features.treeAliases`，
-  那是 profile 的过程性覆盖）。加能力不要写 `spawn({channels})` 这类逐进程开关。
-- **线程**：`createChannel("threads")` 给每个子进程建一份线程服务（独立 `ThreadHost` 线程表），
-  `new Worker(...)` 由宿主起真浏览器线程、给独立 capability lane + boot 资产，子运行时通过
-  控制帧拿 user lane 直连。worker 默认 `ref`（顶住事件循环，Node 语义），`unref()` 后才允许
-  进程先退出。
-- **事件循环存活**：`loadEntry()` 返回后等 `activity`（有 ref 的 timer/immediate、listen 中的
-  server、未结束子进程、ref 的线程 Worker）归零再多等两拍才 `sendExit`；`unref()` 减计数。
-- **DSH 进程心跳**：VM 的 cmd 端口有活进程时每 5 s 发 `ping`，DSH 侧原样回 `pong`；30 s 沉默
-  只**补发一针探测**，再给 15 s 宽限，仍有回执就整体重置、没有才按真失联 cancel（SIGKILL
-  语义）。页面在 `visibilitychange` 里发 `visibility(hidden)`，VM 暂停心跳（移动端整页冻结时
-  宿主 Worker 也停摆）；恢复时重新计时并立刻 ping。探测是 visibility 帧丢失时的兜底：
-  移动端把整页挂后台时若 VM 的 interval 先跑，直接用沉默时长判死就是
-  `DSH child process exited (code=null signal=SIGKILL)`。
-- **调度纪律**：日志按 tick 合批（`host-task.ts` 的 `createLogBatcher`；DSH 退出/失败/worker
-  错误时显式 flush，溢出丢最旧并补一条摘要）；spawn/terminate·kill 走容量 1 的串行队列
-  （`createSerialQueue`，前一个失败不会卡住后续）；同步段用 `measureTask` 计时，>5 ms 记进
-  `__dshwebHostStats().tasks.slow`、>50 ms 额外告警。host 里**不再解析 `/opt/dsh` 树**：那个
-  `TreeVolume` 在父运行时删除后已无消费者，树在每个子运行时 boot 时从 boot 帧 SAB 解析
-  （host 上最大的一笔同步任务就此消失；当前实测 host 单任务 max <4 ms）。
-- **fd 虚拟化**：capd `/fd-open` 从 3 起发号、按 realm 分表；宿主侧每个运行时一张 `FdTable`（fd = `(ownerTag<<24)|index`），capd fd 只作为表项句柄。新增 host 侧 fs 不要直接透传 fd。
-  本地 backing（树/proc/stdio）的 fd 与 capd fd 同表：close 必须先让 backing 处理再清表项
-  （顺序反了会读成 EBADF）。
-- 收尾：从 stdout 抓 `http://127.0.0.1:<port>/?token=…`；cookie 由首跳 303 + Set-Cookie 建立；
-  失败时把 stdout/stderr 尾部回传页面。
-- **401 根因**：浏览器原生 `Headers/Request/Response` 按 Fetch 规范丢 forbidden headers
-  （请求 `Host`、响应 `Set-Cookie`），DSH 用 `request.headers.get("host")` 推 authority。
-  修复在 `web-globals.ts` 装 Node 语义垫片，**不是给 DSH 打补丁**。
-- `/usr/bin/node` 是 kwbox 包装器；`process.versions` 的 `nbytes`/`merve` 是 pinned Node
-  24.22.3 真值，`amaro`/`sqlite` 有意省略（见 `process.ts` 注释）。
+- `assembleRuntime()` 与 `createChildRuntime()` 共用同一套 fs 栈；异步 lane 走 `fs-local-route.ts`。显式传递 `asyncFs`（`createNodeRuntime({ asyncFs })` / `BindingHost.asyncFs`），勿在 `FsHost` 上挂隐藏属性。路径改写用 `mapFsPaths(base, mapPath, { mapTarget })`。
+- `node-runtime` 不得包含 DSH 逻辑（`packages/node-runtime/src` 禁止出现 `@deepseek-ai`）。
+- `host-worker.ts` 与 `dsh-launcher.ts`：
+  - 单一 `createRuntimeHost`（`channels: ["pty", "threads"]`）；supervisor 按 `exec.script` 查受管启动注册表，无 `name === "dsh"` 特判；DSH 与普通 guest `node` 走同一 `spawnChild()`（仅 DSH 额外带 `features.treeAliases`）。
+  - 子运行时 `process.pid` 锚定 guest pid。
+  - DSH 启动前准备 `$DSH_HOME/profiles/web`、软链 `node_modules/<scope>`、清理坏 manifest、写 LLM provider patch、算 tree aliases、存在时注入 `dshweb/status.patch.yml`。
+  - `createChannel("threads")` 为每个子进程建独立 `ThreadHost`；`new Worker(...)` 启动真浏览器线程并分配独立 capability lane 与 boot 资产；worker 默认 `ref`。
+  - `loadEntry()` 返回后须等 `activity`（ref 的 timer/immediate、listen 中的 server、子进程、ref 线程）归零再多等两拍才 `sendExit`。
+  - 心跳：VM cmd 端口每 `5 s` 发 `ping`；`30 s` 沉默补发一针探测并给 `15 s` 宽限，失联才 cancel（SIGKILL）。页面 `visibilitychange` 发 `visibility(hidden)` 暂停心跳，恢复时重启并立即 ping。
+  - 调度纪律：日志按 tick 合批（`createLogBatcher`，退出/出错显式 flush，溢出丢最旧并补摘要）；spawn/terminate 走容量 1 的 `createSerialQueue`；同步段用 `measureTask` 计时（`>5 ms` 进 `__dshwebHostStats().tasks.slow`，`>50 ms` 告警）；`/opt/dsh` 树只在各子运行时 boot 时从 SAB 解析，不在 `host-worker` 解析。
+  - fd 虚拟化：capd `/fd-open` 从 3 起按 realm 发号；宿主每运行时一张 `FdTable`（`fd = (ownerTag << 24) | index`）；本地 backing（树/proc/stdio）的 `close` 须先由 backing 处理再删表项。
+  - 收尾与 cookie：从 stdout 提取 `http://127.0.0.1:<port>/?token=…`；由首跳 303 + `Set-Cookie` 建会话；禁止为修 forbidden headers（`Host`、`Set-Cookie`）给 DSH 打补丁，修复留在 `web-globals.ts`。
+  - `/usr/bin/node` 为 kwbox 包装器；`process.versions` 的 `nbytes`/`merve` 对齐 pinned Node `24.22.3`（刻意省略 `amaro`/`sqlite`）。
 
 ---
 
 ## 6. 插件（`packages/plugin-*`）
 
-三套插件共用 `packages/plugin-kit`，`lib/client.js` 是 rolldown 产物（单文件经典脚本、
-CJS 包壳、classic JSX、只 `require('react')`）。改源码后 `pnpm image:build` 会先重建；
-单独重建 `pnpm client:build`，校验 `pnpm client:check`。
+共用 `packages/plugin-kit`，经 rolldown 打成单文件 `lib/client.js`（经典脚本、CJS 包壳、classic JSX、仅 `require('react')`）。单独重建 `pnpm client:build`（`pnpm image:build` 亦会触发），校验 `pnpm client:check`。
 
-- **status**：设置页 `dshweb` section（概览/设置/数据盘）。`PageConfig` v2 全是启动参数，
-  `config.set` 只落 localStorage，UI 必须显示“重启后生效”；数据盘下限 4 GiB 且只增不减；
-  网络只有 `wisp + ≥1 服务器`（或 ≥1 条 `network.routes`）才装网卡；`metrics` 由 VM Worker 合并 `vm.stats()` 与一次
-  `/proc` 采样（1.5 s 复用、单飞，失败给 `sampled:false + error`，不伪造 0）。
-- **preview**：右栏 tab（`kind:'preview'`，默认空态）。地址解析：本机必须带端口 → 同源
-  `/proxy/<port><path>`，其他 `http(s)` 直连；`/proxy` 不出现在地址栏/标题/错误文案。
-  历史是插件自己的栈，后退/前进只换 `src`，**绝不调用 iframe history**。外部 iframe 加
-  `credentialless`，失败显示真实原因。
-- **files**：以 `priority:"extension"` 接管官方 `kind:"files"` tab（不新增第二个文件页；
-  官方 `sidebar.right.tab.files.actions` 的按钮不会出现）。单层目录 + 路径栏；所有写操作在
-  右键菜单；`fs.*` 走页面控制面 → Broker `page` lane → capd。`fs.list` = `readdir` + 批量
-  `statv`；`fs.write` 用临时文件 + `/rename` 原子替换（`expectedVersion` 冲突返回
-  `{status:"conflict"}`）；copy/move 在页面侧实现（capd 只有 rename，`EXDEV` 才退化）。
-  限制：可编辑 ≤ 2 MiB、下载 ≤ 512 MiB、二进制只下载不预览、符号链接按内容复制；
-  `xdg-open` 是 host command（`vm.addCommand`），2 s 无回执即退出码 4。
+- **status**：设置页 `dshweb` section。`PageConfig` v2 均为启动参数，落盘 `localStorage`，UI 须标注“重启后生效”；数据盘下限 `4 GiB` 且只增不减；仅在 `wisp + ≥1 服务器` 或 `≥1 network.routes` 时装网卡；`metrics` 合并 `vm.stats()` 与单飞 `/proc` 采样（`1.5 s` 缓存，失败返回 `{ sampled: false, error }`，不伪造 `0`）。
+- **preview**：右栏 `kind: 'preview'` tab。本机 URL 必须带端口并映射同源 `/proxy/<port><path>`，其余 `http(s)` 直连且 iframe 加 `credentialless`；地址栏/标题/错误文案不暴露 `/proxy`。后退/前进用插件自有栈切换 `src`，禁止调用 iframe `history`。
+- **files**：以 `priority: "extension"` 接管官方 `kind: 'files'` tab。单层目录 + 路径栏，写操作放右键菜单；`fs.*` 走页面控制面 → Broker `page` lane → capd。`fs.list` = `readdir` + 批量 `statv`；`fs.write` = 临时文件 + `/rename`（`expectedVersion` 冲突返回 `{status: "conflict"}`）；copy/move 在页面侧实现（`rename` 遇 `EXDEV` 再降级）。限制：可编辑 `≤ 2 MiB`、下载 `≤ 512 MiB`、二进制只下载不预览、符号链接按内容复制；`xdg-open` 为 host command（`vm.addCommand`），`2 s` 无回执返回退出码 `4`。
 
 ---
 
 ## 7. 持久化
 
-- 数据盘：unkernel `CowDisk`（IndexedDB `kwdisk:dshweb-data-v1`）挂 `/data`，`$DSH_HOME` =
-  `/data/dshhome`。
-- 单主标签：`claimDataDisk()` 用 Web Lock `dshweb-data-disk-owner`；拿不到锁走 follower
-  （SharedWorker broker）。不支持 Web Locks/SharedWorker 时退回临时内存盘并提示。
-- 生命周期：IDB `dshweb-data` 的 `kv/lifecycle` 标记；启动标 unclean，`pagehide` 先写 clean
-  再 `machine.sync()`。`reload` 导航不显示“上次未正常关闭”。
-- 重置数据盘：`control("clearData")` 写 `sessionStorage`，下次启动、创建 Worker 之前
-  `resetPersistentData()` 删 `dshweb-data` 与所有 `kwdisk:*`。
+- **数据盘**：unkernel `CowDisk`（IndexedDB `kwdisk:dshweb-data-v1`）挂 `/data`，`$DSH_HOME = /data/dshhome`。
+- **单主标签**：`claimDataDisk()` 使用 Web Lock `dshweb-data-disk-owner`；未获锁走 follower（SharedWorker）；不支持 Web Locks/SharedWorker 时退回临时内存盘并提示。
+- **生命周期**：IDB `dshweb-data` 的 `kv/lifecycle` 标记；启动标 `unclean`，`pagehide` 先写 `clean` 再 `machine.sync()`；`reload` 导航不提示异常关闭。
+- **重置**：`control("clearData")` 写 `sessionStorage`，下次启动在创建 Worker 前由 `resetPersistentData()` 删除 `dshweb-data` 与全部 `kwdisk:*`。
 
 ---
 
-## 8. 树容器与镜像构建（`packages/image`）
+## 8. `/opt/dsh` 索引与 erofs（`packages/image`）
 
 ```bash
 pnpm image:tree    # 安装并校验输入树
 pnpm image:capd    # 交叉编译 capd（aarch64-musl）
-pnpm image:build   # 保留集合 → rolldown 依赖图 → 装配 dist/image（+ 差分审计/自洽检查）
-pnpm image:blob    # 封成宿主只读容器 → dist/dsh-tree.bin
-pnpm image:probe   # 在 unkernel/node 里验证 capd 与 fd/软链语义
+pnpm image:build   # 保留集合 → rolldown 依赖图 → 装配 dist/image（含 auditDiff + verifyInstallation）
+pnpm image:lower   # dist/image → .work/lowered（ESM 替换为 lowerModule() 输出）
+pnpm image:index   # .work/lowered → dist/dsh-index.json
+pnpm image:erofs   # .work/lowered → dist/dsh.erofs（mkfs.erofs -zzstd,15）
+pnpm image:probe   # 在 unkernel/node 验证 capd 与 fd/软链语义
 ```
 
-| 步骤     | 文件                | 做什么                                                         |
-| -------- | ------------------- | -------------------------------------------------------------- |
-| 保留集合 | `build/keep.ts`     | profile dump ∪ 所有官方 bundle 及其 patch 引用 ∪ `ALWAYS_KEEP` |
-| 打包计划 | `build/plan.ts`     | 一次 rolldown build，入口反向追依赖；位置敏感包整包 external   |
-| 装配     | `build/assemble.ts` | 输入树只读；硬链接整包 + 写内联产物 → `dist/image`             |
+| 步骤     | 文件                | 职责                                                       |
+| -------- | ------------------- | ---------------------------------------------------------- |
+| 保留集合 | `build/keep.ts`     | profile dump ∪ 官方 bundle 及其 patch 引用 ∪ `ALWAYS_KEEP` |
+| 打包计划 | `build/plan.ts`     | 单次 rolldown 反向追依赖；位置敏感包整包 external          |
+| 装配     | `build/assemble.ts` | 输入树只读；硬链接整包 + 写内联产物 → `dist/image`         |
 
 约束：
 
-1. **以 `lib/*.js` 为入口**（用 `src/*.ts` 会出现同模块两份实例，`instanceof` 静默失效）。
-2. 经典脚本 / `.cjs` / 通配出口 / 所有条件分支都不重打：`dsh.client` 的 `./client` 是
-   `<script src>` 的 IIFE，同目录 `client.*.js` 全部照抄；`exports` 里每个条件目标都在公开面上。
-3. **`.md` 是运行时数据**：被 `locale/*.json` 的 `meta.detail` 点名的 `docs/`/`doc/` 目录整目录
-   保留（含图片），否则详情页报 `named by meta.detail, does not exist`。
-4. 保留集合必须覆盖安装能打开的一切（插件管理器会无条件列出并解析所有官方 bundle）。
-5. 原生包按 `os`/`cpu`/`libc` 带上（`sharp`/`koffi`/`node-addon-system` 是拼名字 resolve 的）；
-   wasm 替身（`sharp → @img/sharp-wasm32`）必须显式列进 `WASM_TWINS`。不要给
-   `supportedArchitectures` 加 `wasm32`。
-6. 自检两件都要过：`auditDiff` + `verifyInstallation`。
-7. **容器格式只有一处定义**：`node-runtime/src/fs-tree.ts` 的 `encodeTreeBlob`/`parseTreeBlob`。
-8. `dist/image` 就是 `/opt/dsh` 的全部内容（9p 挂载会盖住整棵目录）；`tree-blob.ts` 只编码。
-9. 不要重装第二棵树：输入树只读，装配写新树。
-10. 产物树里的 JS 可能是构建期降级过的：`image:blob` 把格式写进容器索引（`f`: cjs/esm/json），
-    ESM 替换成 `lowerModule()` 输出（`lv` = `TRANSFORM_VERSION`，版本不符运行期回退降级）；
-    `client*.js` 经典脚本跳过。**只改容器不改 `dist/image`**，也不要手改产物或 `dsh-tree.bin`。
+1. **以 `lib/*.js` 为入口**（直接引 `src/*.ts` 会导致双份模块实例与 `instanceof` 失效）。
+2. 经典脚本、`.cjs`、通配出口及所有 `exports` 条件目标均不得重打；`dsh.client` 的 `./client` 与同目录 `client.*.js` 整套照抄。
+3. 保留 `locale/*.json` 中 `meta.detail` 引用的整个 `docs/`/`doc/` 目录（含图片）。
+4. 保留集合须覆盖官方插件管理器可列出的全部官方 bundle。
+5. 原生包按 `os`/`cpu`/`libc` 保留（`sharp`/`koffi`/`node-addon-system`）；wasm 替身（`sharp → @img/sharp-wasm32`）显式列于 `WASM_TWINS`，不要给 `supportedArchitectures` 加 `wasm32`。
+6. `auditDiff` 与 `verifyInstallation` 必须同时通过。
+7. 索引格式唯一定义在 `node-runtime/src/dsh-index.ts`（`encodeDshIndex`/`parseDshIndex`）；`dsh-index.ts` 只存元数据，`dist/image` 即 `/opt/dsh` 全量内容；禁止手改产物、`dsh.erofs` 或索引。
+8. 降级在 `image:lower` 落盘，`image:index` 写 `lv = TRANSFORM_VERSION`；索引与 erofs 须读同一份降级树以保持 `size` 一致。
 
-**guest 发行版**：`dist/alpine.erofs` 由 unkernel `guest/build.sh distro alpine` 构建，pins 在
-`distro/alpine-extra-apks.txt`，入口 `distro/build-alpine.sh`；必须在 Linux/WSL2 ext4 上用
-`git archive` 导出源码（直接拷工作树会把 symlink 变普通文件），工作目录 `/tmp/dshweb-alpine-build`。
-rootfs 自带真 bash/bwrap 与 pnpm 10 + 真 npm（装配在 `build/{pnpm,npm}.ts` +
-`distro/stage-node-tools.mjs`，用 terser minify）；改 rootfs 后必须重建 `alpine.erofs`。
+**分片与 Range**：`worker:assets` 将大于 `25 MiB` 的资产（`alpine.erofs`、`dsh.erofs`）按 `8 MiB` 切为 `<base>.<hash>.part-NN.bin`，对外只暴露逻辑 URL `<base>.<hash>.erofs`。SW 的 `serveSplitAsset`（`app/sw.ts` + `runtime/src/range-parts.ts`）将 `Range: bytes=a-b` 映射到对应分片并返回 **`206` + `Content-Range: bytes a-b/total`**（unkernel `HttpBase.open` 强校验此头）；两者均依赖 SW 已控制页面。VM Worker 也走这条逻辑 URL：`HttpBase.open(…, { strict: true })` + `BaseDisk`（无 overlay，写落到 EROFS）按 `1 MiB` 块懒读，打开时就做一次 Range 探测，SW 没接手会在 `createKernel` 之前报错，而不是让内核只回 EIO。
+
+**guest 发行版**：`dist/alpine.erofs` 由 `distro/build-alpine.sh`（pins 见 `distro/alpine-extra-apks.txt`）在 Linux/WSL2 ext4 上用 `git archive` 导出源码、于 `/tmp/dshweb-alpine-build` 构建。rootfs 自带 bash/bwrap、pnpm 10 与 npm（`build/{pnpm,npm}.ts` + `distro/stage-node-tools.mjs`）；改动 rootfs 后必须重建 `alpine.erofs`。
 
 ---
 
 ## 9. 测试与约定
 
-- `pnpm typecheck` 覆盖 8 个包。node-runtime 单测**必须用仓库里的 pinned
-  `node_modules/.bin/node`（v24.22.3）**：PATH 里的 Node 22 会有假失败（Buffer/MessagePort
-  行为不同）。套件含 42 case 的 `http-parser` parity（对真 C++ binding）与
-  `audit:bindings` 门禁。
-- `test:upstream` 跑 Node 上游用例；当前 checkout 里 vendored 用例会因适配层解析
-  `./vendored/test/common/index.js` 失败（环境问题，与代码无关）。
-- 端到端用 Playwright：套件在 `test/browser/`（`pnpm test:browser` = 构建 + 跑，
-  `pnpm test:browser:only` 复用现有 dist）。跑的是 `vite preview` 上的生产构建，一个 worker
-  起一次真 VM + 一份数据盘，整套用例共享这次冷启动；覆盖冷启动、guest 命令与
-  `process.exit` 退出码、DSH iframe 与 `/proxy/<port>/` 经 SW 的往返、失败页抢救面板
-  （真 PTY 终端里改文件后重启恢复）。失败时自动附 console 尾部与截图。
-- 中文注释、英文标识符；日志与报错用正式英文。格式：`pnpm format` / `format:check`
-  （生成物/输入树/上游用例在 `.prettierignore` 里，不格式化）；Rust 用
-  `cargo fmt --manifest-path packages/capd/Cargo.toml`。
-- Lint：`pnpm lint`（oxlint）/ `pnpm lint:fix`（只自动删未使用 import，其它留给 `pnpm lint`）。
-  规则面**刻意收窄**：`no-unused-vars` + 几条经典错误（`.oxlintrc.json`），格式交给 Prettier；
-  不启用需要类型信息的规则。**不要**直接摊开 `categories.recommended`：`unicorn` 的建设性
-  建议里有改语义的（例如把 `for (const x of [...set])` 改成直接迭代，边迭代边删就崩），
-  要扩大规则面时一类一类加、每次都跑全量测试。
-- 测试夹具在 `packages/node-runtime/test/lib/`（`host-transport.ts` 把 capability 换成宿主
-  `node:fs`），不要为了测试往 `src/` 里加不参与 typecheck 的文件。
-- 不要在 Worker 消息热点或 vsock 读循环里做无超时阻塞等待；同步 capability 调用要设超时。
-- 改 `boot.sh`/capd 后必须重建树容器（`pnpm image:blob` + `pnpm worker:assets`）。
-- 改 `packages/node-runtime/rustls-wasm/` 后必须重建 TLS wasm 并验证：
-  `pnpm --filter @dshweb/node-runtime build:tls-wasm` → `node --test packages/node-runtime/test/tls-*.test.mjs`
-  → `node tmp-net-probe.mjs`（真 wisp + 真 TLS：`example.com` 200 / `api.deepseek.com` 401）。
-  Rust 格式：`cargo fmt --manifest-path packages/node-runtime/rustls-wasm/Cargo.toml`。
-- 本地 wisp：`pnpm wisp`（`ws://127.0.0.1:6001`），`pnpm test:wisp`。
-- guest 里 pnpm 10 的 `view`/`search` 等 pass-through 给真 npm；`GUEST_COMMAND_MAX_PROCS`
-  （16）限制并发 guest node 进程。
+- **类型检查与单测**：`pnpm typecheck` 覆盖 8 个包。`node-runtime` 单测**必须使用仓库 pinned `node_modules/.bin/node`（`v24.22.3`）**，不可用系统 PATH 里的旧版本 Node。套件包含 `http-parser` parity 与 `audit:bindings` 门禁。`test:upstream` 当前因环境解析 `./vendored/test/common/index.js` 会报错。
+- **E2E**：Playwright 套件在 `test/browser/`（`pnpm test:browser` 构建并运行，`pnpm test:browser:only` 复用现有 `dist`），运行于 `vite preview` 生产构建，每个 worker 共享一次冷启动 VM 与数据盘。
+- **代码风格与 Lint**：中文注释、英文标识符、正式英文日志/报错；`pnpm format` / `format:check`；Rust 用 `cargo fmt --manifest-path packages/capd/Cargo.toml` 与 `packages/node-runtime/rustls-wasm/Cargo.toml`。`pnpm lint` / `lint:fix` 使用收窄后的 `.oxlintrc.json`（禁止直接开启 `categories.recommended`，其中部分 `unicorn` 规则会破坏诸如边迭代边删除的语义）。
+- **测试夹具**：放在 `packages/node-runtime/test/lib/`（如 `host-transport.ts`），不要向 `src/` 添加不参与 typecheck 的文件。
+- **阻塞纪律**：禁止在 Worker 消息热点或 vsock 读循环做无超时阻塞等待；同步 capability 必须设超时。
+- **联动重建**：
+  - 改 `boot.sh` / `capd`：`pnpm image:build && pnpm image:lower && pnpm image:index && pnpm image:erofs && pnpm worker:assets`。
+  - 改 `packages/node-runtime/rustls-wasm/`：`pnpm --filter @dshweb/node-runtime build:tls-wasm` → `node_modules/.bin/node --test packages/node-runtime/test/tls-*.test.mjs` → 用真实 wisp（`pnpm wisp` / `pnpm test:wisp`）验证 HTTPS。
+- **其他**：本地 wisp 默认端口 `ws://127.0.0.1:6001`；guest pnpm 10 的 `view`/`search` pass-through 给真 npm；`GUEST_COMMAND_MAX_PROCS = 16`。
 
 ---
 
-## 10. 已知缺陷与限制
+## 10. 已知限制
 
-1. `child_process.fork` 没有真实实现（IPC 未做）；`import.meta.resolve` 仍缺数组件。pnpm 11
-   不可用（启动即 `require("node:sqlite")`，缺 `crypto.getCurves`），不要在镜像里升级。
-2. `http_parser` 复用树内 undici 的 llhttp wasm（内联 base64）+ 移植 `node_http_parser.cc`
-   的映射层；`http2` 能加载，真帧/nghttp2 诚实报不可用。
-3. `crypto` 非对称与 TLS 服务端是桩；zstd 解码真实、编码是 store 帧；brotli 只解压。
-   TLS 客户端走 rustls wasm（资产 SAB 投递），`tls.connect` 支持 Node 三种调用形态；
-   `new TLSSocket(stream)` 第一个参数是流不是 options（http2-wrapper 的 hack 依赖它）；
-   没有 server name 就不握手，用到才报错。
-4. WebSocket 只支持单帧（continuation 帧会被丢弃）；AsyncLocalStorage 是近似上下文。
-5. `packages/guest` 只有 `boot.sh` / `xdg-user-dir.sh`。
-6. `/opt/dsh` 全部来自 `dsh-tree.bin`（约 5.4 千文件 / 28 MB），首屏后整份下载（缓存命中不重下）。
-7. `worker_threads` 是真 Worker 线程：host-worker 建线程表（每个子进程一份 `ThreadHost`）、
-   给独立 capability lane 与 boot 资产，子运行时通过 `threads` 控制通道拿 user lane 直连；
-   DSH 主进程与普通 guest `node` 命令都能用（`node /tmp/x.cjs` 里的 `new Worker(...)` 已验证）。
-   Worker 默认 `ref` 顶住事件循环、`unref()` 后可提前退出。入口既支持文件路径，也支持
-   `new Worker(code, {eval: true})`（源码当线程主模块跑：`__filename` 是 `[worker eval]`、
-   `execArgv` 带 `--input-type=module` 时按 ESM 跑）。仍缺：线程里再起线程
-   （`ERR_THREAD_SPAWN_UNSUPPORTED`）、`data:` URL / `postMessageToThread` /
-   `receiveMessageOnPort` / `BroadcastChannel` 诚实报不可用。
-8. 预览路由全走 guest（listen 由 capd 真 bind）：SW 单一路由 + 页面 relay + 静态分流 + WS
-   shim。**预览连接走 capd 的 TCP 数据面**（`/tcp-connect` → token → 第二 vsock 端口
-   `token\n`/`OK\n` 握手 + 信用窗口），**不再用 `vm.connect`（kwtty）**：那条路 guest 里为每条
-   连接 fork 一个 relay 进程，capd 自己 `connect(2)` 再 splice，只有线程没有进程。协议细节
-   （token 行、`OK`/`ERR` 行、**`OK\n` 同批多读到的字节属于载荷**）只有一份，在
-   `node-runtime/src/net/capd-tcp.ts`，VM 侧连接器是 `runtime/src/capd-connect.ts`。
-   连接池：每端口 12 条、idle 3 s —— idle 必须**小于** guest keep-alive（DSH 回 `timeout=5`），
-   否则借出去的是对端已关的连接；池越大越要靠 `borrowed/idle/waiting` 那份报错看清是不是泄漏。
-   **对端半关闭必须并进 `closed`**：capd 的 splice 把 guest 的 FIN 翻成 vsock 的
-   `shutdown(Write)`（guest 可能只是半关，`net.connect` 依赖这条语义），所以裸 vsock 的
-   `closed` 不会 settle；只看它的话，池子会把 guest 已经关掉的 keep-alive 一直当成活的借
-   出去，请求写进去就是"响应头之前关了（0 B）"的 502。`capd-connect` 的 `streamFrom` 在
-   空闲时仍有一个挂起的 `pull`（ReadableStream 预读），读到 EOF 就 `markPeerClosed()`，
-   与 `data.closed` 一起 race 成 `GuestSocket.closed`，池子的 `onClosed` 立即回收。
-   另有一条墙钟复核：页面隐藏/冻结时 `setTimeout` 与 EOF 通知都可能停摆，`connect()` 借出
-   前比较 `since`，超期就地回收（`stats.staleIdle`），不能只信定时器。**桥不按方法特判、
-   也不自动重试**：请求要么在一条确认活着的连接上，要么拿到真实错误。
-   **transfer Buffer 前必须独立复制**（`slice()` 是 subarray，会把 64 KiB 池整个传给 VM）。
-   **页面必须每 15 s 给 VM 打 `ping`**（`PreviewFetchReply` 与 `PreviewSocketFrame` 都有这一帧）：
-   `MessagePort` 对端关闭后 `postMessage` 是静默丢弃，VM 没有别的办法知道消费者已经走了。
-   心跳是**单向请求/响应**：页面 `ping`，VM 立刻回 `pong {at}`；VM 不自己起定时器发无请求的
-   拍子。**5 min** 收不到任何页面帧才按"消费者消失"回收（页面 `pagehide` 会显式 dispose，
-   整页崩溃连 VM 一起消失；看门狗只兜底被 SW/iframe 悄悄放弃的端口）。页面在
-   `visibilitychange` 里发 `visibility(hidden)`，VM 暂停该连接的看门狗（整页冻结发不出心跳）；
-   8 h 不回来才兜底回收。被放弃的 SSE/大响应会永久占住连接池的格子，被放弃的 WebSocket 会
-   永久占着 guest 的一条 TCP 连接和 capd 的 splice 线程，都只能硬刷新，所以页面关闭时的
-   `dispose()` 必须显式 cancel/close。
-   **页面侧的存活判定**用同一套 `pong`：30 s 没有 pong 时先发一次 `ping` probe，probe 后
-   10 s 仍没有**新鲜** pong 才结束本地流 / 关掉 shim 的 WS，让 DSH 重连。判定必须用 pong
-   里的 VM 发送时刻：整页冻结恢复时队列里会先冲出冻结前的旧 pong，按到达时间记会把一条
-   已经死掉的连接误判成活的。若 `/api/remote.mux` 被这个判断强制收掉，页面壳会重载 DSH
-   iframe（用当前无 token 的文档 URL），以全新客户端避开 DSH 侧栏 Session 引用的释放竞态；
-   后端 VM/任务不受影响。
-   它与 SSE 自身的心跳间隔无关——`idleMs` 只作用于**已归还**的连接，借出中的长流永远不在空闲
-   计时器上。
-   WebSocket 还多一条**升级超时**（`WS_HANDSHAKE_TIMEOUT_MS`，10 s）：guest 收到升级请求却
-   不回应时（路由不处理 upgrade），少了它会话会永远停在 CONNECTING —— shim 既不 open 也不
-   error，那条 guest 连接同样永久泄漏。
-   **SW 不要广播预览请求**：页面装好 relay 后登记 `dshweb-preview-ready`（owner 标记），SW 先
-   只问 owner（`PREVIEW_OWNER_ACCEPT_MS`），超时才退回问所有顶层页面 —— 广播时输的那一页也会
-   真的开一条 guest 连接，而它无从得知自己输了，那条连接同样是永久泄漏。
-   `GuestConnectionPool.reset()` 必须"整代作废"（递增 generation，旧租约只关 socket 不碰计数）。
-   仍缺：IPv6/UDP/unix socket、TLS 服务端、HTTP/2。
+1. `child_process.fork` 无真实 IPC 实现；`import.meta.resolve` 缺数组件；不可升级镜像到 pnpm 11（依赖 `node:sqlite` 与 `crypto.getCurves`）。
+2. `http2` 可加载，真帧/nghttp2 报不可用。
+3. `crypto` 非对称与 TLS 服务端为桩；`zlib` 的 zstd 编码为 store 帧、brotli 仅解压。TLS 客户端支持 `tls.connect` 三种调用形态及 `new TLSSocket(stream)`；无 server name 不握手，使用时报错。
+4. WebSocket 仅支持单帧（continuation 帧丢弃）；AsyncLocalStorage 为近似上下文。
+5. `packages/guest` 仅包含 `boot.sh` 与 `xdg-user-dir.sh`。
+6. `worker_threads` 支持文件路径与 `{eval: true}`（`__filename` 为 `[worker eval]`，`execArgv` 含 `--input-type=module` 按 ESM 执行）；不支持线程内再起线程（`ERR_THREAD_SPAWN_UNSUPPORTED`）、`data:` URL、`postMessageToThread`、`receiveMessageOnPort`、`BroadcastChannel`。
+7. 网络栈暂不支持 IPv6、UDP、unix socket、TLS 服务端与 HTTP/2。

@@ -14,7 +14,7 @@ export interface StartProgress {
 /**
  * guest 默认 vCPU 数。
  *
- * guest 只做文件与进程边界（capd、9p、偶尔一条命令），负载远用不到 4 核；多给的从核会
+ * guest 只做文件与进程边界（capd、erofs 懒读、偶尔一条命令），负载远用不到 4 核；多给的从核会
  * 自旋并与延迟敏感的 VM Worker / DSH Worker 抢调度。需要更多时由调用方显式传 `cpus`。
  */
 export const DEFAULT_CPUS = 2;
@@ -118,6 +118,14 @@ export class WorkerMachine {
   /** 当前状态。只由这个类改。 */
   state: MachineState = "cold";
 
+  /**
+   * 内核本身是否还活着（与 `state` 无关）。
+   *
+   * 启动分两段：内核起来之后的失败（挂盘、capd、DSH）**不拆 VM** —— 失败页的"打开终端"
+   * 就靠 guest 里这个还活着的 shell。`state` 只表示"整机是否就绪"，不能拿它判断终端的可用性。
+   */
+  kernelRunning = false;
+
   private readonly worker: Worker;
   private readonly options: MachineOptions;
   private started: Promise<{ path: "boot"; ms: number }> | null = null;
@@ -135,6 +143,7 @@ export class WorkerMachine {
       const message = event.message === "" ? "VM worker crashed" : event.message;
       this.failure = message;
       this.state = "failed";
+      this.kernelRunning = false;
       this.rejectStart(new Error(message));
       this.rejectSync(new Error(message));
     };
@@ -447,6 +456,7 @@ export class WorkerMachine {
         return;
       case "ready":
         this.state = "running";
+        this.kernelRunning = true;
         this.capabilityPort = message.capabilityPort;
         this.tcpDataPort = message.tcpDataPort;
         this.dataDiskPersistent = message.dataDiskPersistent;
@@ -485,11 +495,14 @@ export class WorkerMachine {
       case "failed":
         this.state = "failed";
         this.failure = message.message;
+        // 内核可能还在跑（挂盘/capd/DSH 阶段的失败）：失败页的终端要据此可用。
+        this.kernelRunning = message.vmRunning === true;
         this.rejectStart(new Error(message.message));
         this.rejectSync(new Error(message.message));
         return;
       case "guest-exit":
         this.state = "failed";
+        this.kernelRunning = false;
         this.failure =
           message.tail === "" ? message.message : `${message.message}\n${message.tail}`;
         this.rejectStart(new Error(this.failure));

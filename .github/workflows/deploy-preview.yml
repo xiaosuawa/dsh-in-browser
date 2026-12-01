@@ -1,24 +1,35 @@
 name: Deploy preview
 
-# 预览页由 CI 直接上传（Pages Direct Upload），不用 Pages 的 Git 集成：
-# Pages 单文件上限 25 MiB、构建超时 20 分钟。
+# 预览页由 CI **现场构建**后直接上传（Pages Direct Upload），不再从 GitHub Release 下载
+# 镜像产物。构建链与本地一致：
 #
-# `dsh-tree.bin`（27.8 MiB）与 `alpine.erofs`（25.4 MiB）都超限：`worker:assets` 在构建期
-# 把它们切成 16 MiB 的静态分片（`/images/*.part-NN.bin`），页面并发取回后拼成 SAB；erofs
-# 由 VM Worker 的 `createChunkedDistro` 按分片懒加载后在内存切片。不需要 R2/Functions。
+#   pnpm install
+#   → image:tree（装官方 DSH 运行时树）
+#   → image:capd（交叉编译 guest 侧 capd，aarch64-musl）
+#   → toolchain（Zig 0.16 + 由 unkernel 源码现场构建的 mkfs.erofs）
+#   → image:build → image:lower → image:index → image:erofs
+#   → alpine.erofs（unkernel 发行版构建）
+#   → node-runtime build:lib → pnpm build（Vite + worker:assets）
+#   → wrangler pages deploy
+#
+# Pages 单文件上限 25 MiB、构建超时 20 分钟由 `worker:assets` 处理：超过 25 MiB 的资产在
+# 构建期按 8 MiB 切成 `/images/<base>.<hash>.part-NN.bin`，页面只暴露逻辑 URL，SW 的
+# `serveSplitAsset` 把 `Range` 映射到分片并返回 `206` + `Content-Range`（unkernel 的
+# `HttpBase.open` 强校验这两个头）。
+#
+# 三个慢环节都按内容 hash 缓存（`actions/cache`）：
+#   - 官方 DSH 运行时树（packages/image/dsh/node_modules）
+#   - Node 内建模块 bundle（packages/node-runtime/vendor）
+#   - 预览工具链与 alpine.erofs（`.ci/` + packages/image/dist/alpine.erofs）
+# 冷缓存约 15–25 分钟；命中缓存约 3–5 分钟。
 #
 # 一次性准备（见 README「部署」）：
 #   - Pages 项目：dsh-in-browser（Direct Upload）
 #   - secrets：CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
-#   - release：带 dsh-tree.bin + alpine.erofs（本地 image:blob / distro 构建后上传）
 
 on:
   workflow_dispatch:
     inputs:
-      image_release:
-        description: "Release tag carrying dsh-tree.bin and alpine.erofs"
-        required: true
-        default: preview-assets-20261129
       branch:
         description: "Cloudflare Pages branch"
         required: true
@@ -34,12 +45,16 @@ permissions:
 jobs:
   deploy:
     name: deploy
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       PAGES_PROJECT: ${{ vars.PAGES_PROJECT || 'dsh-in-browser' }}
+      # guest 侧工具链：alpine.erofs 的 guest 程序与 erofs-utils 都用 zig cc 编译。
+      # unkernel 的 setup.sh 要求 0.16.x；改这里之前先确认 ziglang.org 上的 tar 名。
+      ZIG_VERSION: "0.16.0"
+      UNKERNEL_REPO: "https://github.com/pithings/unkernel.git"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,29 +70,113 @@ jobs:
           node-version: 24
           cache: pnpm
 
+      # capd 走 rust-lld + musl 的 self-contained crt，不需要额外的 C 工具链。
+      - name: Add aarch64-musl target
+        run: rustup target add aarch64-unknown-linux-musl
+
+      # zstd：alpine.erofs 的体积报告；e2fsprogs：发行版镜像的 fs 操作；patch：erofs-utils 补丁。
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd e2fsprogs patch
+
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      # 官方 DSH 前端静态资源由 `dshFrontend` 构建插件从这棵树里取；不装它，
-      # `vite build` 会缺 /assets/**、manifest 与 icon。
+      # --- 缓存 ---------------------------------------------------------------
+      - name: Cache DSH image tree
+        uses: actions/cache@v4
+        with:
+          path: packages/image/dsh/node_modules
+          key: dsh-tree-${{ hashFiles('packages/image/dsh/pnpm-lock.yaml', 'packages/image/dsh/package.json', 'packages/image/dsh/pnpm-workspace.yaml') }}
+
+      - name: Cache Node lib bundle
+        uses: actions/cache@v4
+        with:
+          path: packages/node-runtime/vendor
+          key: node-lib-${{ hashFiles('pnpm-workspace.yaml') }}
+
+      - name: Cache capd target
+        uses: actions/cache@v4
+        with:
+          path: packages/capd/target
+          key: capd-target-${{ hashFiles('packages/capd/Cargo.toml', 'packages/capd/Cargo.lock', 'packages/capd/src/**') }}
+
+      - name: Cache preview toolchain (zig + erofs-utils)
+        uses: actions/cache@v4
+        with:
+          path: .ci
+          key: preview-toolchain-${{ env.ZIG_VERSION }}-${{ hashFiles('pnpm-workspace.yaml') }}
+
+      - name: Cache alpine.erofs
+        id: alpine-cache
+        uses: actions/cache@v4
+        with:
+          path: packages/image/dist/alpine.erofs
+          key: alpine-erofs-${{ env.ZIG_VERSION }}-${{ hashFiles('pnpm-workspace.yaml', 'packages/image/distro/**') }}
+
+      # --- 镜像构建 -----------------------------------------------------------
       - name: Install DSH image tree
         run: pnpm image:tree
 
-      - name: Download image blobs from release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build capd
+        run: pnpm image:capd
+
+      # Zig + mkfs.erofs：erofs-utils 必须带 libzstd 且足够新（`-Efragments`），
+      # 发行版的 apt 包版本不够，所以用 unkernel 自带的那份构建脚本（zig cc，静态）。
+      - name: Prepare unkernel toolchain
         run: |
           set -euo pipefail
-          mkdir -p packages/image/dist
-          gh release download "${{ inputs.image_release }}" \
-            --pattern dsh-tree.bin \
-            --pattern alpine.erofs \
-            --dir packages/image/dist
+          if [ ! -x .ci/zig/zig ]; then
+            mkdir -p .ci
+            url=""
+            for name in "zig-x86_64-linux-${ZIG_VERSION}" "zig-linux-x86_64-${ZIG_VERSION}"; do
+              candidate="https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz"
+              if curl -fsSL "$candidate" -o /tmp/zig.tar.xz; then url="$candidate"; break; fi
+            done
+            [ -n "$url" ] || { echo "cannot download Zig ${ZIG_VERSION} (checked both archive names)" >&2; exit 1; }
+            tar -xJf /tmp/zig.tar.xz -C .ci
+            mv "$(find .ci -maxdepth 1 -type d -name 'zig*' | head -n 1)" .ci/zig
+          fi
+          if [ ! -d .ci/unkernel/.git ]; then
+            version="$(node -p "require('unkernel/package.json').version")"
+            commit="${version##*-}"
+            echo "unkernel $version → $commit"
+            git init -q .ci/unkernel
+            git -C .ci/unkernel remote add origin "$UNKERNEL_REPO"
+            git -C .ci/unkernel fetch -q --depth 1 origin "$commit"
+            git -C .ci/unkernel checkout -q FETCH_HEAD
+          fi
+          export PATH="$PWD/.ci/zig:$PATH"
+          zz="$("$PWD/.ci/unkernel/guest/tools/erofs-utils.sh")"
+          echo "MKFS_EROFS=$zz/mkfs.erofs" >> "$GITHUB_ENV"
+          "$zz/mkfs.erofs" --version 2>&1 | head -n 1
 
-      # node-runtime 的 vendor/ 是 gitignore 的构建物，worker:assets 需要它。
+      - name: Assemble /opt/dsh
+        run: pnpm image:build
+
+      - name: Lower /opt/dsh
+        run: pnpm image:lower
+
+      - name: Write dsh-index.json
+        run: pnpm image:index
+
+      - name: Pack dsh.erofs
+        run: pnpm image:erofs
+
+      # alpine.erofs 只在 unkernel 版本或 distro/ 变化时需要重建；其余走缓存。
+      - name: Build alpine.erofs
+        if: steps.alpine-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.ci/zig:$PATH"
+          git -C .ci/unkernel archive --format=tar HEAD > /tmp/unkernel-src.tar
+          ./packages/image/distro/build-alpine.sh /tmp/unkernel-src.tar ./node_modules/unkernel/dist/unkernel.wasm ./packages/image/dist
+
+      # --- 站点构建 -----------------------------------------------------------
+      # node-runtime/vendor 是 gitignore 的构建物，worker:assets 需要它。
       - name: Build Node lib bundle
         run: pnpm --filter @dshweb/node-runtime build:lib
 
+      # worker:assets 需要 image/dist 下的 dsh-index.json / dsh.erofs / alpine.erofs。
       - name: Build site
         run: pnpm build
 

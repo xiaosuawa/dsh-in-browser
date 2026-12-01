@@ -33,3 +33,14 @@ test("boots without uncaught page errors", async ({ session }) => {
   const leaked = session.logs.filter((line) => /Uncaught .*process\.exit\(/u.test(line));
   expect(leaked).toEqual([]);
 });
+
+/**
+ * guest 里两块盘都真的挂上了：`/opt/dsh` 是 erofs（`boot.sh`/capd 都在上面），`/data` 是
+ * 数据盘。少了 `/opt/dsh` 时 boot.sh 只会报 `can't open`，所以这条要单独断言。
+ */
+test("the guest mounted the DSH erofs and the data disk", async ({ session }) => {
+  const mounts = await session.exec("cat /proc/mounts");
+  expect(mounts.code).toBe(0);
+  expect(mounts.stdout).toMatch(/ \/opt\/dsh erofs /u);
+  expect(mounts.stdout).toMatch(/ \/data /u);
+});

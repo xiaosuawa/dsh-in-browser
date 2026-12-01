@@ -8,6 +8,7 @@
 .boot__rescue {
   display: flex;
   width: 100%;
+  max-width: 480px;
   flex-direction: column;
   gap: 10px;
   margin-top: 8px;

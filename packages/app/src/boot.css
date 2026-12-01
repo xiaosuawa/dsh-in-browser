@@ -237,10 +237,6 @@ body.failed .boot__failure {
   max-height: none;
   overflow: auto;
 }
-
-body.failed .boot__rescue {
-  flex: none;
-}
 /* 就绪后：iframe 铺满，启动屏退场 */
 
 #vm {

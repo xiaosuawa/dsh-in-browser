@@ -21,12 +21,12 @@ import {
 export interface DshThreadServiceAssets {
   readonly index: unknown;
   readonly nodeLib: SharedArrayBuffer | Uint8Array;
-  readonly tree: SharedArrayBuffer | Uint8Array;
+  readonly dshIndex: SharedArrayBuffer | Uint8Array;
 }
 
 export interface DshThreadServiceOptions {
   readonly assets: DshThreadServiceAssets;
-  /** 树挂载点（boot 里的 tree.mountPath）。 */
+  /** 索引的挂载点（boot 里的 dshIndex.mountPath）。 */
   readonly mountPath: string;
   /** 在 Broker 上注册一条独立的 capability lane。 */
   readonly attachClient: (clientId: string, port: MessagePort) => void;
@@ -73,7 +73,7 @@ export function createDshThreadService(options: DshThreadServiceOptions): DshThr
         threadHost: host,
         boot: {
           assets: { index: options.assets.index, nodeLib: options.assets.nodeLib },
-          tree: { mountPath: options.mountPath, volume: options.assets.tree },
+          dshIndex: { mountPath: options.mountPath, volume: options.assets.dshIndex },
         },
         createPortPair: () => {
           const channel = new MessageChannel();

@@ -12,7 +12,9 @@ import test, { after } from "node:test";
 import { gzipSync } from "node:zlib";
 import { createAmbientStore, createFrameSlot } from "../src/als.ts";
 import { createCapdFsHost } from "../src/fs-capd.ts";
-import { createTreeFsHost, encodeTreeBlob, parseTreeBlob } from "../src/fs-tree.ts";
+import { encodeDshIndex, parseDshIndex } from "../src/dsh-index.ts";
+import { createIndexFsHost } from "../src/fs-index.ts";
+import { createIndexContent } from "./lib/index-content.mjs";
 import { TRANSFORM_VERSION } from "../src/transform.ts";
 import { createNodeRuntime } from "../src/index.ts";
 import { ModuleLoader, toFileUrl } from "../src/module-loader.ts";
@@ -350,20 +352,22 @@ function createContainerLoader(entries) {
       ...(entry.lowered === undefined ? {} : { lowered: entry.lowered }),
     });
   }
-  const volume = parseTreeBlob(encodeTreeBlob(records));
-  const treeFs = createTreeFsHost(volume, "/");
+  const index = parseDshIndex(encodeDshIndex(records));
+  const contents = {};
+  for (const { path, entry } of normalized) contents[`/${path}`] = entry.content;
+  const treeFs = createIndexFsHost(index, "/", createIndexContent(contents).host);
   const loader = new ModuleLoader({
     fs: treeFs,
     path: posix,
     als: runtime.als,
     builtinRequire: runtime.require,
     process: { cwd: () => "/" },
-    tree: { mountPath: "/", volume },
+    dshIndex: { mountPath: "/", index },
   });
-  return { loader, volume };
+  return { loader, index };
 }
 
-test("容器索引：format=esm 且没有 lv（TLA 文件从不预降级）→ 动态 import 运行期降级成 async", async () => {
+test("索引：format=esm 且没有 lv（TLA 文件从不预降级）→ 动态 import 运行期降级成 async", async () => {
   const { loader } = createContainerLoader({
     "/mods/plain.js": { content: `export const base = 1;\n`, format: "esm" },
     "/mods/tla.mjs": {
@@ -380,7 +384,7 @@ test("容器索引：format=esm 且没有 lv（TLA 文件从不预降级）→ �
   });
 });
 
-test("容器索引：构建期把 TLA 的 .js 判成 cjs（.dsh-chunks 场景）→ 异步边探测后按 ESM 求值", async () => {
+test("索引：构建期把 TLA 的 .js 判成 cjs（.dsh-chunks 场景）→ 异步边探测后按 ESM 求值", async () => {
   const { loader } = createContainerLoader({
     // module-index.ts 的 classifyModule 在 lowerModule 抛 TLA 时给 format=cjs、无 lv。
     "/node_modules/.dsh-chunks/chunk.js": {
@@ -398,7 +402,7 @@ test("容器索引：构建期把 TLA 的 .js 判成 cjs（.dsh-chunks 场景）
   });
 });
 
-test("容器索引：AOT 预降级的普通 ESM 走异步边时零 acorn、照常同步求值", async () => {
+test("索引：AOT 预降级的普通 ESM 走异步边时零 acorn、照常同步求值", async () => {
   const { loader } = createContainerLoader({
     "/base.cjs": { content: `module.exports = { value: 21 };`, format: "cjs" },
     "/mod.js": {

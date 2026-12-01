@@ -18,6 +18,8 @@ import {
   type FsDirent,
   type FsHost,
   type FsStats,
+  readAllFromFd,
+  readFileBytes,
 } from "./fs-host.ts";
 
 // Node 的 stat buffer 是 **18** 个字段：前 10 个是数值，后 8 个是 4 组 (秒, 纳秒)。
@@ -950,28 +952,16 @@ export function createFsBinding(
     },
     /** `readFileSync` 的 utf8 快路径；第一个参数同样可能是 fd 数字（fd 不 close）。 */
     readFileUtf8(target: PathInput | number, flags: number) {
-      const readAll = (fd: number): string => {
-        // 按块读到 EOF（不用 fstat 预分配：/proc 这类 size=0 的文件也要能读）。
-        const chunks: Uint8Array[] = [];
-        const buffer = new Uint8Array(64 * 1024);
-        for (;;) {
-          const read = host.read(fd, buffer, 0, buffer.length, null);
-          if (read <= 0) break;
-          chunks.push(buffer.slice(0, read));
-        }
-        const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-        const bytes = new Uint8Array(total);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.length;
-        }
-        return utf8Decode(bytes);
-      };
-      if (typeof target === "number") return readAll(target);
+      // 路径形态：与模块加载器共用 `readFileBytes`（优先 `readv`，一次往返拿回整文件）。
+      // 带非常规 open flags 时仍按 flags 打开（快路径不改变打开语义）。
+      if (typeof target !== "number" && flags === 0) {
+        return utf8Decode(readFileBytes(host, pathOf(target)));
+      }
+      // fd 形态只能分块读到 EOF —— 句柄可能不是普通文件（`/proc`、管道）。
+      if (typeof target === "number") return utf8Decode(readAllFromFd(host, target));
       const fd = host.open(pathOf(target), flags, 0o666);
       try {
-        return readAll(fd);
+        return utf8Decode(readAllFromFd(host, fd));
       } finally {
         host.close(fd);
       }

@@ -7,7 +7,8 @@
  */
 import type { FsHost } from "./fs-host.ts";
 import type { AsyncFsLocalRoute } from "./fs-capd.ts";
-import { isUnderMount, mountAncestors, normalizeAbsolute, type FsAlias } from "./fs-tree.ts";
+import { isUnderMount, mountAncestors, normalizeAbsolute } from "./fs-paths.ts";
+import type { FsAlias } from "./fs-overlay.ts";
 
 export interface TreeLocalRouteOptions {
   /** 树的挂载点（`/opt/dsh`）。 */
@@ -16,6 +17,13 @@ export interface TreeLocalRouteOptions {
   readonly host: FsHost;
   /** 宿主侧软链路径 → 树内路径（profile 的 `node_modules/<官方 scope>`）。 */
   readonly aliases?: readonly FsAlias[];
+  /**
+   * 只把**元数据**操作交给本地宿主（stat/readdir/realpath/access）。
+   *
+   * 索引形态下 `open`/`read` 会转给同步 capd 宿主，在异步 lane 上调用等于堵住事件循环，
+   * 所以 `open` 必须落回异步 lane 的批量预取（见 `async-transport` 的 `open`）。
+   */
+  readonly metadataOnly?: boolean;
 }
 
 export interface TreeLocalRoute {
@@ -34,16 +42,22 @@ export function createTreeLocalRoute(options: TreeLocalRouteOptions): TreeLocalR
   /** 挂载链祖先（`/`、`/opt`）：存在性是挂载语义给的，树宿主直接回答。 */
   const mountChain = new Set(mountAncestors(mount));
 
+  const content = options.metadataOnly === true ? false : undefined;
+  const at = (path: string): AsyncFsLocalRoute => ({
+    host,
+    path,
+    ...(content === undefined ? {} : { content }),
+  });
   const route = (path: string): AsyncFsLocalRoute | null => {
     const normalized = normalizeAbsolute(path);
     for (const alias of normalizedAliases) {
-      if (normalized === alias.from) return { host, path: alias.to };
+      if (normalized === alias.from) return at(alias.to);
       if (normalized.startsWith(`${alias.from}/`)) {
-        return { host, path: alias.to + normalized.slice(alias.from.length) };
+        return at(alias.to + normalized.slice(alias.from.length));
       }
     }
-    if (isUnderMount(mount, path)) return { host, path };
-    if (mountChain.has(normalized)) return { host, path };
+    if (isUnderMount(mount, path)) return at(path);
+    if (mountChain.has(normalized)) return at(path);
     return null;
   };
   /** 别名根本身是宿主侧软链：readlink 要返回真实目标（overlay 的语义）。 */

@@ -20,7 +20,7 @@
 页面主线程（packages/app/src/main.ts）
 ├── vm-worker（@dshweb/runtime）       unkernel VM
 │     ├── /            alpine.erofs（HTTP Range 懒读）
-│     ├── /opt/dsh     dsh-tree.bin → 9p（DSH 本体，只读）
+│     ├── /opt/dsh     dsh.erofs → 只读块盘（DSH 本体，元数据走 dsh-index.json）
 │     ├── /data        ext4 数据盘（IndexedDB 上的 CowDisk，默认 4096 MiB）
 │     └── guest: capd（Rust，AF_VSOCK）
 ├── host-worker（packages/app/src/host-worker.ts）
@@ -43,7 +43,7 @@
 | `packages/runtime`        | 机器生命周期、数据盘租约、capability broker/client、vm-worker 入口                  |
 | `packages/node-runtime`   | 浏览器里的 Node 运行时（loader / bindings / fs / http / crypto / zlib / vm 等假面） |
 | `packages/capd`           | Rust guest 守护进程：path → fd 语义的 fs 能力 + AF_VSOCK                            |
-| `packages/image`          | 镜像目录（`dist/image` = `/opt/dsh`）+ 树容器 + 构建/探针                           |
+| `packages/image`          | 镜像目录（`dist/image` = `/opt/dsh`）+ 索引/erofs + 构建/探针                       |
 | `packages/guest`          | guest 侧启动脚本（`boot.sh`、`xdg-user-dir`）                                       |
 | `packages/plugin-status`  | `DSH in Browser` 设置 section：资源设置、监控、数据盘、关于                         |
 | `packages/plugin-preview` | DSH 右侧栏预览 tab：本机地址走 `/proxy`，外部 URL 直连                              |
@@ -77,8 +77,10 @@ pnpm image:build
 pnpm client:build
 pnpm client:check
 
-# 4) 打成宿主只读容器（dist/dsh-tree.bin，页面真正加载的东西）
-pnpm image:blob
+# 4) 降级 + 索引 + 只读镜像（dist/dsh-index.json + dist/dsh.erofs）
+pnpm image:lower
+pnpm image:index
+pnpm image:erofs
 
 # 5) 启动开发服务器（worker:assets 发布带 hash 的 tree/rootfs，并生成虚拟资产清单）
 pnpm dev     # http://localhost:5173/
@@ -131,7 +133,7 @@ cd packages/node-runtime && pnpm test
 pnpm test:upstream
 pnpm audit:bindings
 
-# 镜像侧探针（VM 冷启动、capd、fd 读写、软链遍历；镜像目录以 9p 挂进 guest）
+# 镜像侧探针（VM 冷启动、capd、fd 读写、软链遍历；镜像目录以块盘挂进 guest）
 pnpm image:probe
 
 # 插件：产物新鲜度 + mock 页面单测
@@ -158,7 +160,7 @@ Copyright (C) 2026 xiaosu。
 本项目以 **GNU General Public License v3.0 or later**（`GPL-3.0-or-later`）发布，完整文本见
 [LICENSE](LICENSE)。源码：<https://github.com/xiaosuawa/dsh-in-browser>。
 
-构建产物（`dsh-tree.bin`、`alpine.erofs`、`unkernel.wasm`、`rustls.wasm`）还包含第三方组件；
+构建产物（`dsh.erofs`、`dsh-index.json`、`alpine.erofs`、`unkernel.wasm`、`rustls.wasm`）还包含第三方组件；
 分发时的许可证文本与对应源码获取方式见 [THIRD-PARTY.md](THIRD-PARTY.md)。
 
 本项目是非官方项目，与 DeepSeek 没有隶属关系。DeepSeek Harness 本身以 MIT 发布。

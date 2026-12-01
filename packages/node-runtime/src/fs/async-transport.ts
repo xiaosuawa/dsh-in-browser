@@ -708,7 +708,7 @@ export function createAsyncCapdFsHost(
         return localRun(() => requireProcHost("open").open(path, flags, mode));
       }
       const local = localOf(path);
-      if (local !== null) {
+      if (local !== null && local.content !== false) {
         // 本地只读树：直接让树宿主发号（与同步 lane 共用同一张 FdTable）。
         // 顺序读位置在表项上，所以之后同步/异步 read 都能接着读。
         capabilityStats.asyncLocalCalls += 1;

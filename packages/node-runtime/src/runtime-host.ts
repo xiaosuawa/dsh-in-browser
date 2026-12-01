@@ -11,17 +11,12 @@ import {
   type CapabilitySyncTransport,
 } from "./fs-capd.ts";
 import { attachFdTable, FdTable, fdTableOf, MAX_FD_TAG } from "./fs/fd-table.ts";
-import { createCwdFsHost } from "./fs-cwd.ts";
 import { mapFsPaths, type FsHost, type FsStats } from "./fs-host.ts";
 import { createTreeLocalRoute } from "./fs-local-route.ts";
-import {
-  createOverlayFsHost,
-  createTreeFsHost,
-  normalizeAbsolute,
-  parseTreeBlob,
-  type FsAlias,
-  type TreeVolume,
-} from "./fs-tree.ts";
+import { parseDshIndex, type DshIndex } from "./dsh-index.ts";
+import { createIndexFsHost } from "./fs-index.ts";
+import { createOverlayFsHost, type FsAlias } from "./fs-overlay.ts";
+import { normalizeAbsolute, createCwdFsHost } from "./fs-paths.ts";
 import { runEvalEntry, type RuntimeEvalSpec } from "./eval-entry.ts";
 import { createNodeRuntime, type NodeRuntime } from "./index.ts";
 import { ModuleLoader, type PathModule } from "./module-loader.ts";
@@ -34,7 +29,7 @@ import { createProcFsHost } from "./proc-fs.ts";
 export const RUNTIME_HOST_VERSION = 1;
 
 /** 子运行时挂载 `/opt/dsh` 的位置（与父进程、guest 的 9p 一致）。 */
-const TREE_MOUNT = "/opt/dsh";
+const DSH_MOUNT = "/opt/dsh";
 /**
  * 启动自检要读的文件。
  *
@@ -42,7 +37,7 @@ const TREE_MOUNT = "/opt/dsh";
  * bin/ dshweb/），这个路径在真实树里必然 ENOENT。`dshweb/boot.sh` 是镜像启动层固定
  * 存在的文件（见 AGENTS §7.8），既能证明树读通了，也不会随 DSH 版本变。
  */
-const TREE_PROBE_PATH = `${TREE_MOUNT}/dshweb/boot.sh`;
+const TREE_PROBE_PATH = `${DSH_MOUNT}/dshweb/boot.sh`;
 /** 子 Worker 的 capability lane 默认 data SAB：2 MiB（每进程一条，8 MiB×N 会吃光内存）。 */
 const DEFAULT_CAPABILITY_DATA_BYTES = 2 * 1024 * 1024;
 const DEFAULT_BOOT_TIMEOUT_MS = 15_000;
@@ -111,7 +106,7 @@ export interface RuntimeBootFrame {
   /** Node 库 bundle 的 SAB（按引用共享，不 transfer）。 */
   readonly nodeLib: SharedArrayBuffer;
   /** `/opt/dsh` 树容器的 SAB（按引用共享，不 transfer）。 */
-  readonly tree: SharedArrayBuffer;
+  readonly dshIndex: SharedArrayBuffer;
   /** 父进程分配的 pid（子进程 `process.pid` 用它）。 */
   readonly pid: number;
   /**
@@ -373,10 +368,10 @@ export function decodeRuntimeFrame(data: unknown): RuntimeFrame | null {
       }
       if (
         !(data.nodeLib instanceof SharedArrayBuffer) ||
-        !(data.tree instanceof SharedArrayBuffer)
+        !(data.dshIndex instanceof SharedArrayBuffer)
       ) {
         throw new RuntimeFrameError(
-          "runtime-host frame boot: nodeLib/tree must be SharedArrayBuffer",
+          "runtime-host frame boot: nodeLib/dshIndex must be SharedArrayBuffer",
         );
       }
       if (typeof data.pid !== "number")
@@ -586,8 +581,8 @@ export interface RuntimeHostAssets {
   readonly index: LibIndex;
   /** `node-lib.bundle` 的 SAB。 */
   readonly nodeLib: SharedArrayBuffer;
-  /** `dsh-tree.bin` 的 SAB。 */
-  readonly tree: SharedArrayBuffer;
+  /** `dsh-index.json` 的 SAB（/opt/dsh 的索引）。 */
+  readonly dshIndex: SharedArrayBuffer;
   /** rustls wasm（可选；子运行时用来装 node:tls）。 */
   readonly tlsWasm?: SharedArrayBuffer;
 }
@@ -1394,7 +1389,7 @@ export function createRuntimeHost(options: RuntimeHostOptions): RuntimeHost {
       k: "boot",
       index: options.assets.index,
       nodeLib: options.assets.nodeLib,
-      tree: options.assets.tree,
+      dshIndex: options.assets.dshIndex,
       pid: hostPid,
       fdOwnerTag,
       ...(capPort === undefined ? {} : { capPort }),
@@ -1517,7 +1512,7 @@ export interface RuntimeWireContext {
   readonly path: PathModule;
   readonly fs: FsHost;
   /** `/opt/dsh` 只读树（worker_threads 虚拟模块建独立 loader 时要同一份索引）。 */
-  readonly tree: { readonly mountPath: string; readonly volume: TreeVolume };
+  readonly dshIndex: { readonly mountPath: string; readonly index: DshIndex };
   readonly features: RuntimeChildFeatures | undefined;
   /** host 级外网配置（wisp servers + 可选 DoH）；缺省只装 guest 网络。 */
   readonly network?: {
@@ -1633,7 +1628,7 @@ function createLoggedFsHost(base: FsHost, log: (message: string) => void): FsHos
 interface ChildRuntimeOptions {
   readonly transport: CapabilitySyncTransport;
   readonly assets: { readonly index: LibIndex; readonly bytes: Uint8Array };
-  readonly tree: TreeVolume;
+  readonly dshIndex: DshIndex;
   readonly cwd: string;
   readonly env: Record<string, string | undefined>;
   readonly argv: string[];
@@ -1673,7 +1668,7 @@ function createChildRuntime(options: ChildRuntimeOptions): ChildRuntime {
   // 运行时唯一一张 fd 表：capd 的真 fd 在这里换号，stdio/proc/树/预取共用它。
   const fdTable = new FdTable(options.fdOwnerTag ?? 1);
   const capdFs = createCapdFsHost(options.transport, fdTable);
-  const treeFs = createTreeFsHost(options.tree, TREE_MOUNT, fdTable);
+  const treeFs = createIndexFsHost(options.dshIndex, DSH_MOUNT, capdFs, fdTable);
   // DSH profile 的 `node_modules/<scope>` 是软链，overlay 是纯词法前缀路由；
   // 不做别名，模块解析会绕回 capd。别名是纯数据，从 boot 帧来。
   const aliases: FsAlias[] = (options.features?.treeAliases ?? []).map((alias) => ({
@@ -1681,7 +1676,7 @@ function createChildRuntime(options: ChildRuntimeOptions): ChildRuntime {
     to: alias.to,
   }));
   const overlay = createOverlayFsHost(
-    TREE_MOUNT,
+    DSH_MOUNT,
     treeFs,
     capdFs,
     aliases.length === 0 ? undefined : aliases,
@@ -1743,7 +1738,7 @@ function createChildRuntime(options: ChildRuntimeOptions): ChildRuntime {
   // 本地路由与父侧 bootstrap 共用 `createTreeLocalRoute`：别名与挂载链祖先同样就地读树，
   // 否则 `fs.promises` 走 profile 的 `node_modules/<scope>` 明细会绕回 capd。
   const treeRoute = createTreeLocalRoute({
-    mountPath: TREE_MOUNT,
+    mountPath: DSH_MOUNT,
     host: treeFs,
     ...(aliases.length === 0 ? {} : { aliases }),
   });
@@ -1809,7 +1804,7 @@ function createChildRuntime(options: ChildRuntimeOptions): ChildRuntime {
     process: runtime.process,
     // 子运行时读的是**同一份树容器**：里面已经是构建期预降级过的 function body，
     // 不把索引交给加载器的话，它会把预降级内容当原始源码再包一层 CJS（语义就错了）。
-    tree: { mountPath: TREE_MOUNT, volume: options.tree },
+    dshIndex: { mountPath: DSH_MOUNT, index: options.dshIndex },
   });
   runtime.setModuleLoader(loader);
   return {
@@ -2313,7 +2308,7 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
       // transport 一建立就会发 `sync-init`，Broker 的同步循环随即开跑；把树解析放在后面，
       // 子运行时"lane 已就绪但事件循环卡在解析上"的窗口会顶住所有同步调用。
       const treeStarted = performance.now();
-      const volume = parseTreeBlob(new Uint8Array(frame.tree));
+      const index = parseDshIndex(new Uint8Array(frame.dshIndex));
       let transport = options.capability;
       if (
         transport === undefined &&
@@ -2340,7 +2335,7 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
         transport,
         ...(frame.tlsWasm === undefined ? {} : { tlsWasm: new Uint8Array(frame.tlsWasm) }),
         assets: { index: frame.index, bytes: new Uint8Array(frame.nodeLib) },
-        tree: volume,
+        dshIndex: index,
         cwd: "/",
         env: {},
         argv: ["/usr/bin/node"],
@@ -2373,7 +2368,7 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
           loader: runtime.loader,
           path: runtime.path,
           fs: runtime.fs,
-          tree: { mountPath: TREE_MOUNT, volume },
+          dshIndex: { mountPath: DSH_MOUNT, index },
           features,
           ...(childNetwork === undefined ? {} : { network: childNetwork }),
           channels,
@@ -2402,7 +2397,7 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
         treeProbeBytes,
       });
       log(
-        `[runtime-host] child runtime ready: ${String(volume.files)} tree files, parsed in ${(performance.now() - treeStarted).toFixed(0)} ms`,
+        `[runtime-host] child runtime ready: ${String(index.files)} index entries, parsed in ${(performance.now() - treeStarted).toFixed(0)} ms`,
       );
     } catch (error) {
       phase = "exited";

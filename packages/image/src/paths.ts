@@ -77,6 +77,13 @@ export const DIST_DIR = resolve(IMAGE_PKG, "dist");
  */
 export const IMAGE_DIR = resolve(DIST_DIR, "image");
 
+/**
+ * **降级树**（`image:lower` 的产物）：`dist/image` 的副本，ESM 已替换成 `lowerModule()` 输出。
+ *
+ * `mkfs.erofs` 与容器索引都读它 —— guest 的 `/opt/dsh` 与宿主索引必须来自同一份字节。
+ */
+export const LOWERED_DIR = resolve(WORK_DIR, "lowered");
+
 /** 镜像目录里的 `node_modules`。 */
 export const IMAGE_NODE_MODULES = resolve(IMAGE_DIR, "node_modules");
 
@@ -84,13 +91,15 @@ export const IMAGE_NODE_MODULES = resolve(IMAGE_DIR, "node_modules");
 export const BUILD_MANIFEST = resolve(DIST_DIR, "image-manifest.json");
 
 /**
- * `/opt/dsh` 的**宿主侧**容器（`DSHTREE1`，见 `src/build/tree-blob.ts`）。
- *
- * 镜像目录给 guest 用（9p 挂载），容器给浏览器 Worker 用：Node 的同步 fs 不可能等
- * 9p 往返，所以 DSH Worker 读 `/opt/dsh` 必须落到自己的内存里。两份产物来自同一棵
- * `IMAGE_DIR`。
+ * `/opt/dsh` 的**索引**（`image:index` 的产物）：路径、mode/size/mtime、符号链接目标、
+ * 模块格式/预降级标记与模块图。宿主读它当只读文件系统的元数据，内容按需从 capd 读。
  */
-export const TREE_BLOB_NAME = "dsh-tree.bin";
+export const DSH_INDEX_PATH = resolve(DIST_DIR, "dsh-index.json");
 
-/** 树容器的完整路径。 */
-export const TREE_BLOB_PATH = resolve(DIST_DIR, TREE_BLOB_NAME);
+/**
+ * `/opt/dsh` 的**内容**（`image:erofs` 的产物）：`mkfs.erofs` 打的只读镜像。
+ *
+ * guest 把它当一块只读盘挂到 `/opt/dsh`（`/dev/wdc`）；页面按分片 + Range 懒读，
+ * 不再整份下载。
+ */
+export const DSH_EROFS_PATH = resolve(DIST_DIR, "dsh.erofs");

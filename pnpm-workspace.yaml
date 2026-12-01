@@ -23,7 +23,7 @@ catalog:
   "@deepseek-ai/dsh-system-prompt": 0.2.2-rc.5
   "@deepseek-ai/dsh-ptc-runtime": 0.2.2-rc.5
   # 浏览器里的 aarch64 VM；JSPI 需要 pinned Node 24。升级时同时检查 `allowBuilds.node`。
-  unkernel: 0.2.0-261125-cec0a49
+  unkernel: 0.3.0-261130-3ef745b
 
 allowBuilds:
   node: true # 拿到 Node 24 的二进制（unkernel 需要 JSPI，Node 22 没有）
@@ -36,4 +36,4 @@ allowBuilds:
   workerd: false # 只在 `wrangler dev` / `pages dev` 本地跑时用；deploy/r2 put 不需要
 minimumReleaseAgeExclude:
   - "@deepseek-ai/*"
-  - unkernel@0.2.0-261125-cec0a49
+  - unkernel@0.3.0-261130-3ef745b

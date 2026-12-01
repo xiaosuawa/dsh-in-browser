@@ -22,7 +22,9 @@ declare module "virtual:runtime-assets" {
     readonly index: RuntimeAssetEntry;
     readonly nodeLib: RuntimeAssetEntry;
     readonly nodeLibGz: RuntimeAssetEntry;
-    readonly tree: RuntimeAssetEntry;
+    readonly dshIndex: RuntimeAssetEntry;
+    /** /opt/dsh 的只读 erofs（单文件；VM Worker 按 Range 懒读）。 */
+    readonly dshErofs: RuntimeAssetEntry;
     readonly distro: RuntimeAssetEntry;
   }
 

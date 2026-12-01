@@ -12,7 +12,9 @@
     "client": "node src/build/client-bundles.ts",
     "client:check": "node src/build/client-bundles.ts --check",
     "capd": "node src/capd.ts",
-    "blob": "node src/build/tree-blob.ts",
+    "index": "node src/build/dsh-index.ts",
+    "lower": "node src/build/lower.ts",
+    "erofs": "node src/build/erofs.ts",
     "probe:capability": "node src/probe/capability.ts",
     "clean": "node -e \"const f=require('node:fs');f.rmSync('.work',{recursive:true,force:true});f.rmSync('dsh/node_modules',{recursive:true,force:true})\""
   },

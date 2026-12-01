@@ -153,7 +153,7 @@ export {
   parseThreadBootPayload,
   type ThreadBootAssets,
   type ThreadBootPayload,
-  type ThreadBootTree,
+  type ThreadBootDshIndex,
   type ThreadBootstrap,
   type ThreadBootstrapOptions,
   type ThreadBytes,
@@ -247,7 +247,6 @@ export {
   type FsLaneBenchOptions,
   type FsLaneBenchResult,
 } from "./fs-capd.ts";
-export { createCwdFsHost } from "./fs-cwd.ts";
 export {
   createProcFsHost,
   type ProcFsHost,
@@ -274,24 +273,26 @@ export {
 } from "./pty-shim.ts";
 
 export {
-  createOverlayFsHost,
-  createTreeFsHost,
-  encodeTreeBlob,
+  encodeDshIndex,
+  parseDshIndex,
+  dshModuleHint,
+  type DshEntry,
+  type DshEntryFormat,
+  type DshGraphData,
+  type DshIndex,
+  type DshIndexRecord,
+  type DshModuleHint,
+  type DshPackageGraph,
+} from "./dsh-index.ts";
+export { createIndexFsHost, fsError } from "./fs-index.ts";
+export { createOverlayFsHost, type FsAlias } from "./fs-overlay.ts";
+export {
   isUnderMount,
+  mountAncestors,
   normalizeAbsolute,
-  parseTreeBlob,
   relativeToMount,
-  treeModuleHint,
-  TREE_MAGIC,
-  TREE_VERSION,
-  TREE_VERSION_V1,
-  type FsAlias,
-  type TreeBlobRecord,
-  type TreeEntry,
-  type TreeEntryFormat,
-  type TreeModuleHint,
-  type TreeVolume,
-} from "./fs-tree.ts";
+  createCwdFsHost,
+} from "./fs-paths.ts";
 
 export {
   assembleRuntime,

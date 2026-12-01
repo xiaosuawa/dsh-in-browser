@@ -4,17 +4,15 @@
  * `node:*` 与内建模块交给 BuiltinLoader。动态 import 边的 TLA 包成 async 求值（缓存 Promise，
  * 循环抛 ERR_TLA_CYCLE），require/静态 import 边抛 ERR_REQUIRE_ASYNC_MODULE。
  */
-import { errnoOf, type FsHost, type FsStatBatchItem } from "./fs-host.ts";
+import { errnoOf, readFileBytes, type FsHost, type FsStatBatchItem } from "./fs-host.ts";
 import type { AmbientStore } from "./als.ts";
+import { mountAncestors, normalizeAbsolute, relativeToMount } from "./fs-paths.ts";
 import {
-  mountAncestors,
-  normalizeAbsolute,
-  relativeToMount,
-  treeModuleHint,
-  type TreeModuleHint,
-  type TreePackageGraph,
-  type TreeVolume,
-} from "./fs-tree.ts";
+  dshModuleHint,
+  type DshIndex,
+  type DshModuleHint,
+  type DshPackageGraph,
+} from "./dsh-index.ts";
 import { ESM_INJECTED, lowerModule, TRANSFORM_VERSION, type TransformResult } from "./transform.ts";
 import { stripHashBang } from "./ast.ts";
 
@@ -80,13 +78,13 @@ export interface ModuleLoaderOptions {
    * 跳过运行期的 acorn 嗅探/降级。没有索引的文件（`/data` 下的 profile、插件、用户代码）
    * 仍走原来的"解析 + 嗅探"逻辑，行为不变。
    */
-  readonly tree?: { readonly mountPath: string; readonly volume: TreeVolume };
+  readonly dshIndex?: { readonly mountPath: string; readonly index: DshIndex };
   /**
    * 构建期模块图（容器 v3 的 `graph`）：包名 → 目录、每个包的依赖解析结果、树里的
    * `node_modules` 根。不传就取 `tree.volume.graph`；两者都没有 = 走常规搜索链（老容器
    * / 探针）。见 `packages/image/src/build/module-graph.ts`。
    */
-  readonly moduleGraph?: TreePackageGraph;
+  readonly moduleGraph?: DshPackageGraph;
 }
 
 type ModuleExports = unknown;
@@ -298,7 +296,6 @@ const INDEX_FILES = ["index.js", "index.mjs", "index.cjs", "index.json"] as cons
  * 取 512 KiB 对两条 lane 都留足余量；超过它的文件走 `open`/`read` 分片（那条路只受
  * 单次 read 的长度限制）。宁可用保守值：读小文件是常态，大文件退回分片不影响正确性。
  */
-const READV_MAX_BYTES = 1024 * 1024;
 
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
@@ -504,9 +501,9 @@ export class ModuleLoader {
   private readonly als: AmbientStore;
   private readonly builtinRequire: (id: string) => unknown;
   private readonly process: { cwd(): string };
-  private readonly tree: { readonly mountPath: string; readonly volume: TreeVolume } | undefined;
+  private readonly dshIndex: { readonly mountPath: string; readonly index: DshIndex } | undefined;
   /** 构建期模块图（见 {@link ModuleLoaderOptions.moduleGraph}）。 */
-  private readonly graph: TreePackageGraph | undefined;
+  private readonly graph: DshPackageGraph | undefined;
   /** 模块图里所有包目录（树内相对路径），按长度降序：最长前缀 = 离文件最近的包。 */
   private readonly graphPackageDirs: readonly string[];
   /**
@@ -572,6 +569,15 @@ export class ModuleLoader {
     string,
     { main?: string; type?: string; exports?: unknown; imports?: unknown; name?: string }
   >();
+  /**
+   * 确认"这一层没有 package.json"的目录。
+   *
+   * 与 {@link manifestCache} 同一套失效策略（`invalidateResolution()` 一起清）：宿主写完
+   * profile 之后会调用它，所以不会挡住"刚写下的 manifest"。缓存它是因为
+   * {@link nearestManifestEntry} 要为**每个** `.js` 向上找最近的 manifest —— 不缓存的话，
+   * 同一个包里成百上千个文件会各自把祖先链重读一遍（每层一次 `readSmallTexts` 往返）。
+   */
+  private readonly manifestMisses = new Set<string>();
   /** 解析结果缓存：同一个 (importer, baseDir, specifier) 在启动期会被反复问上百次。 */
   private readonly resolveCache = new Map<
     string,
@@ -585,7 +591,7 @@ export class ModuleLoader {
    * 只用来**决定走不走 `readv` 快路径**（见 `readText`），不参与任何语义判断：尺寸过期
    * 最多让那条路失败一次再退回分片读，读到的内容永远以真实为准。
    */
-  private readonly fileSizes = new Map<string, number>();
+
   /** 虚拟模块（`node-addon-require-builtin` 等）：不落到文件系统上。 */
   private readonly virtualModules = new Map<string, unknown>();
   /** 安装根之上的 `node_modules` 候选（`/opt/node_modules`、`/node_modules`），见 `aboveInstallRoot`。 */
@@ -597,14 +603,14 @@ export class ModuleLoader {
     this.als = options.als;
     this.builtinRequire = options.builtinRequire;
     this.process = options.process;
-    this.tree = options.tree;
+    this.dshIndex = options.dshIndex;
     this.log = options.log ?? (() => {});
-    this.graph = options.moduleGraph ?? options.tree?.volume.graph;
+    this.graph = options.moduleGraph ?? options.dshIndex?.index.graph;
     this.graphPackageDirs =
       this.graph === undefined
         ? []
         : [...this.graph.dependencies.keys()].sort((a, b) => b.length - a.length);
-    const installRoot = this.graph?.installRoot ?? this.tree?.mountPath;
+    const installRoot = this.graph?.installRoot ?? this.dshIndex?.mountPath;
     if (installRoot !== undefined) {
       for (const ancestor of mountAncestors(installRoot)) {
         this.installRootAhead.add(ancestor === "/" ? "/node_modules" : `${ancestor}/node_modules`);
@@ -842,8 +848,8 @@ export class ModuleLoader {
   invalidateResolution(): void {
     this.resolveCache.clear();
     this.manifestCache.clear();
+    this.manifestMisses.clear();
     this.realpathCache.clear();
-    this.fileSizes.clear();
   }
 
   private resolveUncached(
@@ -2261,14 +2267,16 @@ export class ModuleLoader {
   }
 
   /** 查容器索引（不在 `/opt/dsh` 下、或该文件没标格式时返回 undefined）。 */
-  private hintOf(filename: string): TreeModuleHint | undefined {
-    if (this.tree === undefined) return undefined;
-    return treeModuleHint(this.tree.volume, this.tree.mountPath, filename);
+  private hintOf(filename: string): DshModuleHint | undefined {
+    if (this.dshIndex === undefined) return undefined;
+    return dshModuleHint(this.dshIndex.index, this.dshIndex.mountPath, filename);
   }
 
   /** 是否在容器挂载点下（统计"树内 acorn 调用"用）。 */
   private inTree(filename: string): boolean {
-    return this.tree !== undefined && relativeToMount(this.tree.mountPath, filename) !== null;
+    return (
+      this.dshIndex !== undefined && relativeToMount(this.dshIndex.mountPath, filename) !== null
+    );
   }
 
   /**
@@ -2357,37 +2365,62 @@ export class ModuleLoader {
         };
       }
     | undefined {
-    const dirs: string[] = [];
-    const files: string[] = [];
+    // 先查缓存再决定要不要读：每个 `.js` 都会问一次"最近的 package.json 在哪"，不查缓存
+    // 就是同一个包里的每个文件都把祖先链重读一遍。
+    const unknown: string[] = [];
+    let known:
+      | {
+          dir: string;
+          manifest: {
+            main?: string;
+            type?: string;
+            exports?: unknown;
+            imports?: unknown;
+            name?: string;
+          };
+        }
+      | undefined;
     let current = dir;
     for (;;) {
-      dirs.push(current);
-      files.push(this.path.join(current, "package.json"));
+      const cached = this.manifestCache.get(current);
+      if (cached !== undefined) {
+        known = { dir: current, manifest: cached };
+        break;
+      }
+      // 已知"这一层没有"：继续往上，但不用读它。
+      if (!this.manifestMisses.has(current)) unknown.push(current);
       const parent = this.path.dirname(current);
       if (parent === current) break;
       current = parent;
     }
-    const texts = this.readSmallTexts(files);
-    for (let index = 0; index < dirs.length; index += 1) {
-      const text = texts[index];
-      if (text === undefined) continue;
-      try {
-        const manifest = JSON.parse(text) as {
-          main?: string;
-          type?: string;
-          exports?: unknown;
-          imports?: unknown;
-          name?: string;
-        };
-        const at = dirs[index] as string;
-        this.manifestCache.set(at, manifest);
-        return { dir: at, manifest };
-      } catch {
-        // 坏 JSON：当作这一层没有 manifest，继续往上（与逐层 readManifest 的行为一致）。
-        continue;
+    if (unknown.length > 0) {
+      const texts = this.readSmallTexts(
+        unknown.map((candidate) => this.path.join(candidate, "package.json")),
+      );
+      for (let index = 0; index < unknown.length; index += 1) {
+        const at = unknown[index] as string;
+        const text = texts[index];
+        if (text === undefined) {
+          this.manifestMisses.add(at);
+          continue;
+        }
+        try {
+          const manifest = JSON.parse(text) as {
+            main?: string;
+            type?: string;
+            exports?: unknown;
+            imports?: unknown;
+            name?: string;
+          };
+          this.manifestCache.set(at, manifest);
+          return { dir: at, manifest };
+        } catch {
+          // 坏 JSON：当作这一层没有 manifest，继续往上（与逐层 readManifest 的行为一致）。
+          continue;
+        }
       }
     }
-    return undefined;
+    return known;
   }
 
   private nearestManifest(dir: string): { type?: string } | undefined {
@@ -2401,8 +2434,12 @@ export class ModuleLoader {
     | undefined {
     const cached = this.manifestCache.get(dir);
     if (cached !== undefined) return cached;
+    if (this.manifestMisses.has(dir)) return undefined;
     const text = this.readSmallText(this.path.join(dir, "package.json"));
-    if (text === undefined) return undefined;
+    if (text === undefined) {
+      this.manifestMisses.add(dir);
+      return undefined;
+    }
     try {
       const manifest = JSON.parse(text) as {
         main?: string;
@@ -2430,64 +2467,12 @@ export class ModuleLoader {
   /**
    * 读整个文件为文本。
    *
-   * **已知小文件走 `readv`**（一次往返拿回内容）：解析阶段刚 stat 过被选中的文件，尺寸就在
-   * `fileSizes` 里，所以模块源码/JSON 的常规路径是 1 次往返，而不是 open+fstat+read+close
-   * 的 4–5 次。尺寸未知、超过 {@link READV_MAX_BYTES}、或批量原语不可用时退回分片读 ——
-   * 后者是唯一能读大文件的路（同步 lane 的共享缓冲装不下 7.7 MB 的 bundle）。
+   * 走 `fs-host.ts` 的 {@link readFileBytes}（**同一个实现**也给 `readFileUtf8` 用）：
+   * 优先 `readv`（一次往返拿回内容），不可用/超预算/整单失败退回 `open` + 分块读到 EOF。
+   * 加载器不再自己判尺寸、也不再自己分片 —— 两套逻辑迟早会在其中一处漏掉 `readv` 的边界。
    */
   private readText(filename: string): string {
-    const readv = this.fs.readv;
-    const known = this.fileSizes.get(normalizeAbsolute(filename));
-    if (readv !== undefined && known !== undefined && known <= READV_MAX_BYTES) {
-      try {
-        const item = readv.call(this.fs, [filename])[0];
-        if (item !== undefined && "content" in item) {
-          // 尺寸以读到的字节数为准：stat 与 readv 之间文件可能变过。
-          this.rememberSize(filename, item.content.byteLength);
-          return decoder.decode(item.content);
-        }
-        // EFBIG/ENOBUFS 是"这次批量装不下"（stat 之后文件长大了），交给分片读；
-        // 其余（ENOENT/EACCES/EISDIR）是真实错误：现在抛出，别让分片读再问一遍。
-        if (
-          item !== undefined &&
-          "code" in item &&
-          item.code !== "EFBIG" &&
-          item.code !== "ENOBUFS"
-        ) {
-          throw readFailure(item.code, filename);
-        }
-      } catch (error) {
-        if ((error as { syscall?: unknown }).syscall === "open") throw error;
-        // 批量整单失败（不支持/被共享缓冲截断）：落到分片读。
-      }
-    }
-    const fd = this.fs.open(filename, 0, 0o666);
-    try {
-      const size = this.fs.fstat(fd).size;
-      // 分块读：capd 的同步 lane 有固定共享缓冲（约 2 MiB），一次 read(size) 读
-      // 7.7 MB 的 pnpm bundle 会直接撑爆（rootfs 里的文件不走树容器）。Node 的
-      // readFileUtf8 也是按 64 KiB 循环；这里用 1024 KiB，给 meta 留余量。
-      const CHUNK = 1024 * 1024;
-      const chunks: Uint8Array[] = [];
-      let position = 0;
-      while (position < size) {
-        const want = Math.min(CHUNK, size - position);
-        const chunk = new Uint8Array(want);
-        const read = this.fs.read(fd, chunk, 0, want, position);
-        if (read <= 0) break;
-        chunks.push(chunk.subarray(0, read));
-        position += read;
-      }
-      const bytes = new Uint8Array(position);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return decoder.decode(bytes);
-    } finally {
-      this.fs.close(fd);
-    }
+    return decoder.decode(readFileBytes(this.fs, filename));
   }
 
   /**
@@ -2500,37 +2485,18 @@ export class ModuleLoader {
     if (statv !== undefined) {
       try {
         const items = statv.call(this.fs, paths, true);
-        if (items.length === paths.length) {
-          this.rememberSizes(paths, items);
-          return items;
-        }
+        if (items.length === paths.length) return items;
       } catch {
         // 整批失败（协议不支持/请求过大）：落到逐条，别让一次坏请求把解析判死。
       }
     }
     return paths.map((path) => {
       try {
-        const stats = this.fs.stat(path, true);
-        this.rememberSize(path, stats.size);
-        return { stats };
+        return { stats: this.fs.stat(path, true) };
       } catch (error) {
         return { code: errnoOf(error) };
       }
     });
-  }
-
-  /** 记下一个路径的尺寸（`readText` 靠它决定走不走 `readv` 快路径）。 */
-  private rememberSize(path: string, size: number): void {
-    this.fileSizes.set(normalizeAbsolute(path), size);
-  }
-
-  private rememberSizes(paths: readonly string[], items: readonly FsStatBatchItem[]): void {
-    for (let index = 0; index < paths.length; index += 1) {
-      const item = items[index];
-      if (item !== undefined && "stats" in item) {
-        this.rememberSize(paths[index] as string, item.stats.size);
-      }
-    }
   }
 
   /**
@@ -2605,20 +2571,6 @@ export function toFileUrl(filename: string): string {
 function moduleNotFound(specifier: string, baseDir: string): Error {
   return Object.assign(new Error(`Cannot find module '${specifier}' from '${baseDir}'`), {
     code: "MODULE_NOT_FOUND",
-  });
-}
-
-/**
- * 造一个 Node 形状的读错误（`readv` 快路径用）。
- *
- * 与 `fsError`/capd 的错误字段保持一致：`code` + `syscall` + `path`，消息格式也照抄
- * `${code}: ${syscall} '${path}'` —— 换条路径读不能改变调用方看到的错误。
- */
-function readFailure(code: string, filename: string): Error {
-  return Object.assign(new Error(`${code}: open '${filename}'`), {
-    code,
-    syscall: "open",
-    path: filename,
   });
 }
 

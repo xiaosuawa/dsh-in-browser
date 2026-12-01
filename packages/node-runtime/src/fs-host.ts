@@ -4,6 +4,8 @@
  * 所有方法都是**同步**的；出错时抛带 `code`/`errno`/`syscall`/`path` 的 `Error`。
  */
 
+import { errnoFromCode } from "./errno.ts";
+
 export interface FsStats {
   readonly dev: number;
   readonly mode: number;
@@ -142,6 +144,78 @@ export function readWholeFile(host: FsHost, path: string): Uint8Array {
       position += read;
     }
     return position === size ? bytes : bytes.subarray(0, position);
+  } finally {
+    host.close(fd);
+  }
+}
+
+/** 单次 `readv` 的字节预算：超过它的文件退回分片读（与模块加载器原来的上限一致）。 */
+export const READV_MAX_BYTES = 1024 * 1024;
+
+/** 读错误的 Node 形状（`code`/`errno`/`syscall`/`path`）：批量读单条失败时用它，别抛裸 Error。 */
+const readFailure = (code: string, syscall: string, path: string): Error =>
+  Object.assign(new Error(`${code}: ${syscall} '${path}'`), {
+    code,
+    errno: errnoFromCode(code),
+    syscall,
+    path,
+  });
+
+/**
+ * 从 fd 读到 EOF（**不用 fstat 定长**：`/proc` 这类 size=0 的文件也要能读）。
+ *
+ * 按 64 KiB 分块：同步 lane 的共享缓冲装不下大文件，一次 `read(size)` 会整条失败。
+ */
+export function readAllFromFd(host: FsHost, fd: number): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  const buffer = new Uint8Array(64 * 1024);
+  for (;;) {
+    const read = host.read(fd, buffer, 0, buffer.length, null);
+    if (read <= 0) break;
+    chunks.push(buffer.slice(0, read));
+  }
+  if (chunks.length === 1) return chunks[0] as Uint8Array;
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
+/**
+ * 读**整个文件**（路径形态）：优先 `readv`（一次往返拿回内容），不可用/超预算/整单失败时
+ * 退回 `open` + 分块读到 EOF。
+ *
+ * 这是"读一个文件"的唯一实现：`internalBinding('fs').readFileUtf8`（`fs.readFileSync` 的
+ * utf8 快路径）与模块加载器都走它。两处各写一份的话，`readv` 的边界（EFBIG/ENOBUFS/
+ * 共享缓冲截断）迟早会在其中一处漏掉。
+ *
+ * 批量读（一次往返读 N 个小文件）不在这里：那是 `FsHost.readv` 的直接调用。
+ *
+ * 返回的字节可能是**宿主自己的缓冲**（只读树的解压结果、预取句柄的内容），调用方只读，
+ * 不要就地修改。
+ */
+export function readFileBytes(host: FsHost, path: string): Uint8Array {
+  const readv = host.readv;
+  if (readv !== undefined) {
+    let item: FsReadBatchItem | undefined;
+    try {
+      item = readv.call(host, [path])[0];
+    } catch {
+      // 整单失败（不支持/被共享缓冲截断）：退回分片读，语义不变。
+      item = undefined;
+    }
+    if (item !== undefined && "content" in item) return item.content;
+    if (item !== undefined && "code" in item && item.code !== "EFBIG" && item.code !== "ENOBUFS") {
+      throw readFailure(item.code, "open", path);
+    }
+  }
+  const fd = host.open(path, 0, 0o666);
+  try {
+    return readAllFromFd(host, fd);
   } finally {
     host.close(fd);
   }

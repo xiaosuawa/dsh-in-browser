@@ -4,19 +4,21 @@
  * Worker 里原生跑，文件操作回这边。没有机器快照：数据盘（IndexedDB 里的 CowDisk）是唯一跨会话状态。
  */
 import {
+  BaseDisk,
   createKernel,
   bundledBoot,
   bundledKernelUrl,
+  HttpBase,
   openDataDisk,
   loadKernelModule,
   type CowDisk,
+  type BlockDevice,
   type CreateKernelOptions,
   type HostCommandContext,
   type HostCommandResult,
   type KernelInstance,
 } from "unkernel/web";
 import type { Pty, PtyEnd } from "unkernel";
-import { parseTreeBlob, type TreeVolume } from "@dshweb/node-runtime/fs-tree";
 import { RUNTIME_ASSETS } from "virtual:runtime-assets";
 import {
   guestFetch,
@@ -53,8 +55,6 @@ import {
   type VmMetrics,
   type WorkerToMain,
 } from "./protocol.ts";
-import { createTreeFs, loadTreeVolumeChunked } from "./tree-fs.ts";
-import { createChunkedDistro } from "./distro-chunks.ts";
 import { createGuestProcessService } from "./guest-process.ts";
 import { createGuestNetworkBackend } from "./guest-network.ts";
 import { readWireFrame, writeWireFrame } from "./capability/wire-io.ts";
@@ -82,12 +82,13 @@ const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 /**
- * 页面统一投递的运行时资产（树容器；SAB 按引用共享，与 DSH Worker 是同一块内存）。
- * `assets` 为 `null` = 没有页面投递（探针/单测），回退到自己的 fetch。
+ * 页面投递的运行时资产接收器：VM 这边**不再需要**它们（`/opt/dsh` 是块 erofs 盘，按
+ * `RUNTIME_ASSETS` 的 URL 自己懒读），但接收器要在，否则页面的 `page-assets` 消息变成
+ * `MessagePort` 上的孤儿消息（e2e 会看到未消费的消息错误）。
  */
-const pageAssets = createPageAssetsReceiver(scope, {
+createPageAssetsReceiver(scope, {
   onPageFailure: (message) =>
-    log(`[assets] page failed to fetch runtime assets; falling back to local fetch: ${message}`),
+    log(`[assets] page failed to fetch runtime assets (the VM worker reads its own): ${message}`),
 });
 
 /** guest 里 capability server 的监听端口；由启动器 ready 行给出。 */
@@ -178,13 +179,53 @@ async function sh(
   return `${result.stdout}${result.stderr}`;
 }
 
+/** `/opt/dsh` 的只读 erofs 盘（单例：整个 VM 生命周期只有一块）。 */
+let erofsDisk: BlockDevice | null = null;
+
 /**
- * 内核参数：没有 DSH 镜像盘了 —— `/opt/dsh` 的树由宿主容器提供，启动后经 9p 挂进
- * guest。剩下的可写盘只有数据盘。
+ * 打开 `/opt/dsh` 的只读 erofs 盘。
+ *
+ * 逻辑 URL 走 Service Worker 的 `serveSplitAsset`：SW 把 `Range` 翻译到
+ * `.part-NN.bin` 分片，应答 `206` + `Content-Range`——`HttpBase` 的 `strict` 强校验这两个
+ * 头，并在每次 Range 上核对镜像总长，换镜像后不会把两代的块混在一起。
+ * `BaseDisk` 就是"没有 overlay"：guest 的写落到 EROFS，与 `mount -o ro` 一致。
+ *
+ * 打开时就做一次 Range 探测，所以"SW 没接手/资产清单缺失/服务器不给 206"这类问题在
+ * `createKernel` 之前就以可读错误暴露，而不是让内核只报 EIO。
  */
-function kernelOptions(memoryMiB: number, cpus: number): CreateKernelOptions {
-  const disks: CowDisk[] = [];
+async function ensureErofsDisk(): Promise<BlockDevice> {
+  if (erofsDisk !== null) return erofsDisk;
+  const url = new URL(RUNTIME_ASSETS.dshErofs.path, self.location.origin).href;
+  let disk: BlockDevice;
+  try {
+    disk = new BaseDisk(
+      await HttpBase.open(url, {
+        // 1 MiB 一块（与发行版盘一致）：SW 一次 Range 覆盖更多块，把固定往返摊薄。
+        chunkSize: 1 << 20,
+        strict: true,
+        log: (message) => log(`[erofs] ${message}`),
+      }),
+    );
+  } catch (error) {
+    throw new Error(
+      `cannot open the /opt/dsh image over HTTP Range: ${errorText(error)} ` +
+        `(url=${url}; the service worker's split-asset route must answer 206 with Content-Range)`,
+    );
+  }
+  erofsDisk = disk;
+  return erofsDisk;
+}
+
+/**
+ * 内核参数：`/dev/wda` 是发行版，`wdb` 是数据盘，`wdc` 是 `/opt/dsh` 的只读 erofs。
+ * 没有 9p、也没有宿主侧的文件副本。
+ */
+async function kernelOptions(memoryMiB: number, cpus: number): Promise<CreateKernelOptions> {
+  // /dev/wda 是发行版；数据盘（wdb）之后是 `/opt/dsh` 的 erofs（wdc）。erofs 必须单文件
+  // 才能按 Range 懒读（见 `copy-runtime-assets` 的上限检查）。
+  const disks: BlockDevice[] = [];
   if (dataDisk !== null) disks.push(dataDisk);
+  disks.push(await ensureErofsDisk());
   // 有 wisp 服务器，或配了明文 HTTP 的 fetch 路由，都算"要装网卡"；两者都没有时 guest
   // 保持无网（不假装有网）。
   const routes = networkConfig?.routes ?? {};
@@ -192,9 +233,16 @@ function kernelOptions(memoryMiB: number, cpus: number): CreateKernelOptions {
     networkConfig !== undefined &&
     (networkConfig.mode === "wisp" || Object.keys(routes).length > 0);
   return {
-    // 发行版镜像按分片懒加载（Pages 单文件上限 25 MiB，且静态资源不支持 Range，
-    // 所以整片取回后在内存里按块切）。路径由构建期 asset map 给出（带内容 hash）。
-    distro: createChunkedDistro(RUNTIME_ASSETS.distro, self.location.origin),
+    // 发行版镜像按 HTTP Range 懒读：Pages 单文件上限 25 MiB，镜像被切成 `.part-NN.bin`，
+    // Service Worker 把逻辑 URL 上的 Range 翻译到具体分片（见 `app/sw.ts` 的
+    // `serveSplitAsset`）。`HttpBase` 只认"一个 URL + 206"，所以必须走逻辑 URL。
+    distro: {
+      kind: "http",
+      url: new URL(RUNTIME_ASSETS.distro.path, self.location.origin).href,
+      // 1 MiB 一块：SW 一次 Range 就覆盖更多块（生产上 = 1 MiB 粒度，仍然够懒），
+      // 也把"每 256 KiB 一次消息往返"的固定开销摊薄。
+      chunkSize: 1 << 20,
+    },
     memoryMiB,
     cpus,
     jit: true,
@@ -266,7 +314,45 @@ async function ensureDataDisk(module: WebAssembly.Module): Promise<void> {
 }
 
 /**
- * 把 /dev/wdc 挂到 /data，并准备 DSH 的持久 HOME。
+ * 把 `/dev/wdc`（`/opt/dsh` 的只读 erofs）挂到 `/opt/dsh`。
+ *
+ * boot.sh 与 capd 都在这块盘上，所以**必须在 `vm.spawn` 之前**挂好 —— 脚本自己做不到
+ * 自举挂载。盘序见 {@link kernelOptions}：发行版占 wda，数据盘是 wdb，erofs 排在其后；
+ * 没有数据盘时（内核模板拿不到）erofs 自己就是 wdb。
+ *
+ * 挂不上必须整体失败：少一棵只读树时 guest 只会吐 `/bin/sh: can't open '…boot.sh'`，
+ * 看不出是挂载没做还是镜像缺文件。
+ */
+async function mountOptDsh(): Promise<void> {
+  const device = dataDisk === null ? "/dev/wdb" : "/dev/wdc";
+  const result = await sh(
+    "if ! grep -q ' /opt/dsh ' /proc/mounts; then " +
+      `mkdir -p /opt/dsh && mount -t erofs -o ro ${device} /opt/dsh; fi; ` +
+      "if ! grep -q ' /opt/dsh ' /proc/mounts; then echo DSHWEB_OPTDSH_NOT_MOUNTED; exit 1; fi; " +
+      "if [ ! -x /opt/dsh/bin/capd ]; then echo DSHWEB_OPTDSH_INCOMPLETE; exit 1; fi",
+    { user: "root" },
+  );
+  const details = result.trim();
+  if (result.includes("DSHWEB_OPTDSH_NOT_MOUNTED")) {
+    throw new Error(
+      `the DSH image (${device}) is not mounted on /opt/dsh (the mount command failed); ` +
+        "the guest cannot start the capability service without it" +
+        (details === "" ? "." : `: ${details}`) +
+        " The HTTP Range open succeeded before boot, so this is the guest's erofs mount itself" +
+        " (check the erofs image and the kernel log), not a missing or stale asset.",
+    );
+  }
+  if (result.includes("DSHWEB_OPTDSH_INCOMPLETE")) {
+    throw new Error(
+      "the DSH image is mounted on /opt/dsh but /opt/dsh/bin/capd is missing: rebuild it with " +
+        "`pnpm image:build && pnpm image:lower && pnpm image:index && pnpm image:erofs && pnpm worker:assets`.",
+    );
+  }
+  log(`[boot] /opt/dsh mounted: erofs ${device}, read-only`);
+}
+
+/**
+ * 把 /dev/wdb 挂到 /data，并准备 DSH 的持久 HOME。
  *
  * unkernel 的 base init 通常会自动挂载带 `kwdata` 标签的数据盘；这里再检查一次，
  * 避免静默把 `$DSH_HOME` 写回内存层。挂载失败必须报错，不能假装数据会保留。
@@ -291,7 +377,8 @@ async function prepareDataHome(): Promise<void> {
 //
 // 这里只做三件事：Node CLI 解析（-v 本地快路径、未知 flag 退出 9）、进程表与并发上限、
 // 把 host command 的 ctx 翻译成帧并把 stdout/stderr/stdin/exit 桥回来。真正的 Node 运行时与
-// 模块加载在 DSH Worker 的子 Worker 里：VM Worker 不能当 JS 中转，一次同步 fs 阻塞就会拖死 9p/vsock。
+// 模块加载在 DSH Worker 的子 Worker 里：VM Worker 不能当 JS 中转，一次同步 fs 阻塞就会拖死
+// erofs 懒读与 vsock。
 
 /** `node` 能同时跑的 guest 进程上限。一个进程 = DSH 侧一个子 Worker = 一个宿主线程。 */
 const GUEST_NODE_MAX_PROCS = GUEST_COMMAND_MAX_PROCS;
@@ -1935,34 +2022,6 @@ async function followGuest(pty: Pty): Promise<void> {
   }
 }
 
-/**
- * 取 `/opt/dsh` 树容器：优先用页面共享的 SAB（与 DSH Worker 是同一块内存），收不到资产消息时
- * 回退到自己 fetch（探针/单测走这条 fallback）。
- *
- * `new Uint8Array(sab)` 是共享内存上的视图；`parseTreeBlob` 返回的 content 也是它的子区间，
- * 所以挂 9p 时不会额外再占一份 33 MB。`source` 只用于日志：是否真的用上了页面共享的字节，
- * 必须能从 `[tree]` 日志一眼看出来。
- */
-async function loadTreeForMount(): Promise<{
-  readonly volume: TreeVolume;
-  readonly source: "page-sab" | "fetch";
-}> {
-  const shared = await pageAssets.assets;
-  if (shared !== null) {
-    // 顺带拿 Node 版本：`node -v` 快路径与子运行时的 --version 都靠它，不用再读一次。
-    nodeVersion = shared.index.version;
-    return {
-      volume: parseTreeBlob(new Uint8Array(shared.tree)),
-      source: "page-sab",
-    };
-  }
-  // fallback：没有页面投递的资产，自己 fetch（树容器可能是分片的）。
-  return {
-    volume: await loadTreeVolumeChunked(RUNTIME_ASSETS.tree, self.location.origin),
-    source: "fetch",
-  };
-}
-
 // 监控采样（设置页的「概览」）：`vm.stats()` 的宿主计数（块 I/O、网络、vsock、JIT）
 // 加上一次 guest `/proc` 采样（CPU 繁忙度、内存、`/data` 用量；`df` 每 5 拍跑一次，
 // 其余只用 sh 内建读文件）。
@@ -2173,21 +2232,9 @@ function resetMetrics(): void {
 
 async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   progress("启动内核");
-  // 树容器与内核并行取：不依赖 VM。正常路径由页面统一取一次、SAB 共享给两个 Worker；
-  // 没有页面投递时 loadTreeForMount 会自己 fetch（fallback）。
-  const treePromise = loadTreeForMount();
-  vm = await createKernel(kernelOptions(memoryMiB, cpus));
-
-  progress("挂载 /opt/dsh");
+  vm = await createKernel(await kernelOptions(memoryMiB, cpus));
   if (vm === null) throw new Error("the kernel is not running yet");
-  // 树必须先挂上：capd 与 boot.sh 都在树里（镜像只剩发行版本体）。
-  const tree = await treePromise;
-  await sh("mkdir -p /opt/dsh", { user: "root" });
-  await vm.mount("/opt/dsh", createTreeFs(tree.volume), { readOnly: true });
-  log(
-    `[tree] /opt/dsh mounted over 9p: ${String(tree.volume.files)} files / ` +
-      `${(tree.volume.bytes / 1048576).toFixed(1)} MB (${tree.source === "page-sab" ? "page SAB share" : "fallback fetch"})`,
-  );
+
   // 没有页面投递资产（探针/单测）时补一次 index.json：`node -v` 仍能如实回答。
   if (nodeVersion === null) nodeVersion = await fetchNodeVersionFallback();
 
@@ -2197,6 +2244,9 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   capabilityPort = 43110;
   tcpDataPort = 0;
   bootReady = createBootReady();
+  // `/opt/dsh` 必须先挂上：boot.sh 就在那块盘里，spawn 时 `/bin/sh` 要能打开它。
+  progress("挂载 /opt/dsh");
+  await mountOptDsh();
   // 数据盘挂载与 capd 启动**并行**：boot.sh/capd 只依赖 /opt/dsh，不碰 /data；
   // DSH 的 profile/HOME 在 machineReady 之后才被访问，不必挡在 capd 前面。
   progress("挂载数据盘");
@@ -2234,7 +2284,7 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   log(`[boot] capd ready: ${(performance.now() - bootT0).toFixed(0)} ms`);
   // 数据盘必须真的挂上：失败就整体失败，不能带着未挂载的 /data 继续（错误说真话）。
   await dataReady;
-  progress("等待环境就绪");
+  progress("等待操作服务就绪");
   log(
     tcpDataPort > 0
       ? `[net] capd TCP data-plane port is ready: vsock:${String(tcpDataPort)} (control plane :${String(capabilityPort)})`
@@ -3158,7 +3208,10 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
           ...(vm === null ? {} : { memoryMiB: vm.memoryMiB, cpus: vm.stats().cpus }),
         }),
       )
-      .catch((error: unknown) => post({ type: "failed", message: errorText(error) }))
+      .catch((error: unknown) =>
+        // `vmRunning`：内核已经起来时**不拆机器**（失败页还要靠 guest 里的 shell 抢救）。
+        post({ type: "failed", message: errorText(error), vmRunning: vm !== null }),
+      )
       .finally(() => {
         starting = null;
       });

@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCwdFsHost } from "../src/fs-cwd.ts";
+import { createCwdFsHost } from "../src/fs-paths.ts";
 
 const STAT = {
   dev: 0,

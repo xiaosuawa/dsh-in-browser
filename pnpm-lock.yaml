@@ -7,8 +7,8 @@ settings:
 catalogs:
   default:
     unkernel:
-      specifier: 0.2.0-261125-cec0a49
-      version: 0.2.0-261125-cec0a49
+      specifier: 0.3.0-261130-3ef745b
+      version: 0.3.0-261130-3ef745b
 
 importers:
 
@@ -16,7 +16,7 @@ importers:
     dependencies:
       unkernel:
         specifier: 'catalog:'
-        version: 0.2.0-261125-cec0a49
+        version: 0.3.0-261130-3ef745b
     devDependencies:
       '@playwright/test':
         specifier: 1.65.1
@@ -68,7 +68,7 @@ importers:
         version: 18.3.1(react@18.3.1)
       unkernel:
         specifier: 'catalog:'
-        version: 0.2.0-261125-cec0a49
+        version: 0.3.0-261130-3ef745b
     devDependencies:
       '@types/node':
         specifier: ^22.20.5
@@ -92,7 +92,7 @@ importers:
         version: 10.18.3
       unkernel:
         specifier: 'catalog:'
-        version: 0.2.0-261125-cec0a49
+        version: 0.3.0-261130-3ef745b
     devDependencies:
       npm:
         specifier: 10.9.4
@@ -175,7 +175,7 @@ importers:
         version: link:../node-runtime
       unkernel:
         specifier: 'catalog:'
-        version: 0.2.0-261125-cec0a49
+        version: 0.3.0-261130-3ef745b
 
   packages/tools:
     dependencies:
@@ -1696,8 +1696,8 @@ packages:
   unenv@2.0.0-rc.24:
     resolution: {integrity: sha512-i7qRCmY42zmCwnYlh9H2SvLEypEFGye5iRmEMKjcGi7zk9UquigRjFtTLz0TYqr0ZGLZhaMHl/foy1bZR+Cwlw==}
 
-  unkernel@0.2.0-261125-cec0a49:
-    resolution: {integrity: sha512-fnQeEOoD4RbFVOLpGMIJohe3Ip7g7+OGDA+ffDgSH+Nnyfs/XNWyRDd8JrsjBhjYGZjhRJt3QCBvuvjVtzYBTQ==}
+  unkernel@0.3.0-261130-3ef745b:
+    resolution: {integrity: sha512-ukgZqrvkXCq6Z1vEx1c6lbxme8D87pvbTHEXZ9eAPqklg2GkoA6joi2IBydoV/2Z4MgYwPIJV8uOQY3FwDLIPA==}
     engines: {node: '>=24'}
     hasBin: true
 
@@ -3002,7 +3002,7 @@ snapshots:
     dependencies:
       pathe: 2.0.3
 
-  unkernel@0.2.0-261125-cec0a49: {}
+  unkernel@0.3.0-261130-3ef745b: {}
 
   vite@8.3.8(@types/node@22.20.5)(esbuild@0.28.2)(terser@5.51.4)(yaml@2.9.1):
     dependencies:

@@ -730,7 +730,7 @@ const createChildThreadService = (
   assets: RuntimeHostAssets,
 ): DshThreadService => {
   const service = createDshThreadService({
-    assets: { index: assets.index, nodeLib: assets.nodeLib, tree: assets.tree },
+    assets: { index: assets.index, nodeLib: assets.nodeLib, dshIndex: assets.dshIndex },
     mountPath: DSH_TREE,
     attachClient: (clientId, port) => {
       const broker = capabilityBroker;
@@ -905,7 +905,7 @@ const configureGuestCommands = (page: PageRuntimeAssets | null): void => {
     guestCommandAssets = {
       index: page.index,
       nodeLib: page.nodeLib,
-      tree: page.tree,
+      dshIndex: page.dshIndex,
       ...(page.tlsWasm === undefined ? {} : { tlsWasm: page.tlsWasm }),
     };
   }
@@ -1109,7 +1109,7 @@ const boot = async (): Promise<void> => {
   // （允许出现 DSH 知识）：注册 bin.js 的 launch 回调，然后请页面经 VM 在 guest 里 spawn。
   if (page === null) {
     throw new Error(
-      "DSH requires page-delivered SAB assets (node-lib/tree); the host no longer keeps a parsed copy of the /opt/dsh container",
+      "DSH requires page-delivered SAB assets (node-lib/dshIndex); the host no longer keeps a parsed copy of the /opt/dsh index",
     );
   }
   // 线程服务不再单独建：DSH 子运行时与 guest `node` 命令都从同一个 host spawn，

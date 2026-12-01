@@ -13,8 +13,10 @@ if [ -x /run/kw/bin/pnpm ] || [ -L /run/kw/bin/pnpm ]; then
   ln -sfn /run/kw/bin/pnpm /usr/local/bin/pnpm 2>/dev/null || true
 fi
 
-# capd 先拷到 tmpfs 再执行：`/opt/dsh` 是 9p 挂载，直接按需换页会让每次缺页都变成
-# 一次宿主往返（内核线程等在那里），启动慢且对宿主事件循环敏感。二进制只有 0.5 MB。
+# `/opt/dsh`（只读 erofs 盘）已经由 VM Worker 在启动本脚本**之前**挂好：脚本本身就在那个
+# 盘上，自举挂载是做不到的。
+# capd 先拷到 tmpfs 再执行：erofs 是只读盘，但按需解压的缺页由内核在本地完成（没有宿主
+# 往返），拷一份只是避免"镜像在被换页时被卸载"。二进制只有 0.5 MB。
 cp /opt/dsh/bin/capd /tmp/capd
 chmod 755 /tmp/capd
 

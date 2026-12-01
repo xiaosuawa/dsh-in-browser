@@ -14,14 +14,14 @@ import { BUILD_ID, RUNTIME_ASSETS, type RuntimeAssetEntry } from "virtual:runtim
 const ASSET_FETCH_TIMEOUT_MS = 240_000;
 
 /** 三份页面资产；distro 由 VM Worker 自己按 hash 路径取，页面不下载。 */
-const ASSET_KEYS = ["index", "nodeLib", "tree"] as const;
+const ASSET_KEYS = ["index", "nodeLib", "dshIndex"] as const;
 type AssetKey = (typeof ASSET_KEYS)[number];
 
 interface AssetPlan {
   readonly origin: URL;
   readonly urls: Record<"index" | "nodeLib" | "nodeLibGz" | "tlsWasm", URL>;
-  /** 树容器可能分片发布（Pages 单文件 25 MiB 上限），按 parts 拼回完整字节。 */
-  readonly tree: RuntimeAssetEntry;
+  /** `/opt/dsh` 的索引（~1 MB，单文件）；erofs 由 VM Worker 按 Range 懒读，页面不管。 */
+  readonly dshIndex: RuntimeAssetEntry;
   /** 未压缩 node-lib 的字节数（生成清单时给出），用于解压后长度校验。 */
   readonly nodeLibBytes: number;
   /** gz 版 node-lib（页面首选传输）。 */
@@ -31,7 +31,7 @@ interface AssetPlan {
 /**
  * 取回三份运行时资产。
  *
- * URL 已在构建期确定，直接**并发**取 index、node-lib、tree；rustls 可选，失败只关闭 TLS。
+ * URL 已在构建期确定，直接**并发**取 index、node-lib、dshIndex；rustls 可选，失败只关闭 TLS。
  * 失败时抛带路径与"下一步怎么做"的错误，调用方决定是让 Worker fallback 还是展示。
  */
 export async function loadRuntimeAssets(): Promise<PageRuntimeAssets> {
@@ -45,13 +45,13 @@ export async function loadRuntimeAssets(): Promise<PageRuntimeAssets> {
       return value;
     });
   const nodeLibFetch = fetchNodeLib(plan);
-  const [index, nodeLib, tree, tlsWasm] = await Promise.all([
+  const [index, nodeLib, dshIndex, tlsWasm] = await Promise.all([
     track("index", fetchIndexJson(plan.urls.index)),
     track(
       "nodeLib",
       nodeLibFetch.then((result) => result.bytes),
     ),
-    track("tree", fetchChunkedSharedBytes(plan.tree, plan.origin)),
+    track("dshIndex", fetchChunkedSharedBytes(plan.dshIndex, plan.origin)),
     fetchSharedBytes(plan.urls.tlsWasm).catch((error) => {
       console.warn(
         `[dshweb] failed to load rustls wasm, TLS unavailable: ${errorText(error)} (${plan.urls.tlsWasm.pathname})`,
@@ -68,11 +68,11 @@ export async function loadRuntimeAssets(): Promise<PageRuntimeAssets> {
       : `node-lib ${mib(nodeLibInfo.gzip.bytes)} gz→${mib(nodeLib.byteLength)} (fflate decoded in ${nodeLibInfo.gzip.decompressMs.toFixed(0)} ms)`;
   console.log(
     `[dshweb] runtime assets in SAB: index ${String(index.count)} modules (${since("index")}) / ` +
-      `${transport} (${since("nodeLib")}) / tree ${mib(tree.byteLength)} (${since("tree")}), ` +
+      `${transport} (${since("nodeLib")}) / index ${mib(dshIndex.byteLength)} (${since("dshIndex")}), ` +
       `total ${(performance.now() - t0).toFixed(0)} ms; ` +
-      `build ${BUILD_ID} tree=${hashTag(plan.tree.path)} nodeLib=${hashTag(plan.urls.nodeLib.pathname)}`,
+      `build ${BUILD_ID} index=${hashTag(plan.dshIndex.path)} nodeLib=${hashTag(plan.urls.nodeLib.pathname)}`,
   );
-  return { index, nodeLib, tree, ...(tlsWasm === undefined ? {} : { tlsWasm }) };
+  return { index, nodeLib, dshIndex, ...(tlsWasm === undefined ? {} : { tlsWasm }) };
 }
 
 /** 构建期嵌入的资产路径 → 绝对 URL。 */
@@ -80,7 +80,7 @@ function assetPlan(): AssetPlan {
   const origin = new URL(location.origin);
   return {
     origin,
-    tree: RUNTIME_ASSETS.tree,
+    dshIndex: RUNTIME_ASSETS.dshIndex,
     urls: {
       index: new URL(RUNTIME_ASSETS.index.path, origin),
       nodeLib: new URL(RUNTIME_ASSETS.nodeLib.path, origin),
@@ -111,7 +111,7 @@ export function postPageAssets(worker: Worker, assets: PageRuntimeAssets): void 
     type: "page-assets",
     index: assets.index,
     nodeLib: assets.nodeLib,
-    tree: assets.tree,
+    dshIndex: assets.dshIndex,
     ...(assets.tlsWasm === undefined ? {} : { tlsWasm: assets.tlsWasm }),
   };
   worker.postMessage(message);
@@ -243,8 +243,9 @@ async function fetchSharedBytes(url: URL): Promise<SharedArrayBuffer> {
 /**
  * 分片资产 → 一份连续的 SAB。
  *
- * Pages 单文件上限 25 MiB，`dsh-tree.bin`（27.8 MiB）会被 `worker:assets` 切成 16 MiB
- * 的分片；这里并发取回并按清单里的 offset 拼回，随后交给 Worker 共享。
+ * 索引（~0.8 MB）是单文件，这里只是"fetch 一次 → 拷进 SAB"；分片路径保留给未来
+ * 超过 25 MiB 的文本资产（erofs 不走这里：VM Worker 直接从分片读 Range，见 `sw.ts`
+ * 的 `serveSplitAsset`）。
  */
 async function fetchChunkedSharedBytes(
   entry: RuntimeAssetEntry,
@@ -302,8 +303,8 @@ function toSharedArrayBuffer(bytes: Uint8Array): SharedArrayBuffer {
 
 /** 资产缺失时"下一步怎么做"；错误信息必须能照着做，不能只说 HTTP 404。 */
 function nextStepHint(pathname: string): string {
-  return pathname.includes("dsh-tree") || pathname.includes("alpine")
-    ? "Run `pnpm image:blob` (tree) / rebuild packages/image/dist/alpine.erofs, then `pnpm --filter @dshweb/app worker:assets`."
+  return pathname.includes("dsh-index") || pathname.includes("alpine")
+    ? "Run `pnpm image:lower && pnpm image:index` / rebuild packages/image/dist/alpine.erofs, then `pnpm --filter @dshweb/app worker:assets`."
     : "Run `pnpm --filter @dshweb/app worker:assets` (publishes node-runtime/vendor and image assets), then `pnpm dev`.";
 }
 

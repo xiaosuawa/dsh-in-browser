@@ -10,6 +10,7 @@
     "./bridge": "./src/bridge.ts",
     "./machine": "./src/machine.ts",
     "./protocol": "./src/protocol.ts",
+    "./range-parts": "./src/range-parts.ts",
     "./pty-ids": "./src/pty-ids.ts",
     "./capability/broker": "./src/capability/broker.ts",
     "./capability/dsh-client": "./src/capability/dsh-client.ts",

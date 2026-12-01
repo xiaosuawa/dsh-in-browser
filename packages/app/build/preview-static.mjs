@@ -11,6 +11,23 @@ import { resolve } from "node:path";
 /** 只接管 `/images/**.(bin|erofs)`（分片镜像与旧的单文件镜像都按 Range 读）。 */
 const IMAGE_PATH = /^\/images\/[A-Za-z0-9._-]+\.(?:bin|erofs)$/u;
 
+/**
+ * 缺失的镜像资产必须回 404，**不能**落到 SPA fallback。
+ *
+ * `vite dev` / `vite preview` 对不存在的路径会回 `200` + index.html（约 2 KB）。分片读取
+ * 分不清它和"服务器忽略 Range 的整片"，而且这条 200 还会被浏览器缓存成一条脏缓存 ——
+ * 表现是分片恢复了仍然 `mount: … I/O error`。宁可在这里诚实地 404。
+ */
+function sendMissingImage(res, pathname) {
+  res.statusCode = 404;
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.end(
+    `missing static image asset: ${pathname}\n` +
+      "Run `pnpm --filter @dshweb/app worker:assets` (or `pnpm build`) and reload.\n",
+  );
+}
+
 /** `bytes=start-end` / `bytes=start-` / `bytes=-suffix`（不支持多段，返回 undefined 交回 416）。 */
 function parseRange(header, size) {
   const match = /^bytes=(\d*)-(\d*)$/u.exec(header.trim());
@@ -39,6 +56,36 @@ export function previewStaticAssets() {
   return {
     name: "dshweb:preview-static-assets",
 
+    /**
+     * dev：`public/` 由 Vite 自己按 Range 直出，但**缺失的文件会落到 SPA fallback**。
+     * 这里只拦"文件不存在"的情况；存在就交回 Vite（Range/206 由它负责）。
+     */
+    configureServer(server) {
+      const publicDir =
+        server.config.publicDir === false
+          ? null
+          : resolve(server.config.root, String(server.config.publicDir));
+      if (publicDir === null) return;
+      server.middlewares.use((req, res, next) => {
+        const method = req.method ?? "GET";
+        if (method !== "GET" && method !== "HEAD") return next();
+        let pathname;
+        try {
+          pathname = decodeURIComponent(new URL(req.url ?? "/", "http://localhost").pathname);
+        } catch {
+          return next();
+        }
+        if (!IMAGE_PATH.test(pathname)) return next();
+        const file = resolve(publicDir, `.${pathname}`);
+        try {
+          if (statSync(file).isFile()) return next();
+        } catch {
+          // 文件不存在：下面的 404 才是诚实的答案。
+        }
+        sendMissingImage(res, pathname);
+      });
+    },
+
     configurePreviewServer(server) {
       const clientBuild = server.config.environments?.client?.build;
       const outDir = clientBuild?.outDir ?? server.config.build.outDir;
@@ -61,9 +108,14 @@ export function previewStaticAssets() {
         try {
           stats = statSync(file);
         } catch {
-          return next();
+          // 不能在 preview 里 `next()`：那会落到 sirv 的 SPA fallback（200 + index.html）。
+          sendMissingImage(res, pathname);
+          return;
         }
-        if (!stats.isFile()) return next();
+        if (!stats.isFile()) {
+          sendMissingImage(res, pathname);
+          return;
+        }
 
         for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
         // 非文本 MIME：即使中间件顺序变化，压缩中间件也不会认它（兜底防线）。

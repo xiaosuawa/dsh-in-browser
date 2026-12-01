@@ -7,6 +7,13 @@
  */
 import { BUILD_ID, RUNTIME_ASSETS } from "virtual:runtime-assets";
 import { previewHeadTimeoutMs } from "@dshweb/runtime/protocol";
+import {
+  createPartReader,
+  partsAreComplete,
+  planByteRange,
+  type PartsAsset,
+  type RangeSlice,
+} from "@dshweb/runtime/range-parts";
 
 interface SwFetchEvent {
   readonly request: Request;
@@ -251,7 +258,8 @@ const IMMUTABLE_PREFIX = "/app-assets/";
  * 页面/Worker/SW 共用同一份，不再有固定名 fallback。
  */
 const RUNTIME_ASSET_PATHS = new Set<string>([
-  RUNTIME_ASSETS.tree.path,
+  RUNTIME_ASSETS.dshIndex.path,
+  RUNTIME_ASSETS.dshErofs.path,
   RUNTIME_ASSETS.index.path,
   RUNTIME_ASSETS.nodeLib.path,
   RUNTIME_ASSETS.nodeLibGz.path,
@@ -259,7 +267,7 @@ const RUNTIME_ASSET_PATHS = new Set<string>([
   RUNTIME_ASSETS.distro.path,
 ]);
 
-type RuntimeFamily = "tree" | "index" | "nodeLib" | "tlsWasm" | "distro";
+type RuntimeFamily = "dshIndex" | "dshErofs" | "index" | "nodeLib" | "tlsWasm" | "distro";
 
 scope.addEventListener("install", (event) => {
   // `waitUntil` 不是可选的：install 事件返回后这个 worker 可以被立刻判活结束，裸的
@@ -310,8 +318,17 @@ scope.addEventListener("fetch", (event: SwFetchEvent) => {
   const path = url.pathname;
   const method = event.request.method;
 
-  // 运行时资产：构建期 asset map 里的 hash 路径（不可变）。必须在 PAGE_PREFIXES 之前判断：
-  // `/images/` 整个前缀本来是"不拦"的。Range 请求（Alpine erofs 的懒读）直接交网络。
+  // 分片发布的大资产（Alpine 发行版；`/opt/dsh` 单文件时也走这里）：对外只有一个逻辑
+  // URL，里面是 `.part-NN.bin`。unkernel 的 HttpDisk 只认"一个 URL + 206"，所以 Range
+  // 必须在这里翻译到具体分片 —— 发行版也因此能真正懒读，而不是先下 26 MB。
+  const split = SPLIT_ASSETS.get(path);
+  if (split !== undefined) {
+    if (method !== "GET" && method !== "HEAD") return;
+    event.respondWith(serveSplitAsset(split, event.request));
+    return;
+  }
+
+  // 运行时资产：构建期 asset map 里的 hash 路径（不可变）。必须在 PAGE_PREFIXES 之前判断。
   if (RUNTIME_ASSET_PATHS.has(path)) {
     if (method !== "GET") return;
     if (event.request.headers.has("range")) return;
@@ -977,9 +994,120 @@ async function pruneOtherHashes(
   }
 }
 
+/**
+ * 分片资产的逻辑 URL → 分片表。
+ *
+ * 分片是为了绕开 Pages 的 25 MiB 单文件上限；但 unkernel 的 `HttpDisk` 只会对**一个 URL**
+ * 发 Range，所以对外仍然是逻辑 URL（`…/alpine.<hash>.erofs`、`…/dsh.<hash>.erofs`），Range
+ * 在这里翻译成"取哪几片、各取哪一段"。分片是**虚拟**的（逻辑文件名不落盘），所以两片以下也
+ * 必须由这里应答。
+ */
+const SPLIT_ASSETS: ReadonlyMap<string, PartsAsset> = new Map(
+  [RUNTIME_ASSETS.distro, RUNTIME_ASSETS.dshErofs]
+    // `publishParts` **总是**分片（即使只有一片），逻辑文件名不落盘 —— 所以只要带 `parts`
+    // 就必须由这里应答，不能用 `parts.length > 1` 过滤（单片会 404）。
+    .filter((entry) => entry.parts !== undefined)
+    .map((entry) => {
+      const asset: PartsAsset = {
+        path: entry.path,
+        bytes: entry.bytes,
+        sha256: entry.sha256,
+        parts: entry.parts ?? [],
+      };
+      // 不在这里抛：SW 的模块顶层抛错会让它装不上（页面会进重载循环）。坏表由
+      // `serveSplitAsset` 变成一条诚实的 502。
+      if (!partsAreComplete(asset))
+        console.error(`split asset ${entry.path}: inconsistent part table`);
+      return [entry.path, asset] as const;
+    }),
+);
+
+/**
+ * 分片读取器：先对分片转发 `Range`（生产上静态托管回 206，只传那一段）；服务器忽略 Range
+ * 时整片读回、内存里留一份再切片。逻辑与单测共用 `@dshweb/runtime/range-parts`。
+ */
+const partReader = createPartReader(
+  (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init),
+  {
+    maxCacheBytes: 64 * 1024 * 1024,
+  },
+);
+
+/**
+ * 一份分片资产的响应。
+ *
+ * 对外语义必须和"一个真的静态文件"一致：`HEAD` 给长度，无 Range 给整份，语法合法但越界给
+ * 416（`Content-Range` 的 total 段写 `*`）。206 一定带 `Content-Range` —— unkernel 的
+ * `HttpBase.open` 就靠它判断"服务器支不支持 Range"，缺了会直接拒绝启动。
+ */
+async function serveSplitAsset(asset: PartsAsset, request: Request): Promise<Response> {
+  if (!partsAreComplete(asset)) {
+    return new Response(`split asset ${asset.path} has an inconsistent part table`, {
+      status: 502,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+  const headers = new Headers({
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(asset.bytes),
+    "Content-Type": "application/octet-stream",
+    ETag: `"${asset.sha256}"`,
+    // 206 **不能**标成可长期缓存：URL 相同、内容随 Range 变，浏览器把一条 206 当成整个
+    // 表示缓存下来，后续换一个 Range 就会拿到错的字节（镜像挂载成功但目录读错）。
+    // 整份（200）才是不可变的。
+    "Cache-Control": "no-store",
+  });
+  if (request.method === "HEAD") return new Response(null, { status: 200, headers });
+  try {
+    const plan = planByteRange(asset.bytes, asset.parts, request.headers.get("range"));
+    if (plan.kind === "unsatisfiable") {
+      return new Response(null, {
+        status: 416,
+        headers: { "Content-Range": `bytes */${String(asset.bytes)}` },
+      });
+    }
+    const slices: readonly RangeSlice[] =
+      plan.kind === "full"
+        ? asset.parts.map((part) => ({
+            path: part.path,
+            start: 0,
+            end: part.bytes,
+            offset: part.offset,
+            partBytes: part.bytes,
+          }))
+        : plan.slices;
+    const total = plan.kind === "full" ? asset.bytes : plan.end - plan.start + 1;
+    const body = new Uint8Array(total);
+    for (const slice of slices) {
+      const bytes = await partReader.read(slice, slice.end - slice.start);
+      body.set(bytes, slice.offset);
+    }
+    if (plan.kind === "full") {
+      headers.set("Cache-Control", "public, max-age=31536000, immutable");
+      return new Response(body, { status: 200, headers });
+    }
+    headers.set("Vary", "Range");
+    headers.set("Content-Length", String(total));
+    headers.set(
+      "Content-Range",
+      `bytes ${String(plan.start)}-${String(plan.end)}/${String(asset.bytes)}`,
+    );
+    return new Response(body, { status: 206, headers });
+  } catch (error) {
+    return new Response(
+      `split asset unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      {
+        status: 502,
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      },
+    );
+  }
+}
+
 /** 路径 → 资产族；只对当前构建的 asset map 路径有意义。 */
 function runtimeAssetFamily(pathname: string): RuntimeFamily | undefined {
-  if (pathname === RUNTIME_ASSETS.tree.path) return "tree";
+  if (pathname === RUNTIME_ASSETS.dshIndex.path) return "dshIndex";
+  if (pathname === RUNTIME_ASSETS.dshErofs.path) return "dshErofs";
   if (pathname === RUNTIME_ASSETS.index.path) return "index";
   if (pathname === RUNTIME_ASSETS.nodeLib.path || pathname === RUNTIME_ASSETS.nodeLibGz.path)
     return "nodeLib";
@@ -1041,7 +1169,7 @@ async function staticAsset(request: Request, search: string): Promise<Answer> {
  *
  * 未命中回源，只有 `200 + 非 HTML` 才写缓存。dev 服务器对缺失的 `public/` 文件会落到
  * SPA fallback（`200 + index.html`）：把它当二进制缓存下来会让树容器一直解析失败，
- * 所以翻译成 404，让页面给出"先跑 image:blob / worker:assets"的真实提示。
+ * 所以翻译成 404，让页面给出"先跑 image:index / image:erofs / worker:assets"的真实提示。
  */
 async function runtimeAsset(request: Request): Promise<Answer> {
   const cached = await fromCache(RUNTIME_CACHE_NAME, request);
@@ -1066,7 +1194,7 @@ async function runtimeAsset(request: Request): Promise<Answer> {
     return {
       response: textResponse(
         `runtime asset not found: ${new URL(request.url).pathname} (got an HTML fallback). ` +
-          "Run `pnpm image:blob` / `pnpm --filter @dshweb/app worker:assets` in the repo root first.",
+          "Run `pnpm image:lower && pnpm image:index && pnpm image:erofs` / `pnpm --filter @dshweb/app worker:assets` in the repo root first.",
         404,
       ),
     };

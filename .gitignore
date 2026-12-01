@@ -15,8 +15,9 @@ public/images/*.bin
 
 # alpine 发行版镜像（页面按 Range 懒读，必须能被静态服务器按范围取到）。
 packages/app/public/images/*.erofs
-# `/opt/dsh` 的宿主侧只读树（pnpm image:blob → worker:assets 拷贝过来）。
+# `/opt/dsh` 的索引与 erofs（pnpm image:index / image:erofs → worker:assets 拷贝过来）。
 packages/app/public/images/*.bin
+packages/app/public/images/*.json
 
 # 由 `worker:assets` 生成的 Worker 运行时资源。
 packages/app/public/dsh-runtime/
@@ -58,6 +59,9 @@ packages/app/public/runtime-assets.json
 
 # 根目录临时验证脚本/截图（tmp-* 不入库）
 /tmp-*
+
+# CI 预览构建的 guest 侧工具链（Zig、unkernel 检出、现场构建的 mkfs.erofs）
+.ci/
 
 target
 
