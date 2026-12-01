@@ -191,3 +191,65 @@ test("tree aliases 只覆盖 $DSH_HOME 那一层软链", () => {
     { from: "/data/dshhome/node_modules/@deepseek-ai", to: "/opt/dsh/node_modules/@deepseek-ai" },
   ]);
 });
+
+test("上次被刷新打断的保存：profile 的写者锁在启动时清掉", async (t) => {
+  const { dshHome, dshTree } = fixture(t);
+  const profileDir = path.join(dshHome, "profiles", "web");
+  mkdirSync(profileDir, { recursive: true });
+  // 与 DSH 的 `withFileLock` 写的一致：只有持有者的 pid。
+  const lock = path.join(profileDir, "package.json.lock");
+  writeFileSync(lock, "156\n");
+
+  const logs = [];
+  await prepareProfile({
+    fs: nodeFs(),
+    dshTree,
+    dshHome,
+    profile: "web",
+    llm: undefined,
+    log: (text) => logs.push(text),
+  });
+
+  assert.equal(lstatSync(lock, { throwIfNoEntry: false }), undefined);
+  assert.match(logs.join("\n"), /removed a stale writer lock .*package\.json\.lock/u);
+});
+
+test("登录凭证的写者锁同样清掉（同一个原子写实现）", async (t) => {
+  const { dshHome, dshTree } = fixture(t);
+  mkdirSync(dshHome, { recursive: true });
+  const lock = path.join(dshHome, ".credentials.yaml.lock");
+  writeFileSync(lock, "156\n");
+
+  const logs = [];
+  await prepareProfile({
+    fs: nodeFs(),
+    dshTree,
+    dshHome,
+    profile: "web",
+    llm: undefined,
+    log: (text) => logs.push(text),
+  });
+
+  assert.equal(lstatSync(lock, { throwIfNoEntry: false }), undefined);
+  assert.match(logs.join("\n"), /removed a stale writer lock .*\.credentials\.yaml\.lock/u);
+});
+
+test("同名的目录不是原子写的锁：留着（不递归删用户的东西）", async (t) => {
+  const { dshHome, dshTree } = fixture(t);
+  const profileDir = path.join(dshHome, "profiles", "web");
+  const lock = path.join(profileDir, "package.json.lock");
+  mkdirSync(lock, { recursive: true });
+
+  const logs = [];
+  await prepareProfile({
+    fs: nodeFs(),
+    dshTree,
+    dshHome,
+    profile: "web",
+    llm: undefined,
+    log: (text) => logs.push(text),
+  });
+
+  assert.equal(statSync(lock).isDirectory(), true);
+  assert.match(logs.join("\n"), /stale writer lock is not a regular file/u);
+});

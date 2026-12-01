@@ -160,6 +160,36 @@ export interface ProfileFs {
   unlink(path: string): Promise<void>;
 }
 
+/**
+ * 删掉 DSH 原子写（`@deepseek-ai/dsh-atomic-write`）留下的写者锁。
+ *
+ * 写者锁是 `<文件>.lock`，内容只有持有者的 guest pid，正常情况下由 `finally` 删除。页面刷新、
+ * 标签页被强杀或 DSH 被停止时若刚好在一次保存中间，锁会跟着持久数据盘留到下一次启动。DSH
+ * 只在"记录的进程确实不在了"时接管它（`process.kill(pid, 0)` 必须给出 ESRCH），而本平台的
+ * guest 每次启动的 pid 几乎是同一个（引导顺序固定），旧锁于是被当成"自己持的锁"而永不接管：
+ * 之后每一次设置保存都要等满默认的 2 s，然后以
+ * `atomic-write: timed out waiting for the writer lock at <path>` 失败并回滚。
+ *
+ * 启动时 DSH 还没起来（数据盘只有一个写者、只有一个 DSH 进程），这些锁不可能是活的，直接删。
+ * 同名但不是普通文件（目录/软链）的条目不是原子写留下的，保留并告警。
+ */
+async function removeStaleWriterLocks(
+  fs: ProfileFs,
+  paths: readonly string[],
+  log: (text: string) => void,
+): Promise<void> {
+  for (const path of paths) {
+    const kind = await fs.lstat(path);
+    if (kind === null) continue;
+    if (kind !== "other") {
+      log(`[launcher] stale writer lock is not a regular file; left it in place: ${path}`);
+      continue;
+    }
+    await fs.unlink(path);
+    log(`[launcher] removed a stale writer lock left by an interrupted write: ${path}`);
+  }
+}
+
 const createProfileFs = (transport: CapabilitySyncTransport): ProfileFs => {
   const call = async (
     method: string,
@@ -261,6 +291,18 @@ export async function prepareProfile(input: {
       input.log("[launcher] profile manifest is corrupt (empty or not a JSON object); deleted it");
     }
   }
+
+  // 同一个"上次被打断"来源的另一半：DSH 的写者锁。三份锁各对应一条用户可见的写入路径
+  // （设置/插件配置、版本豁免、登录凭证），见 `removeStaleWriterLocks` 的注释。
+  await removeStaleWriterLocks(
+    fs,
+    [
+      joinPosix(profileDir, "package.json.lock"),
+      joinPosix(profileDir, "compatibility.json.lock"),
+      joinPosix(dshHome, ".credentials.yaml.lock"),
+    ],
+    input.log,
+  );
 
   const target = joinPosix(dshTree, "node_modules", DSH_SCOPE);
 
