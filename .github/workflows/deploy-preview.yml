@@ -151,7 +151,9 @@ jobs:
             git -C .ci/unkernel checkout -q FETCH_HEAD
           fi
           export PATH="$PWD/.ci/zig:$PATH"
-          zz="$("$PWD/.ci/unkernel/guest/tools/erofs-utils.sh")"
+          # 脚本把进度写 stderr、只把 bin 目录写 stdout；`tail -n 1` 兜住多余输出。
+          # 用 `bash` 显式调用：仓库里的 .sh 都是 100644，没有可执行位。
+          zz="$(bash "$PWD/.ci/unkernel/guest/tools/erofs-utils.sh" | tail -n 1)"
           echo "MKFS_EROFS=$zz/mkfs.erofs" >> "$GITHUB_ENV"
           "$zz/mkfs.erofs" --version 2>&1 | head -n 1
 
@@ -174,7 +176,9 @@ jobs:
           set -euo pipefail
           export PATH="$PWD/.ci/zig:$PATH"
           git -C .ci/unkernel archive --format=tar HEAD > /tmp/unkernel-src.tar
-          ./packages/image/distro/build-alpine.sh /tmp/unkernel-src.tar ./node_modules/unkernel/dist/unkernel.wasm ./packages/image/dist
+          # 输出目录必须给**绝对路径**：脚本会 `cd "$src"` 后再把 KW_DISTRO_OUT 传给子构建，
+          # 相对路径会在 unkernel 检出里落盘。
+          bash ./packages/image/distro/build-alpine.sh /tmp/unkernel-src.tar "$PWD/node_modules/unkernel/dist/unkernel.wasm" "$PWD/packages/image/dist"
 
       # --- 站点构建 -----------------------------------------------------------
       # node-runtime/vendor 是 gitignore 的构建物，worker:assets 需要它。
