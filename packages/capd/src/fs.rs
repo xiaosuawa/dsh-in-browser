@@ -202,8 +202,24 @@ impl Workspace {
     ///
     /// 逐段走：符号链接先展开再继续，缺失的尾部按词法拼接（这样"创建新文件"也能
     /// 通过父目录的链接检查）。超过 32 层链接按 ELOOP 拒绝。
+    ///
+    /// 根就是 `/` 时**跳过**逐段解析：一切都在根下，"逃逸"不可能发生，符号链接交给内核
+    /// 按每个系统调用自己解析（和普通 Linux 程序看到的一样），也省掉每段一次
+    /// `symlink_metadata` + `read_link`。只有 `--root` 指到别的目录（探针/单测）时才需要
+    /// 逐段展开，把解析结果**限制在根以内**。
     pub fn guest_path(&self, raw: &str, follow_final: bool) -> Result<(PathBuf, String), CapError> {
+        if raw.is_empty() {
+            return Err(CapError::new("EINVAL", "path must be non-empty"));
+        }
+        if self.is_root() {
+            return Ok((normalize(&self.root, raw), raw.to_string()));
+        }
         self.walk(raw, follow_final, 0)
+    }
+
+    /// 根是不是文件系统根（`--root /`，生产上的唯一用法）。
+    fn is_root(&self) -> bool {
+        self.root.as_os_str() == "/"
     }
 
     fn walk(
@@ -394,6 +410,77 @@ fn parse_mode(params: &Params<'_>, default: u32) -> u32 {
     }
 }
 
+/// 以 root 运行时，新建条目继承**父目录**的 uid/gid。
+///
+/// capd 以 root 跑只是因为 guest 里可能执行 `sudo node …`（root 建的文件，uid 1000 的
+/// capd 读写不了）。但会话本身仍是 uid 1000：新建的条目若留着 root:root，用户之后编辑/
+/// 删除就 EACCES。所以创建完立刻把属主改成父目录的 —— 等价于 `setgid` 目录的效果，只是
+/// uid 也一起继承。
+///
+/// 非 root（本地探针、单测）时什么也不做：chown 必然 EPERM，也没有要修的属主。
+#[cfg(unix)]
+fn adopt_parent_owner(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(meta) = fs::metadata(parent) else {
+        return;
+    };
+    let (uid, gid) = (meta.uid(), meta.gid());
+    if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        // lchown：符号链接改链接本身，不跟随目标。
+        unsafe { libc::lchown(c.as_ptr(), uid, gid) };
+    }
+}
+
+/// `create_dir_all` + 属主继承：新建出来的整条链都改成"最近已存在祖先"的 uid/gid。
+#[cfg(unix)]
+fn create_dirs_owned(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    if path.is_dir() {
+        return Ok(());
+    }
+    // 建之前先记住最近的已存在祖先（建完它就是新链的父目录）。
+    let mut ancestor = path.parent();
+    while let Some(candidate) = ancestor {
+        if candidate.exists() {
+            break;
+        }
+        ancestor = candidate.parent();
+    }
+    fs::create_dir_all(path)?;
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let Some((uid, gid)) = ancestor
+        .and_then(|dir| fs::metadata(dir).ok())
+        .map(|meta| (meta.uid(), meta.gid()))
+    else {
+        return Ok(());
+    };
+    for dir in path.ancestors() {
+        if Some(dir) == ancestor {
+            break;
+        }
+        if let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
+            unsafe { libc::lchown(c.as_ptr(), uid, gid) };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_dirs_owned(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(not(unix))]
+fn adopt_parent_owner(_path: &Path) {}
+
 /// 一条请求 → 一个响应。
 pub fn handle(workspace: &Workspace, fds: &FdTable, request: &Request<'_>) -> Reply {
     match dispatch(workspace, fds, request) {
@@ -458,10 +545,14 @@ fn dispatch(
             let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|error| CapError::from(error).with_path(raw))?;
+                create_dirs_owned(parent).map_err(|error| CapError::from(error).with_path(raw))?;
             }
+            let existed = target.exists();
             fs::write(&target, &request.body)
                 .map_err(|error| CapError::from(error).with_path(raw))?;
+            if !existed {
+                adopt_parent_owner(&target);
+            }
             Ok(Reply::empty())
         }
 
@@ -484,9 +575,10 @@ fn dispatch(
             }
             let (target, _) = workspace.guest_path(raw, true)?;
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|error| CapError::from(error).with_path(raw))?;
+                create_dirs_owned(parent).map_err(|error| CapError::from(error).with_path(raw))?;
             }
             let create = request.params.flag("create");
+            let existed = target.exists();
             let mut options = OpenOptions::new();
             options.write(true).read(true);
             if create {
@@ -495,6 +587,9 @@ fn dispatch(
             let mut file = options
                 .open(&target)
                 .map_err(|error| CapError::from(error).with_path(raw))?;
+            if create && !existed {
+                adopt_parent_owner(&target);
+            }
             file.seek(SeekFrom::Start(offset as u64))
                 .map_err(|error| CapError::from(error).with_path(raw))?;
             let written = file
@@ -507,8 +602,9 @@ fn dispatch(
             let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|error| CapError::from(error).with_path(raw))?;
+                create_dirs_owned(parent).map_err(|error| CapError::from(error).with_path(raw))?;
             }
+            let existed = target.exists();
             let mut file = OpenOptions::new()
                 .append(true)
                 .create(true)
@@ -516,6 +612,9 @@ fn dispatch(
                 .map_err(|error| CapError::from(error).with_path(raw))?;
             file.write_all(&request.body)
                 .map_err(|error| CapError::from(error).with_path(raw))?;
+            if !existed {
+                adopt_parent_owner(&target);
+            }
             Ok(Reply::empty())
         }
 
@@ -571,8 +670,7 @@ fn dispatch(
             let recursive = request.params.flag("recursive");
             let mode = parse_mode(&request.params, 0o755);
             if recursive {
-                fs::create_dir_all(&target)
-                    .map_err(|error| CapError::from(error).with_path(raw))?;
+                create_dirs_owned(&target).map_err(|error| CapError::from(error).with_path(raw))?;
             } else {
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
@@ -580,6 +678,7 @@ fn dispatch(
                 builder
                     .create(&target)
                     .map_err(|error| CapError::from(error).with_path(raw))?;
+                adopt_parent_owner(&target);
             }
             Ok(Reply::empty())
         }
@@ -645,11 +744,15 @@ fn dispatch(
             let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
             let length = request.params.number("length", 0)?.max(0) as u64;
+            let existed = target.exists();
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
                 .open(&target)
                 .map_err(|error| CapError::from(error).with_path(raw))?;
+            if !existed {
+                adopt_parent_owner(&target);
+            }
             file.set_len(length)
                 .map_err(|error| CapError::from(error).with_path(raw))?;
             Ok(Reply::empty())
@@ -684,6 +787,7 @@ fn dispatch(
             {
                 std::os::unix::fs::symlink(target, &path)
                     .map_err(|error| CapError::from(error).with_path(raw))?;
+                adopt_parent_owner(&path);
                 Ok(Reply::empty())
             }
             #[cfg(not(unix))]
@@ -865,9 +969,13 @@ fn dispatch(
             }
             #[cfg(unix)]
             options.mode(mode);
+            let existed = target.exists();
             let file = options
                 .open(&target)
                 .map_err(|error| CapError::from(error).with_path(raw))?;
+            if !existed {
+                adopt_parent_owner(&target);
+            }
             Ok(Reply::json(format!("{{\"fd\":{}}}", fds.insert(file))))
         }
 
@@ -2014,6 +2122,32 @@ mod tests {
         assert_eq!(normalize(root, "a/./b"), PathBuf::from("/workspace/a/b"));
         assert_eq!(normalize(root, "a/../b"), PathBuf::from("/workspace/b"));
         assert_eq!(normalize(root, "/etc/passwd"), PathBuf::from("/etc/passwd"));
+    }
+
+    /// 根是 `/` 时只做词法归一：符号链接留给内核按系统调用解析。
+    ///
+    /// 生产上 capd 永远以 `--root /` 跑 —— 那时"逃逸"不可能发生，逐段展开只是每段一次
+    /// `symlink_metadata` 的纯开销，还会把内核本该自己解析的软链提前展开。
+    #[test]
+    fn root_workspace_skips_symlink_walk() {
+        let workspace = Workspace::new("/").unwrap();
+        let (path, raw) = workspace.guest_path("/a/link/b/../c", true).unwrap();
+        assert_eq!(path, PathBuf::from("/a/link/c"));
+        assert_eq!(raw, "/a/link/b/../c");
+    }
+
+    /// 非根 workspace 仍然逐段展开：符号链接被替换成它的目标（逃逸检查靠这一层）。
+    #[test]
+    #[cfg(unix)]
+    fn scoped_workspace_resolves_symlinks() {
+        let dir = std::env::temp_dir().join(format!("capd-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let scoped = Workspace::new(dir.to_str().unwrap()).unwrap();
+        let (resolved, _) = scoped.guest_path("link/child", true).unwrap();
+        assert_eq!(resolved, dir.join("real").join("child"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

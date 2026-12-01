@@ -46,6 +46,22 @@ export const CONTROL_MISSING =
   "control plane unavailable: cannot read parent.__dshwebBridge.control. " +
   "This plugin needs the DSHWeb page shell; a standalone DSH frontend has no such bridge.";
 
+/**
+ * tailnet 状态的中文短标签（`status.network.tailscale.status.state`）。
+ *
+ * 未知值原样交给调用方兜底（`?? "已启用"`），不猜。
+ */
+const TAILSCALE_ASIDE: Record<string, string> = {
+  idle: "未启动",
+  starting: "启动中",
+  "needs-login": "等待登录",
+  "needs-machine-auth": "等待设备授权",
+  connecting: "连接中",
+  running: "已连接",
+  stopped: "已停止",
+  "logged-out": "已登出",
+};
+
 interface HistoryPoint {
   readonly t: number;
   readonly cpu: number | null;
@@ -372,6 +388,24 @@ function SettingsPane(props: SettingsProps): ReactNode {
     networkHint += "；本次由 URL 覆盖，保存的配置未生效";
   }
 
+  // tailnet：配置在页面、状态在 VM 里的节点上（页面只拿得到裁剪后的快照）。
+  const actualTailscale = actualNetwork?.tailscale ?? null;
+  const node = actualTailscale?.status ?? null;
+  const tailscaleState = node?.state ?? null;
+  let tailscaleHint =
+    actualTailscale === null || actualTailscale.enabled !== true
+      ? "关闭：guest 不加入 tailnet。配置为启动参数，保存后需重启。"
+      : node === null
+        ? "已启用，但 VM 还没起来（或本次启动没装上节点）。"
+        : `本次启动：${TAILSCALE_ASIDE[tailscaleState ?? ""] ?? "未知状态"}` +
+          ((node.addresses ?? []).length === 0 ? "" : ` · ${(node.addresses ?? []).join(", ")}`) +
+          (node.exitNode === null || node.exitNode === undefined
+            ? ""
+            : node.exitNode.usable === false
+              ? ` · 出口节点不可用（${node.exitNode.reason ?? "原因未知"}）`
+              : ` · 出口节点 ${node.exitNode.selected ?? ""}`) +
+          (node.error === undefined ? "" : ` · ${node.error}`);
+
   const probeList =
     props.probes !== null && props.probes.length > 0 ? (
       <div className="dshweb-status__probeList">
@@ -564,6 +598,150 @@ function SettingsPane(props: SettingsProps): ReactNode {
             </div>
           ) : null}
           {probeList}
+        </div>
+      </Card>
+
+      <Card
+        dataGroup="tailnet"
+        title="Tailscale"
+        aside={
+          actualTailscale?.enabled === true
+            ? (TAILSCALE_ASIDE[tailscaleState ?? ""] ?? "已启用")
+            : undefined
+        }
+      >
+        <div className="dshweb-status__settingsGroup">
+          <div className="dshweb-status__settingRow">
+            <div className="dshweb-status__settingRowLabel">
+              <b>加入 tailnet</b>
+              <span>{draft.tailscaleEnabled ? "已启用" : "已关闭"}</span>
+            </div>
+            <div className="dshweb-kit__field">
+              <div className="dshweb-kit__actions">
+                <Switch
+                  checked={draft.tailscaleEnabled}
+                  label="加入 tailnet"
+                  dataField="tailscale"
+                  onChange={(checked) => {
+                    update({ tailscaleEnabled: checked });
+                  }}
+                />
+                <span className="dshweb-kit__hint">
+                  {draft.tailscaleEnabled
+                    ? "guest 加入 tailnet：拿到 100.x 地址，tailnet 里的设备可直连 guest 里监听 0.0.0.0 的服务"
+                    : "不加入 tailnet"}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {draft.tailscaleEnabled ? (
+            <>
+              <div className="dshweb-kit__field" data-dshweb-field="tailscaleAuthKey">
+                <span className="dshweb-kit__label">pre-auth key</span>
+                <input
+                  className="dshweb-kit__input"
+                  type="password"
+                  value={draft.tailscaleAuthKey}
+                  placeholder="tskey-auth-…（留空则首次启动交互登录）"
+                  spellCheck={false}
+                  aria-label="Tailscale pre-auth key"
+                  onChange={(event) => {
+                    update({ tailscaleAuthKey: event.target.value });
+                  }}
+                />
+                <p className="dshweb-kit__hint">
+                  凭据，存在本页 localStorage 里；登录成功后节点身份另存 IndexedDB（不会回到页面）。
+                </p>
+                {issueOf("tailscaleAuthKey") === undefined ? null : (
+                  <p className="dshweb-kit__error" role="alert">
+                    {issueOf("tailscaleAuthKey")}
+                  </p>
+                )}
+              </div>
+
+              <div className="dshweb-kit__field" data-dshweb-field="tailscaleHostname">
+                <span className="dshweb-kit__label">节点名</span>
+                <input
+                  className="dshweb-kit__input"
+                  type="text"
+                  value={draft.tailscaleHostname}
+                  placeholder="留空由 unkernel 决定"
+                  spellCheck={false}
+                  onChange={(event) => {
+                    update({ tailscaleHostname: event.target.value });
+                  }}
+                />
+                {issueOf("tailscaleHostname") === undefined ? null : (
+                  <p className="dshweb-kit__error" role="alert">
+                    {issueOf("tailscaleHostname")}
+                  </p>
+                )}
+              </div>
+
+              <div className="dshweb-kit__field" data-dshweb-field="tailscaleExitNode">
+                <span className="dshweb-kit__label">出口节点</span>
+                <input
+                  className="dshweb-kit__input"
+                  type="text"
+                  value={draft.tailscaleExitNode}
+                  placeholder="my-server 或 100.x.y.z（留空 = 不用）"
+                  spellCheck={false}
+                  onChange={(event) => {
+                    update({ tailscaleExitNode: event.target.value });
+                  }}
+                />
+                <p className="dshweb-kit__hint">
+                  选中后 guest 的非 tailnet 流量与 DNS 都走它；它不可用时这部分如实被拒。
+                </p>
+              </div>
+
+              <div className="dshweb-kit__field">
+                <div className="dshweb-kit__actions">
+                  <Switch
+                    checked={draft.tailscaleAcceptRoutes}
+                    label="接受子网路由"
+                    dataField="tailscaleAcceptRoutes"
+                    onChange={(checked) => {
+                      update({ tailscaleAcceptRoutes: checked });
+                    }}
+                  />
+                  <span className="dshweb-kit__hint">
+                    接受 peer 通告的子网路由（tailscaled 的 --accept-routes）
+                  </span>
+                </div>
+              </div>
+
+              <div className="dshweb-kit__field" data-dshweb-field="tailscaleControlURL">
+                <span className="dshweb-kit__label">control 地址</span>
+                <input
+                  className="dshweb-kit__input"
+                  type="text"
+                  value={draft.tailscaleControlURL}
+                  placeholder="留空用 Tailscale 官方；headscale 填它的 server_url"
+                  spellCheck={false}
+                  onChange={(event) => {
+                    update({ tailscaleControlURL: event.target.value });
+                  }}
+                />
+                {issueOf("tailscaleControlURL") === undefined ? null : (
+                  <p className="dshweb-kit__error" role="alert">
+                    {issueOf("tailscaleControlURL")}
+                  </p>
+                )}
+              </div>
+            </>
+          ) : null}
+
+          <p className="dshweb-kit__hint">{tailscaleHint}</p>
+          {node?.authURL === undefined ? null : (
+            <p className="dshweb-kit__hint">
+              需要登录：
+              <a href={node.authURL} target="_blank" rel="noreferrer">
+                打开 Tailscale 登录
+              </a>
+            </p>
+          )}
         </div>
       </Card>
 

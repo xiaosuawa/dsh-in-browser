@@ -898,6 +898,12 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
       dataDiskGiB: 4,
       networkMode: "wisp",
       wispText: "wss://wisp.example.com/",
+      tailscaleEnabled: false,
+      tailscaleAuthKey: "",
+      tailscaleHostname: "",
+      tailscaleExitNode: "",
+      tailscaleAcceptRoutes: false,
+      tailscaleControlURL: "",
     },
   );
   const patch = internals.draftToPatch(draft);
@@ -925,7 +931,18 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
   const projection = internals.describeStatus(STATUS);
   assert.deepEqual(
     [...projection.runtime.map((row) => row.label)],
-    ["页面", "虚拟机", "DSH", "webserver", "guest pid", "运行时长", "数据盘", "网络", "跨源隔离"],
+    [
+      "页面",
+      "虚拟机",
+      "DSH",
+      "webserver",
+      "guest pid",
+      "运行时长",
+      "数据盘",
+      "网络",
+      "tailnet",
+      "跨源隔离",
+    ],
   );
   assert.equal(projection.runtime.find((row) => row.label === "guest pid").value, "4242");
   assert.deepEqual(

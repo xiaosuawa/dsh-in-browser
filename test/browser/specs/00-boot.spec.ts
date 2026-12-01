@@ -51,6 +51,37 @@ test("the guest mounted the DSH erofs and the data disk", async ({ session }) =>
 });
 
 /**
+ * capd 的身份与端口：root 跑（1024 以下的 vsock 端口要 `CAP_NET_BIND_SERVICE`），但**新建的
+ * 文件仍归会话用户（1000）** —— root 建的 `sudo node` 文件才由它读写。
+ */
+test("capd runs as root on the low vsock ports, and new files stay the user's", async ({
+  session,
+}) => {
+  const ps = await session.exec("ps -o user,args | grep '[c]apd'");
+  expect(ps.code).toBe(0);
+  expect(ps.stdout).toMatch(/^root\s+.*capd/mu);
+
+  // ready 行里的两个端口都在 1024 以下：只有 root 能 bind。
+  const ready = session.logs.filter((line) => line.includes("##dshweb ready"));
+  expect(ready.length).toBeGreaterThan(0);
+  const line = ready[ready.length - 1];
+  const info = JSON.parse(line.slice(line.indexOf("{"))) as {
+    capabilityPort: number;
+    dataPort: number;
+  };
+  expect(info.capabilityPort).toBeLessThan(1024);
+  expect(info.capabilityPort).toBeGreaterThan(0);
+  expect(info.dataPort).toBeLessThan(1024);
+  expect(info.dataPort).toBeGreaterThan(0);
+
+  // 经能力通道新建的文件（capd 是 root）必须仍归 uid 1000，否则用户改不了自己建的文件。
+  await session.writeFile("/data/dshhome/owner-probe.txt", "probe");
+  const stat = await session.exec("stat -c '%u:%g' /data/dshhome/owner-probe.txt");
+  expect(stat.code).toBe(0);
+  expect(stat.stdout.trim()).toBe("1000:1000");
+});
+
+/**
  * 导出数据盘**不需要停机器**：内核 worker 同时握着内存页与 OPFS 文件，`exportDisk` 直接
  * 把内容交回来。这条同时验证导出确实是 gzip 的 kwsparse，而且导完机器仍在跑。
  */

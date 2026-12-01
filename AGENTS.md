@@ -79,6 +79,7 @@ main.ts（页面主线程）
 - **节点身份**（`ControlState`：machine/node/disco 三把私钥）只经 `"state"` 事件交给 VM Worker，由 `tailscale-state.ts` 写 IndexedDB `dshweb-tailscale`；**不回页面主线程、不进日志、不进 localStorage**。页面只拿裁剪后的 `TailscaleSnapshot`（state/name/addresses/exitNode/homeDERP/error/health），交互登录 URL 走 `authurl` 事件。
 - **控制面**：`tailscale.status` / `tailscale.exitNode`（设备名或 100.x，null = 不用）/ `tailscale.forget`（删下次启动要用的身份，正在跑的节点仍登录，需重启生效）。`setExitNode` 是同步的，状态由后续 `"status"` 事件刷新。
 - 出口节点不可用（离线/未批准/找不到）时非 tailnet 流量被内核拒绝，`snapshot.exitNode.usable = false` + `reason`；状态面板必须显示"不可用"而不是"已连接"。
+- **配置入口**：设置页的 `Tailscale` 卡片（`packages/plugin-status`，`client/app.tsx` 的 `dataGroup="tailnet"`）写 `network.tailscale`：开关、pre-auth key、节点名、出口节点、接受子网路由、control 地址；就地校验（`tskey-` 前缀、DNS 标签、http(s) URL），保存后提示重启生效。登录 URL（`status.network.tailscale.status.authURL`）也显示在同一张卡片上。
 - **暴露面**：加入 tailnet 后，tailnet 里的设备能直连 guest 中监听 `0.0.0.0` 的服务（DSH webserver 只听 `127.0.0.1`，不经 tailnet 暴露）。这是这个选项本身带来的，不是 bug；配置页要写清。
 
 ### 启动失败页（抢救面板）
@@ -123,6 +124,7 @@ main.ts（页面主线程）
 
 - **通路**：子运行时 SAB 同步 lane（`Atomics.wait`，单次上限 `30 s`）→ Broker（VM Worker 内，直接处理能力帧，**严禁 `Atomics.wait`**）→ `AF_VSOCK` → capd。页面仅使用异步 `cap-call`。
 - **Lane 注册**：仅由宿主 `CapabilityBroker.registerLane(id, port)` / `detachLane(id)` 注册并随 boot 帧 transfer；无 `MAIN_CLIENT_ID` 或子运行时自注册接口。
+- **运行身份**：capd 以 **root** 跑（`boot.sh` 由 VM Worker 用 `user: "root"` spawn）。原因有二：两个 vsock 端口 **1017/1018** 都小于 1024（`CAP_NET_BIND_SERVICE` 对 root 天然成立，也避开宿主/页面的高位端口）；guest 里可能执行 `sudo node …`，root 建的文件得由 root 的 capd 读写。会话本身（pty、`vm.exec`）仍是 uid 1000。新建条目由 capd **继承父目录的 uid/gid**（`adopt_parent_owner`/`create_dirs_owned`），否则用户改不了 root 建的文件。`--root /` 时路径解析**跳过逐段软链展开**（逃逸不可能发生，交给内核按系统调用解析）；只有 `--root` 指到别的目录（探针/单测）才走 containment 那套。
 - **二进制帧**（`capability/wire.ts` / `capd/src/wire.rs`）：24 字节头（magic/version 3/type/flags/id/`opcode u16`/reserved/realm/`paramLen`/`bodyLen`）+ 标量 params JSON + 二进制 body（大块数据与 `statv`/`readv` JSON 放 body）。op 是码位（表在 `capd/src/ops.rs`，TS 镜像在 `capability/ops.ts`，parity 测试比对）；**没有状态码与 content-type**：`FLAG_ERROR` 是唯一错误信号，`FLAG_JSON` 说明 body 是 JSON，错误体固定是 `{code,message,path?,syscall?}`。
 - **SAB 同步控制字**：word `0` state、`1` 请求帧字节数、`3` 响应帧字节数、`6` requestId；请求与响应帧均从偏移 `0` 连续存放。
 - **进程模型**：仅提供 `proc-spawn`（流式 `proc-poll`、同步短切片 `proc-wait`，无 `proc-run`），参数为 JSON（`{op, params, body}`，`args` 为数组、`env` 为对象）。
@@ -220,7 +222,7 @@ src/
 
 共用 `packages/plugin-kit`，经 rolldown 打成单文件 `lib/client.js`（经典脚本、CJS 包壳、classic JSX、仅 `require('react')`）。单独重建 `pnpm client:build`（`pnpm image:build` 亦会触发），校验 `pnpm client:check`。
 
-- **status**：设置页 `dshweb` section。`PageConfig` v2 均为启动参数，落盘 `localStorage`，UI 须标注“重启后生效”；数据盘下限 `4 GiB` 且只增不减；仅在 `wisp + ≥1 服务器`、`≥1 network.routes` 或 `network.tailscale.enabled` 时装网卡；`metrics` 合并 `vm.stats()` 与单飞 `/proc` 采样（`1.5 s` 缓存，失败返回 `{ sampled: false, error }`，不伪造 `0`）。
+- **status**：设置页 `dshweb` section（含 `Tailscale` 卡片：`network.tailscale` 的开关/凭据/节点名/出口节点/control 地址，就地校验，保存后提示重启）。`PageConfig` v2 均为启动参数，落盘 `localStorage`，UI 须标注“重启后生效”；数据盘下限 `4 GiB` 且只增不减；仅在 `wisp + ≥1 服务器`、`≥1 network.routes` 或 `network.tailscale.enabled` 时装网卡；`metrics` 合并 `vm.stats()` 与单飞 `/proc` 采样（`1.5 s` 缓存，失败返回 `{ sampled: false, error }`，不伪造 `0`）。
 - **preview**：右栏 `kind: 'preview'` tab。本机 URL 必须带端口并映射同源 `/proxy/<port><path>`，其余 `http(s)` 直连且 iframe 加 `credentialless`；地址栏/标题/错误文案不暴露 `/proxy`。后退/前进用插件自有栈切换 `src`，禁止调用 iframe `history`。
 - **files**：以 `priority: "extension"` 接管官方 `kind: 'files'` tab。单层目录 + 路径栏，写操作放右键菜单；`fs.*` 走页面控制面 → Broker `page` lane → capd。`fs.list` = `readdir` + 批量 `statv`；`fs.write` = 临时文件 + `/rename`（`expectedVersion` 冲突返回 `{status: "conflict"}`）；copy/move 在页面侧实现（`rename` 遇 `EXDEV` 再降级）。限制：可编辑 `≤ 2 MiB`、下载 `≤ 512 MiB`、二进制只下载不预览、符号链接按内容复制；`xdg-open` 为 host command（`vm.addCommand`），`2 s` 无回执返回退出码 `4`。
 

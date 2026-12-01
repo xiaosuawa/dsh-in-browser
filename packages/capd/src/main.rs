@@ -8,8 +8,8 @@
 //! `wire` 模块）；TCP 桥的数据面在第二个 vsock 端口上跑裸字节流（见 `tcp` 模块）。
 //!
 //! 用法：
-//!   capd --vsock-port 43110 --data-port 43111 --root /   # 生产（guest 里）
-//!   capd --tcp 127.0.0.1:43110 --root /                  # 本地/探针调试
+//!   capd --vsock-port 1017 --data-port 1018 --root /   # 生产（guest 里）
+//!   capd --tcp 127.0.0.1:1017 --root /                  # 本地/探针调试
 
 mod fs;
 mod json;
@@ -50,7 +50,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            vsock_port: 43110,
+            vsock_port: 1017,
             data_port: None,
             tcp: None,
             root: String::from("/"),
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn defaults_match_production() {
         let options = parse_run(&[]);
-        assert_eq!(options.vsock_port, 43110);
+        assert_eq!(options.vsock_port, 1017);
         assert_eq!(options.data_port, None);
         assert_eq!(options.tcp, None);
         assert_eq!(options.root, "/");

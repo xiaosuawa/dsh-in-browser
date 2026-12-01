@@ -118,6 +118,18 @@ export interface VmMetrics {
 export interface PageNetwork {
   readonly mode: "off" | "wisp";
   readonly servers: readonly string[];
+  /** tailnet 配置（全是启动参数）；缺省 = 不加入。 */
+  readonly tailscale?: PageTailscale;
+}
+
+/** `network.tailscale`：页面配置里的 tailnet 参数（`authKey` 是凭据，落 localStorage）。 */
+export interface PageTailscale {
+  readonly enabled?: boolean;
+  readonly authKey?: string;
+  readonly hostname?: string;
+  readonly exitNode?: string;
+  readonly acceptRoutes?: boolean;
+  readonly controlURL?: string;
 }
 
 export interface PageConfig {
@@ -141,6 +153,12 @@ export interface Draft {
   readonly dataDiskGiB: number;
   readonly networkMode: "off" | "wisp";
   readonly wispText: string;
+  readonly tailscaleEnabled: boolean;
+  readonly tailscaleAuthKey: string;
+  readonly tailscaleHostname: string;
+  readonly tailscaleExitNode: string;
+  readonly tailscaleAcceptRoutes: boolean;
+  readonly tailscaleControlURL: string;
 }
 
 export interface DraftIssue {
@@ -286,6 +304,7 @@ export function describeStatus(status: MachineStatus | null): {
 
 export function draftFromConfig(config: PageConfig): Draft {
   const network = config.network ?? { mode: "off", servers: [] };
+  const tailscale = network.tailscale ?? {};
   return {
     cpus: typeof config.cpus === "number" ? config.cpus : 2,
     memoryMiB: typeof config.memoryMiB === "number" ? config.memoryMiB : 2048,
@@ -293,6 +312,12 @@ export function draftFromConfig(config: PageConfig): Draft {
       typeof config.dataDiskSizeMiB === "number" ? Math.round(config.dataDiskSizeMiB / 1024) : 4,
     networkMode: network.mode === "wisp" ? "wisp" : "off",
     wispText: Array.isArray(network.servers) ? network.servers.join("\n") : "",
+    tailscaleEnabled: tailscale.enabled === true,
+    tailscaleAuthKey: typeof tailscale.authKey === "string" ? tailscale.authKey : "",
+    tailscaleHostname: typeof tailscale.hostname === "string" ? tailscale.hostname : "",
+    tailscaleExitNode: typeof tailscale.exitNode === "string" ? tailscale.exitNode : "",
+    tailscaleAcceptRoutes: tailscale.acceptRoutes === true,
+    tailscaleControlURL: typeof tailscale.controlURL === "string" ? tailscale.controlURL : "",
   };
 }
 
@@ -321,7 +346,18 @@ export function draftToPatch(draft: Draft): {
   cpus: number;
   memoryMiB: number;
   dataDiskSizeMiB: number;
-  network: { mode: "off" | "wisp"; servers: string[] };
+  network: {
+    mode: "off" | "wisp";
+    servers: string[];
+    tailscale: {
+      enabled: boolean;
+      authKey: string;
+      hostname: string;
+      exitNode: string;
+      acceptRoutes: boolean;
+      controlURL: string;
+    };
+  };
 } {
   return {
     cpus: Number(draft.cpus),
@@ -330,6 +366,14 @@ export function draftToPatch(draft: Draft): {
     network: {
       mode: draft.networkMode === "wisp" ? "wisp" : "off",
       servers: parseServers(draft.wispText),
+      tailscale: {
+        enabled: draft.tailscaleEnabled,
+        authKey: draft.tailscaleAuthKey.trim(),
+        hostname: draft.tailscaleHostname.trim(),
+        exitNode: draft.tailscaleExitNode.trim(),
+        acceptRoutes: draft.tailscaleAcceptRoutes,
+        controlURL: draft.tailscaleControlURL.trim(),
+      },
     },
   };
 }
@@ -364,6 +408,28 @@ export function validateDraft(draft: Draft): DraftIssue[] {
   if (draft.networkMode === "wisp" && servers.length === 0) {
     issues.push({ field: "servers", message: "启用 wisp 需要至少一个服务器地址" });
   }
+  if (draft.tailscaleEnabled) {
+    const authKey = draft.tailscaleAuthKey.trim();
+    if (authKey !== "" && !authKey.startsWith("tskey-")) {
+      issues.push({
+        field: "tailscaleAuthKey",
+        message: "pre-auth key 必须形如 tskey-auth-…（留空则首次启动交互登录）",
+      });
+    }
+    const hostname = draft.tailscaleHostname.trim();
+    if (hostname !== "" && !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/iu.test(hostname)) {
+      issues.push({ field: "tailscaleHostname", message: "节点名只能是 DNS 标签（字母数字与 -）" });
+    }
+    const controlURL = draft.tailscaleControlURL.trim();
+    if (controlURL !== "") {
+      try {
+        const url = new URL(controlURL);
+        if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("scheme");
+      } catch {
+        issues.push({ field: "tailscaleControlURL", message: "control 地址必须是 http(s) URL" });
+      }
+    }
+  }
   return issues;
 }
 
@@ -371,12 +437,19 @@ export function isDraftDirty(draft: Draft | null, config: PageConfig | null): bo
   if (draft === null || config === null) return false;
   const patch = draftToPatch(draft);
   const savedServers = config.network?.servers ?? [];
+  const savedTailscale = config.network?.tailscale ?? {};
   return (
     patch.cpus !== config.cpus ||
     patch.memoryMiB !== config.memoryMiB ||
     patch.dataDiskSizeMiB !== config.dataDiskSizeMiB ||
     patch.network.mode !== config.network?.mode ||
-    patch.network.servers.join("\n") !== savedServers.join("\n")
+    patch.network.servers.join("\n") !== savedServers.join("\n") ||
+    patch.network.tailscale.enabled !== (savedTailscale.enabled === true) ||
+    patch.network.tailscale.authKey !== (savedTailscale.authKey ?? "") ||
+    patch.network.tailscale.hostname !== (savedTailscale.hostname ?? "") ||
+    patch.network.tailscale.exitNode !== (savedTailscale.exitNode ?? "") ||
+    patch.network.tailscale.acceptRoutes !== (savedTailscale.acceptRoutes === true) ||
+    patch.network.tailscale.controlURL !== (savedTailscale.controlURL ?? "")
   );
 }
 

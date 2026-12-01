@@ -2233,7 +2233,11 @@ async function main(): Promise<void> {
       const text = bytesText(await capRequest(follow ? "stat" : "lstat", { path })).trim();
       return JSON.parse(text) as Record<string, unknown>;
     } catch (error) {
-      if (errorText(error).startsWith("ENOENT")) return null;
+      // v3 起 capd 的错误体只带 `code`，消息是内核给的原文（"No such file or directory
+      // (os error 2)"），所以必须按 `code` 判，不能拿消息前缀猜。字符串判断留着兼容旧客户端。
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === "ENOENT") return null;
+      if (code === undefined && errorText(error).startsWith("ENOENT")) return null;
       throw error;
     }
   };

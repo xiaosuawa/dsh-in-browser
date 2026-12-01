@@ -1,6 +1,11 @@
 #!/bin/sh
 # guest 启动脚本：补齐 node/pnpm 的绝对路径链接，然后 exec capd。
 # capd 用 `##dshweb ready {"capabilityPort":N,"dataPort":M}` 行报告两个 vsock 端口。
+#
+# 本脚本以 **root** 运行（VM Worker spawn 时指定 `user: "root"`）：capd 需要在 1024 以下的
+# vsock 端口监听（1017/1018，避开页面/宿主的端口抢占），而且 guest 里可能执行 `sudo node …`
+# 这类命令，root 建的文件得由 root 的 capd 读写。会话本身仍是 uid 1000（pty 由页面按默认
+# 用户 spawn）。
 
 set -e
 # kwcmd 的命令链接由 unkernel 放在 /run/kw/bin（PATH 最前）。这里补上常见的
@@ -26,6 +31,6 @@ chmod 755 /tmp/capd
 # 两者必须不同；端口号由 VM Worker 经 DSHWEB_CAP_PORT / DSHWEB_TCP_DATA_PORT 传入。
 # dataPort 必须出现在 ready 行里，VM Worker 没有它就无法建数据面连接。
 exec /tmp/capd \
-  --vsock-port "${DSHWEB_CAP_PORT:-43110}" \
-  --data-port "${DSHWEB_TCP_DATA_PORT:-43111}" \
+  --vsock-port "${DSHWEB_CAP_PORT:-1017}" \
+  --data-port "${DSHWEB_TCP_DATA_PORT:-1018}" \
   --root /

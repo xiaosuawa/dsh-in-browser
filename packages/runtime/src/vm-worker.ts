@@ -96,7 +96,7 @@ createPageAssetsReceiver(scope, {
 });
 
 /** guest 里 capability server 的监听端口；由启动器 ready 行给出。 */
-let capabilityPort = 43110;
+let capabilityPort = 1017;
 /**
  * capd TCP 桥**数据面**的 vsock 端口（ready 行的 `dataPort`）。
  *
@@ -2390,7 +2390,7 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   // root 阶段补 node 的绝对路径软链（boot.sh 以 uid 1000 建不了 /usr/bin、/usr/local/bin）。
   await prepareNodeCommandLinks();
 
-  capabilityPort = 43110;
+  capabilityPort = 1017;
   tcpDataPort = 0;
   bootReady = createBootReady();
   // `/opt/dsh` 必须先挂上：boot.sh 就在那块盘里，spawn 时 `/bin/sh` 要能打开它。
@@ -2402,6 +2402,9 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   const dataReady = prepareDataHome();
   const bootT0 = performance.now();
   guest = await vm.spawn("/bin/sh", ["/opt/dsh/dshweb/boot.sh"], {
+    // capd 以 root 跑：vsock 端口在 1024 以下（1017/1018），而且要能读写 guest 里 root
+    // 建的文件（`sudo node …`）。会话本身仍是 uid 1000，pty 由页面按默认用户 spawn。
+    user: "root",
     cwd: "/",
     env: {
       HOME: "/data/home",
