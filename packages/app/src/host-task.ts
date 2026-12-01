@@ -1,9 +1,9 @@
 /**
  * host-worker 的调度纪律辅助。
  *
- * host-worker 是唯一的宿主线程：Broker 转发循环、RuntimeHost supervisor、pty/thread relay
- * 全在同一条事件循环上，任一次长同步任务都会变成所有 lane 的延迟。这里只放三件与业务
- * 无关的调度原语：
+ * host-worker 是唯一的宿主线程：RuntimeHost supervisor、pty/thread relay、spawn/terminate
+ * 全在同一条事件循环上，任一次长同步任务都会变成这些通道的延迟（capability 帧不经过它：
+ * Broker 在 VM Worker 里）。这里只放三件与业务无关的调度原语：
  *
  * - `measureTask`：同步任务计时；>5 ms 记进有界列表，>50 ms 额外告警（心跳之外的
  *   第一现场 —— 心跳只知道"卡了多久"，这里知道"是哪一段卡住"）。

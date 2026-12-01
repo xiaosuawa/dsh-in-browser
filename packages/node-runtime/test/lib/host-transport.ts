@@ -205,32 +205,20 @@ export function createHostTransport(): CapabilitySyncTransport {
   return {
     sync: runSync,
     /**
-     * 异步 lane：把同一套宿主 fs 操作包成 Fetch 形状响应（与 capd 的形状一致）。
+     * 异步 lane：v3 的 `{value, body}`（成功）或抛带 `code`/`path`/`syscall` 的 Error。
      *
-     * 有 `value` → JSON 200；只有 body → 二进制 200；两者都空 → 204；抛错 → 非 2xx +
-     * `{code,message,path,syscall}` JSON（async 宿主按这个造 Node 形状错误）。
-     * 这是测试/探针后端：没有真实的并发与超时语义，只为让异步栈能被构造出来。
+     * 有 `value` → `value`；只有 body → `body`；两者都空 → 都是空；抛错 → 带 code 的 Error
+     * （async 宿主按这个造 Node 形状错误）。这是测试/探针后端：没有真实的并发与超时语义，
+     * 只为让异步栈能被构造出来。
      */
     async request(
       method: string,
       params: Params = {},
       body: Uint8Array = empty,
-    ): Promise<Response> {
+    ): Promise<{ value: unknown; body: Uint8Array }> {
       try {
         const result = runSync(method, params, body);
-        if (result.body.byteLength > 0 && result.value === null) {
-          return new Response(result.body, {
-            status: 200,
-            headers: { "content-type": "application/octet-stream" },
-          });
-        }
-        if (result.value === null || result.value === undefined) {
-          return new Response(null, { status: 204 });
-        }
-        return new Response(JSON.stringify(result.value), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+        return { value: result.value, body: result.body };
       } catch (error) {
         const detail = error as {
           code?: unknown;
@@ -238,14 +226,11 @@ export function createHostTransport(): CapabilitySyncTransport {
           path?: unknown;
           syscall?: unknown;
         };
-        return new Response(
-          JSON.stringify({
-            code: typeof detail.code === "string" ? detail.code : "EIO",
-            message: typeof detail.message === "string" ? detail.message : String(error),
-            ...(typeof detail.path === "string" ? { path: detail.path } : {}),
-            ...(typeof detail.syscall === "string" ? { syscall: detail.syscall } : {}),
-          }),
-          { status: 500, headers: { "content-type": "application/json" } },
+        throw Object.assign(
+          new Error(typeof detail.message === "string" ? detail.message : String(error)),
+          { code: typeof detail.code === "string" ? detail.code : "EIO" },
+          typeof detail.path === "string" ? { path: detail.path } : {},
+          typeof detail.syscall === "string" ? { syscall: detail.syscall } : {},
         );
       }
     },

@@ -18,7 +18,7 @@ import {
   capabilityFailure,
   capabilityStats,
   decodeReadvBody,
-  errorFromResponse,
+  withCapabilityDetail,
   errorTextOf,
   fsFailure,
   isCapabilityTimeout,
@@ -30,6 +30,7 @@ import {
   toDirents,
   toStatFs,
   toStats,
+  type CapabilityReply,
   type CapabilitySyncTransport,
   type PrefetchedFile,
   type RawStats,
@@ -200,19 +201,18 @@ export function createAsyncCapdFsHost(
     method: string,
     params: Record<string, unknown>,
     detail: { readonly body?: Uint8Array; readonly syscall?: string; readonly path?: string } = {},
-  ): Promise<Response> => {
+  ): Promise<CapabilityReply> => {
     capabilityStats.asyncCalls += 1;
     capabilityStats.asyncPending += 1;
     capabilityStats.asyncByMethod[method] = (capabilityStats.asyncByMethod[method] ?? 0) + 1;
     const startedAt = performance.now();
     try {
-      const response = await fetchTransport(method, params, detail.body);
-      if (!response.ok)
-        throw await errorFromResponse(response, detail.syscall ?? method, detail.path ?? "");
-      return response;
+      // 客户端把 capd 的 `{code,message,path?,syscall?}` 直接 throw；这里只补调用点的
+      // 缺省 syscall/path 并归一 errno。
+      return await fetchTransport(method, params, detail.body);
     } catch (error) {
       if (isCapabilityTimeout(error)) capabilityStats.asyncTimeouts += 1;
-      throw error;
+      throw withCapabilityDetail(error, detail.syscall ?? method, detail.path ?? "");
     } finally {
       capabilityStats.asyncPending -= 1;
       capabilityStats.asyncMs += recordLatency(capabilityStats.asyncLatency, startedAt);
@@ -244,15 +244,12 @@ export function createAsyncCapdFsHost(
       capabilityStats.batchPending += 1;
       const startedAt = performance.now();
       try {
-        const response = await fetchTransport(
+        const reply = await fetchTransport(
           "statv",
           {},
           encoder.encode(JSON.stringify({ paths: chunk, follow })),
         );
-        if (!response.ok) {
-          throw await errorFromResponse(response, follow ? "stat" : "lstat", "");
-        }
-        const value = (await response.json()) as { items?: unknown };
+        const value = reply.value as { items?: unknown };
         const items = Array.isArray(value.items)
           ? (value.items as Array<{ stat?: unknown; error?: unknown }>)
           : [];
@@ -300,14 +297,8 @@ export function createAsyncCapdFsHost(
     capabilityStats.batchPending += 1;
     const startedAt = performance.now();
     try {
-      const response = await fetchTransport("readv", {}, encoder.encode(JSON.stringify({ paths })));
-      if (!response.ok) {
-        const error = await errorFromResponse(response, "read", "");
-        const code = (error as { code?: unknown }).code;
-        const fallback = typeof code === "string" ? code : "EIO";
-        return paths.map(() => ({ code: fallback }));
-      }
-      const body = new Uint8Array(await response.arrayBuffer());
+      const reply = await fetchTransport("readv", {}, encoder.encode(JSON.stringify({ paths })));
+      const body = reply.body;
       const results = decodeReadvBody(paths, body);
       for (const item of results) capabilityStats.batchReadBytes += item.content?.byteLength ?? 0;
       return results;
@@ -370,8 +361,8 @@ export function createAsyncCapdFsHost(
   /** 真实 `/fd-open`（经并发闸门）：预取回退、非只读 open、预取 fd 物化都走它。 */
   const realOpen = (path: string, flags: number, mode: number): Promise<number> =>
     gate.run(async () => {
-      const response = await request("fd-open", { path, flags, mode }, { syscall: "open", path });
-      const value = (await response.json()) as { fd?: unknown };
+      const reply = await request("fd-open", { path, flags, mode }, { syscall: "open", path });
+      const value = reply.value as { fd?: unknown };
       const fd = typeof value.fd === "number" ? value.fd : Number(value.fd);
       if (!Number.isInteger(fd) || fd < 0) {
         throw capabilityFailure("EIO", "open", path, "capd fd-open response is missing a valid fd");
@@ -602,9 +593,8 @@ export function createAsyncCapdFsHost(
     if (local !== null) return localRun(() => local.host.readdir(local.path));
     return gate.run(async () =>
       toDirents(
-        (await (
-          await request("readdir", { path: target.path }, { syscall: "readdir", path: target.path })
-        ).json()) as unknown,
+        (await request("readdir", { path: target.path }, { syscall: "readdir", path: target.path }))
+          .value,
       ),
     );
   };
@@ -626,14 +616,14 @@ export function createAsyncCapdFsHost(
       if (position === null) state.position = start + count;
       return count;
     }
-    const response = await gate.run(() =>
+    const reply = await gate.run(() =>
       request(
         "fd-read",
         { fd: state.realFd as number, length, position: start },
         { syscall: "read", path: state.path },
       ),
     );
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = reply.body;
     const count = Math.min(bytes.byteLength, length);
     if (count > 0) buffer.set(bytes.subarray(0, count), offset);
     if (position === null) state.position = start + count;
@@ -685,14 +675,14 @@ export function createAsyncCapdFsHost(
     }
     const host = hostOfEntryByFd(fd);
     if (host !== null) return localRun(() => host.read(fd, buffer, offset, length, position));
-    const response = await gate.run(() =>
+    const reply = await gate.run(() =>
       request(
         "fd-read",
         { fd: entry.handle as number, length, position: position ?? -1 },
         { syscall: "read", path: "" },
       ),
     );
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = reply.body;
     const count = Math.min(bytes.byteLength, length);
     if (count > 0) buffer.set(bytes.subarray(0, count), offset);
     return count;
@@ -794,12 +784,12 @@ export function createAsyncCapdFsHost(
       const host = hostOfEntryByFd(fd);
       if (host !== null) return localRun(() => host.write(fd, buffer, offset, length, position));
       return gate.run(async () => {
-        const response = await request(
+        const reply = await request(
           "fd-write",
           { fd: entry.handle as number, position: position ?? -1 },
           { body: buffer.subarray(offset, offset + length), syscall: "write", path: "" },
         );
-        return numberOf((await response.json()) as Record<string, unknown>, "bytesWritten");
+        return numberOf(reply.value as Record<string, unknown>, "bytesWritten");
       });
     },
     async fstat(fd) {
@@ -817,21 +807,21 @@ export function createAsyncCapdFsHost(
         // 物化过的预取 fd 必须报真实 fstat（文件在 statv/readv 之间可能变大）；
         // 未物化时用预取时的 stats —— 两者与 read 能看到的内容保持一致。
         if (state.realFd === undefined) return state.stats;
-        const response = await gate.run(() =>
+        const reply = await gate.run(() =>
           request(
             "fd-fstat",
             { fd: state.realFd as number },
             { syscall: "fstat", path: state.path },
           ),
         );
-        return toStats((await response.json()) as RawStats);
+        return toStats(reply.value as RawStats);
       }
       const host = hostOfEntryByFd(fd);
       if (host !== null) return localRun(() => host.fstat(fd));
-      const response = await gate.run(() =>
+      const reply = await gate.run(() =>
         request("fd-fstat", { fd: entry.handle as number }, { syscall: "fstat", path: "" }),
       );
-      return toStats((await response.json()) as RawStats);
+      return toStats(reply.value as RawStats);
     },
     stat: statAsync,
     async fchmod(fd, mode) {
@@ -970,9 +960,7 @@ export function createAsyncCapdFsHost(
       const local = localOf(path);
       if (local !== null) return localRun(() => local.host.realpath(local.path));
       return gate.run(async () => {
-        const value = await (
-          await request("realpath", { path }, { syscall: "realpath", path })
-        ).json();
+        const value = (await request("realpath", { path }, { syscall: "realpath", path })).value;
         return textOf(value, "path");
       });
     },
@@ -984,9 +972,7 @@ export function createAsyncCapdFsHost(
       const local = localOf(path);
       if (local !== null) return localRun(() => local.host.readlink(local.path));
       return gate.run(async () => {
-        const value = await (
-          await request("readlink", { path }, { syscall: "readlink", path })
-        ).json();
+        const value = (await request("readlink", { path }, { syscall: "readlink", path })).value;
         return textOf(value, "target");
       });
     },
@@ -1096,9 +1082,8 @@ export function createAsyncCapdFsHost(
       const local = localOf(prefix);
       if (local !== null) return localRun(() => local.host.mkdtemp(local.path));
       return gate.run(async () => {
-        const value = await (
-          await request("mkdtemp", { prefix }, { syscall: "mkdtemp", path: prefix })
-        ).json();
+        const value = (await request("mkdtemp", { prefix }, { syscall: "mkdtemp", path: prefix }))
+          .value;
         return textOf(value, "path");
       });
     },
@@ -1109,9 +1094,7 @@ export function createAsyncCapdFsHost(
       if (local !== null) return localRun(() => local.host.statfs(local.path));
       return gate.run(async () =>
         toStatFs(
-          (await (
-            await request("statfs", { path }, { syscall: "statfs", path })
-          ).json()) as RawStats,
+          (await request("statfs", { path }, { syscall: "statfs", path })).value as RawStats,
         ),
       );
     },

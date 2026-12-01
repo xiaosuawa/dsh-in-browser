@@ -546,46 +546,6 @@ function SettingsPane(props: SettingsProps): ReactNode {
             </div>
           ) : null}
 
-          {draft.networkMode === "wisp" ? (
-            <div className="dshweb-kit__field" data-dshweb-field="doh">
-              <span className="dshweb-kit__label">DNS over HTTPS</span>
-              <div className="dshweb-kit__actions">
-                <select
-                  className="dshweb-kit__select"
-                  style={{ maxWidth: 220 }}
-                  value={draft.dohMode}
-                  aria-label="DNS over HTTPS 模式"
-                  data-dshweb-input="doh"
-                  onChange={(event) => {
-                    update({ dohMode: event.target.value as Draft["dohMode"] });
-                  }}
-                >
-                  <option value="auto">自动（AliDNS）</option>
-                  <option value="off">关闭</option>
-                  <option value="custom">自定义</option>
-                </select>
-                {draft.dohMode === "custom" ? (
-                  <input
-                    className="dshweb-kit__input"
-                    style={{ flex: "1 1 220px", minWidth: 200 }}
-                    type="url"
-                    value={draft.dohCustom}
-                    placeholder="https://doh.example.com/dns-query"
-                    aria-label="DoH 地址"
-                    onChange={(event) => {
-                      update({ dohCustom: event.target.value });
-                    }}
-                  />
-                ) : null}
-              </div>
-              {issueOf("doh") === undefined ? null : (
-                <p className="dshweb-kit__error" role="alert">
-                  {issueOf("doh")}
-                </p>
-              )}
-            </div>
-          ) : null}
-
           <p className="dshweb-kit__hint">{networkHint}</p>
           {draft.networkMode === "wisp" ? (
             <div className="dshweb-kit__actions">

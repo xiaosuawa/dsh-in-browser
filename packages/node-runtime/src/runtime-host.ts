@@ -133,10 +133,9 @@ export interface RuntimeBootFrame {
   readonly capLaneBytes?: number;
   /** rustls wasm 字节（父侧页面资产；可选）。 */
   readonly tlsWasm?: SharedArrayBuffer;
-  /** 父侧 host 级外网配置（wisp servers + 可选 DoH）。 */
+  /** 父侧 host 级外网配置（wisp servers）。 */
   readonly network?: {
     readonly servers: readonly string[];
-    readonly doh?: string;
   };
   /**
    * 附加双向通道（name → 端口，transfer）：http/pty 这类帧通道。
@@ -680,7 +679,6 @@ export interface RuntimeChild {
 /** 宿主外网配置（随 boot 帧下发；host 级，所有子进程一致）。 */
 export interface RuntimeNetworkConfig {
   readonly servers: readonly string[];
-  readonly doh?: string;
 }
 
 export interface RuntimeHostOptions {
@@ -1514,10 +1512,9 @@ export interface RuntimeWireContext {
   /** `/opt/dsh` 只读树（worker_threads 虚拟模块建独立 loader 时要同一份索引）。 */
   readonly dshIndex: { readonly mountPath: string; readonly index: DshIndex };
   readonly features: RuntimeChildFeatures | undefined;
-  /** host 级外网配置（wisp servers + 可选 DoH）；缺省只装 guest 网络。 */
+  /** host 级外网配置（wisp servers）；缺省只装 guest 网络。 */
   readonly network?: {
     readonly servers: readonly string[];
-    readonly doh?: string;
   };
   /** 附加通道（boot 帧 transfer 进来的；name → 端口）。 */
   readonly channels: Readonly<Record<string, RuntimeMessagePort>>;
@@ -1874,7 +1871,7 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
   const scope = options.scope;
   let childRuntime: ChildRuntime | null = null;
   /** boot 帧带来的 host 级外网配置（wire 阶段装配 external transport）。 */
-  let childNetwork: { readonly servers: readonly string[]; readonly doh?: string } | undefined;
+  let childNetwork: { readonly servers: readonly string[] } | undefined;
   let phase: "boot" | "ready" | "started" | "exited" = "boot";
   let exitSent = false;
   /**

@@ -23,7 +23,6 @@
     "image:lower": "pnpm --filter @dshweb/image run lower",
     "image:index": "pnpm --filter @dshweb/image run index",
     "image:erofs": "pnpm --filter @dshweb/image run erofs",
-    "image:probe": "pnpm --filter @dshweb/image run probe:capability",
     "image:clean": "pnpm --filter @dshweb/image run clean",
     "wisp": "node packages/tools/src/wisp-server.mjs",
     "test:wisp": "node --test packages/tools/test/*.test.mjs",

@@ -242,6 +242,7 @@ export {
   type AsyncFsHost,
   type AsyncFsLocalRoute,
   type AsyncFsStatsSnapshot,
+  type CapabilityReply,
   type CapabilitySyncTransport,
   type FsLaneBenchFsModule,
   type FsLaneBenchOptions,

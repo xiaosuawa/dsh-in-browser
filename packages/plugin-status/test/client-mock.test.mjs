@@ -403,7 +403,6 @@ const STATUS = {
   network: {
     mode: "wisp",
     servers: ["wss://wisp.example.com/"],
-    doh: "auto",
     applied: true,
     source: "config",
   },
@@ -423,7 +422,7 @@ const STATUS = {
     dataDiskSizeMiB: 4096,
     cpus: 2,
     memoryMiB: 2048,
-    network: { mode: "wisp", servers: ["wss://wisp.example.com/"], doh: "auto" },
+    network: { mode: "wisp", servers: ["wss://wisp.example.com/"] },
   },
   restartRequired: [],
   page: { crossOriginIsolated: true, debug: true, serviceWorker: true },
@@ -453,7 +452,7 @@ const CONFIG_READ = {
     dataDiskSizeMiB: 4096,
     cpus: 2,
     memoryMiB: 2048,
-    network: { mode: "off", servers: [], doh: "auto" },
+    network: { mode: "off", servers: [] },
   },
   persisted: true,
   restartRequired: [],
@@ -644,7 +643,7 @@ test("设置：改 vCPU/服务器并保存，restartRequired 显示为重启提�
   assert.equal(call.payload.dataDiskSizeMiB, 4096);
   assert.equal(call.payload.network.mode, "wisp");
   assert.deepEqual([...call.payload.network.servers], ["wss://a.example/", "wss://b.example/"]);
-  assert.equal(call.payload.network.doh, "auto");
+  assert.equal("doh" in call.payload.network, false, "DoH 已删除，保存的 patch 里不应再出现");
 
   assert.match(handle.text(), /设置已保存/u);
   assert.match(handle.text(), /vCPU/u, "重启提示要列出键的中文名");
@@ -704,7 +703,7 @@ test("设置：客户端校验阻止保存（数据盘越界 / wisp 无服务器
 });
 
 test("设置：服务端 warnings 原样显示（非法值被忽略时用户必须看得到）", async () => {
-  const warning = 'network.doh 只能是 "auto"、"off" 或 http(s) 地址，收到 "ftp://x"，已忽略';
+  const warning = "network.routes 有 1 项 host/baseURL 非法，已忽略";
   const loaded = loadClient({
     controlHandler: async (op, payload) => {
       if (op === "config.set") {
@@ -899,8 +898,6 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
       dataDiskGiB: 4,
       networkMode: "wisp",
       wispText: "wss://wisp.example.com/",
-      dohMode: "auto",
-      dohCustom: "",
     },
   );
   const patch = internals.draftToPatch(draft);

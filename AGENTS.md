@@ -18,7 +18,7 @@
 
 ```text
 packages/
-  app/            浏览器壳：启动 UI、VM Worker、host-worker（Broker + RuntimeHost）、Service Worker、iframe
+  app/            浏览器壳：启动 UI、VM Worker、host-worker（RuntimeHost）、Service Worker、iframe
   runtime/        机器生命周期、数据盘租约、capability broker/client、vm-worker 入口
   node-runtime/   浏览器内 Node：vendored Node 24 lib + bindings 假面 + 模块加载器
   capd/           Rust guest 守护进程（aarch64-musl），fs 能力 + AF_VSOCK
@@ -47,20 +47,20 @@ packages/
 main.ts（页面主线程）
   ├─ installServiceWorker()
   ├─ claimDataDisk()            ← 单主标签 Web Lock；未获锁走 follower
-  ├─ vm-worker (Worker)         ← unkernel SMP VM；/opt/dsh 为 erofs 盘（wdc），拉起 capd
-  ├─ host-worker (Worker)       ← 唯一 host：Broker（SAB 帧转发）+ RuntimeHost + 线程/relay 服务
+  ├─ vm-worker (Worker)         ← unkernel SMP VM + capability Broker；/opt/dsh 为 erofs 盘（wdc），拉起 capd
+  ├─ host-worker (Worker)       ← 唯一 host：RuntimeHost + 线程/relay 服务（lane 端口中转给 VM）
   ├─ node-host-worker ×N        ← 单进程 NodeRuntime（DSH 主进程及 guest `node` 命令）
   │                               （线程为 node-thread-worker，由 host 侧 ThreadHost 创建）
   └─ iframe(/proxy/<port>)      ← 官方 DSH 前端（同源反向代理）
 ```
 
-| 环境             | 职责                                                                        | 关键约束                                                                                   |
-| ---------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| 页面主线程       | UI、VM 生命周期、数据盘租约、桥接与 iframe                                  | 禁止跑 unkernel（`Atomics.wait` 会冻死 UI）                                                |
-| VM Worker        | unkernel、`/opt/dsh` erofs 盘（HTTP Range 懒读）、vsock 代理、`exec`/`sync` | 无 9p、无宿主侧文件副本                                                                    |
-| host-worker      | Broker 循环、supervisor、唯一 `RuntimeHost`、线程服务、http/pty relay       | **严禁 `Atomics.wait`**（同线程转发，阻塞即全局死锁）；`/data`、`/tmp` 走 async capability |
-| node-host-worker | 单个 `NodeRuntime`（DSH 与 guest `node` 同参数同能力）                      | 同步 fs 与 pty open 阻塞仅限此线程                                                         |
-| iframe           | 官方前端（`/proxy/<port>/`）                                                | 静态资源走根路径/SW 缓存，`/api`、SSE、WS 走预览 relay                                     |
+| 环境             | 职责                                                                                 | 关键约束                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| 页面主线程       | UI、VM 生命周期、数据盘租约、桥接与 iframe                                           | 禁止跑 unkernel（`Atomics.wait` 会冻死 UI）                                                |
+| VM Worker        | capability Broker、`/opt/dsh` erofs 盘（HTTP Range 懒读）、vsock 代理、`exec`/`sync` | 内核在内层 Worker（盘/网只收 spec）；无 9p、无宿主侧文件副本                               |
+| host-worker      | supervisor、唯一 `RuntimeHost`、线程服务、http/pty relay                             | **严禁 `Atomics.wait`**（同线程转发，阻塞即全局死锁）；`/data`、`/tmp` 走 async capability |
+| node-host-worker | 单个 `NodeRuntime`（DSH 与 guest `node` 同参数同能力）                               | 同步 fs 与 pty open 阻塞仅限此线程                                                         |
+| iframe           | 官方前端（`/proxy/<port>/`）                                                         | 静态资源走根路径/SW 缓存，`/api`、SSE、WS 走预览 relay                                     |
 
 ### 请求路由
 
@@ -112,9 +112,9 @@ main.ts（页面主线程）
 
 ## 4. capability 协议（页面 / 子运行时 ↔ capd）
 
-- **通路**：子运行时 SAB 同步 lane（`Atomics.wait`，单次上限 `30 s`）→ Broker（`host-worker`，纯异步转发，**严禁 `Atomics.wait`**）→ VM Worker → `AF_VSOCK` → capd。页面仅使用异步 `cap-call`。
+- **通路**：子运行时 SAB 同步 lane（`Atomics.wait`，单次上限 `30 s`）→ Broker（VM Worker 内，直接处理能力帧，**严禁 `Atomics.wait`**）→ `AF_VSOCK` → capd。页面仅使用异步 `cap-call`。
 - **Lane 注册**：仅由宿主 `CapabilityBroker.registerLane(id, port)` / `detachLane(id)` 注册并随 boot 帧 transfer；无 `MAIN_CLIENT_ID` 或子运行时自注册接口。
-- **二进制帧**（`capability/wire.ts` / `capd/src/wire.rs`）：24 字节头（含 realm）+ 短 op 名（无前导 `/`）+ 标量 JSON meta + 二进制 body（大块数据与 `statv`/`readv` JSON 放 body）。
+- **二进制帧**（`capability/wire.ts` / `capd/src/wire.rs`）：24 字节头（magic/version 3/type/flags/id/`opcode u16`/reserved/realm/`paramLen`/`bodyLen`）+ 标量 params JSON + 二进制 body（大块数据与 `statv`/`readv` JSON 放 body）。op 是码位（表在 `capd/src/ops.rs`，TS 镜像在 `capability/ops.ts`，parity 测试比对）；**没有状态码与 content-type**：`FLAG_ERROR` 是唯一错误信号，`FLAG_JSON` 说明 body 是 JSON，错误体固定是 `{code,message,path?,syscall?}`。
 - **SAB 同步控制字**：word `0` state、`1` 请求帧字节数、`3` 响应帧字节数、`6` requestId；请求与响应帧均从偏移 `0` 连续存放。
 - **进程模型**：仅提供 `proc-spawn`（流式 `proc-poll`、同步短切片 `proc-wait`，无 `proc-run`），参数为 JSON（`{op, params, body}`，`args` 为数组、`env` 为对象）。
   - `proc-spawn/poll/wait/stdin/kill` 由 VM Worker（`runtime/src/guest-process.ts`）直接服务，不进 capd；宿主适配在 `node-runtime/src/process-vm.ts`。
@@ -168,7 +168,6 @@ main.ts（页面主线程）
 - `tls.connect` 在 TCP connect 时立即启动握手；`TLSSocket._write` 按 `16 KiB` 分片并排队握手前写入，在 `secureConnect` 前放行（rustls 单次写入上限 `64 KiB`）。
 - `tcp-wrap` 须原样上抛外网路由的 `TransportError` 供回退逻辑识别。
 - 无 wisp 时 `http.request`/`https.request` 走 `net/http-fetch.ts`（HTTP/1.1 子集、无 upgrade/WS/h2、受 CORS 限制、loopback 仍走 guest，失败码 `ERR_FETCH_FALLBACK`）；guest 侧走 unkernel `fetchRoutes`（`network.routes`，仅 HTTP:80，`vm-worker.ts` `wantsNetwork` 有 routes 即装网卡）。
-- DoH（`doh.ts`）必须显式注入宿主 `BROWSER_FETCH`（`node-host-worker.ts`），防止 `fetch → net → DoH → fetch` 递归。
 
 ### 装配与 DSH 集成
 
@@ -216,7 +215,6 @@ pnpm image:build   # 保留集合 → rolldown 依赖图 → 装配 dist/image�
 pnpm image:lower   # dist/image → .work/lowered（ESM 替换为 lowerModule() 输出）
 pnpm image:index   # .work/lowered → dist/dsh-index.json
 pnpm image:erofs   # .work/lowered → dist/dsh.erofs（mkfs.erofs -zzstd,15）
-pnpm image:probe   # 在 unkernel/node 验证 capd 与 fd/软链语义
 ```
 
 | 步骤     | 文件                | 职责                                                       |
@@ -236,7 +234,7 @@ pnpm image:probe   # 在 unkernel/node 验证 capd 与 fd/软链语义
 7. 索引格式唯一定义在 `node-runtime/src/dsh-index.ts`（`encodeDshIndex`/`parseDshIndex`）；`dsh-index.ts` 只存元数据，`dist/image` 即 `/opt/dsh` 全量内容；禁止手改产物、`dsh.erofs` 或索引。
 8. 降级在 `image:lower` 落盘，`image:index` 写 `lv = TRANSFORM_VERSION`；索引与 erofs 须读同一份降级树以保持 `size` 一致。
 
-**分片与 Range**：`worker:assets` 将大于 `25 MiB` 的资产（`alpine.erofs`、`dsh.erofs`）按 `8 MiB` 切为 `<base>.<hash>.part-NN.bin`，对外只暴露逻辑 URL `<base>.<hash>.erofs`。SW 的 `serveSplitAsset`（`app/sw.ts` + `runtime/src/range-parts.ts`）将 `Range: bytes=a-b` 映射到对应分片并返回 **`206` + `Content-Range: bytes a-b/total`**（unkernel `HttpBase.open` 强校验此头）；两者均依赖 SW 已控制页面。VM Worker 也走这条逻辑 URL：`HttpBase.open(…, { strict: true })` + `BaseDisk`（无 overlay，写落到 EROFS）按 `1 MiB` 块懒读，打开时就做一次 Range 探测，SW 没接手会在 `createKernel` 之前报错，而不是让内核只回 EIO。
+**分片与 Range**：`worker:assets` 将大于 `25 MiB` 的资产（`alpine.erofs`、`dsh.erofs`）按 `8 MiB` 切为 `<base>.<hash>.part-NN.bin`，对外只暴露逻辑 URL `<base>.<hash>.erofs`。SW 的 `serveSplitAsset`（`app/sw.ts` + `runtime/src/range-parts.ts`）将 `Range: bytes=a-b` 映射到对应分片并返回 **`206` + `Content-Range: bytes a-b/total`**（unkernel `HttpBase.open` 强校验此头）；两者均依赖 SW 已控制页面。VM Worker 以 spec `{ kind: "http", readOnly: true, chunkSize: 1 MiB }` 挂这块盘，unkernel 在内核 Worker 里用 `HttpBase.open(…, { strict: true })` + `BaseDisk`（无 overlay，写落到 EROFS）按 `1 MiB` 块懒读，打开时就做一次 Range 探测，SW 没接手会在 `createKernel` 之前报错，而不是让内核只回 EIO。
 
 **guest 发行版**：`dist/alpine.erofs` 由 `distro/build-alpine.sh`（pins 见 `distro/alpine-extra-apks.txt`）在 Linux/WSL2 ext4 上用 `git archive` 导出源码、于 `/tmp/dshweb-alpine-build` 构建。rootfs 自带 bash/bwrap、pnpm 10 与 npm（`build/{pnpm,npm}.ts` + `distro/stage-node-tools.mjs`）；改动 rootfs 后必须重建 `alpine.erofs`。
 

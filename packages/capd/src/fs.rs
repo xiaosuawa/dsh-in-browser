@@ -4,7 +4,8 @@
 //! `starts_with` 会允许 `<root>/link -> /etc` 这类逃逸。
 
 use crate::json;
-use crate::request::Request;
+use crate::ops::Op;
+use crate::request::{Params, Request};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -24,9 +25,21 @@ const MAX_RANGE_BYTES: usize = 8 * 1024 * 1024;
 /// `/readv` 一次最多请求的路径数（防止畸形请求把 JSON 头撑爆；模块预取远小于这个数）。
 const MAX_READV_PATHS: usize = 1024;
 
+/// 响应体语义（v3 帧只有 `FLAG_JSON` 一位：空体/二进制体都不置位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyKind {
+    /// 空体（`fd-close`/`mkdir`/`rm`…）。
+    Empty,
+    /// JSON（`stat`/`readdir`/`fd-open`…）。
+    Json,
+    /// 原始字节（`read`/`read-range`/`readv`/`fd-read`）。
+    Binary,
+}
+
+/// 一条响应。v3 没有状态码与 content-type：`error` 位是唯一的错误信号，
+/// `kind` 决定 `FLAG_JSON`，错误体固定是 `{code,message,path?,syscall?}` JSON。
 pub struct Reply {
-    pub status: u16,
-    pub content_type: &'static str,
+    pub kind: BodyKind,
     pub body: Vec<u8>,
     /// 能力错误：响应帧带 error 位，体是 `{code,message,path?,syscall?}`。
     pub error: bool,
@@ -35,42 +48,30 @@ pub struct Reply {
 impl Reply {
     // 同 crate 的 `tcp` 模块复用这几个构造器：TCP 桥的端点必须与文件能力返回同一套
     // 错误形状（`{code,message}`），否则客户端要写第二套解析。
-    pub(crate) fn json(status: u16, body: String) -> Self {
+    pub(crate) fn json(body: String) -> Self {
         Self {
-            status,
-            content_type: "application/json",
+            kind: BodyKind::Json,
             body: body.into_bytes(),
             error: false,
         }
     }
     pub(crate) fn empty() -> Self {
         Self {
-            status: 204,
-            content_type: "text/plain",
+            kind: BodyKind::Empty,
             body: Vec::new(),
             error: false,
         }
     }
-    fn bytes(body: Vec<u8>) -> Self {
+    pub(crate) fn bytes(body: Vec<u8>) -> Self {
         Self {
-            status: 200,
-            content_type: "application/octet-stream",
+            kind: BodyKind::Binary,
             body,
-            error: false,
-        }
-    }
-    fn text(body: &str) -> Self {
-        Self {
-            status: 200,
-            content_type: "text/plain; charset=utf-8",
-            body: body.as_bytes().to_vec(),
             error: false,
         }
     }
     pub(crate) fn error(error: CapError) -> Self {
         Self {
-            status: error.status,
-            content_type: "application/json",
+            kind: BodyKind::Json,
             body: error.to_json().into_bytes(),
             error: true,
         }
@@ -79,7 +80,6 @@ impl Reply {
 
 #[derive(Debug)]
 pub struct CapError {
-    pub status: u16,
     pub code: String,
     pub message: String,
     pub path: Option<String>,
@@ -89,7 +89,6 @@ pub struct CapError {
 impl CapError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
-            status: 500,
             code: code.to_string(),
             message: message.into(),
             path: None,
@@ -174,7 +173,11 @@ impl RealmFds {
     /// 取（必要时创建）某个 realm 的 fd 表。
     pub fn of(&self, realm: u32) -> Arc<FdTable> {
         let mut realms = self.realms.lock().expect("realm fd tables");
-        Arc::clone(realms.entry(realm).or_insert_with(|| Arc::new(FdTable::new())))
+        Arc::clone(
+            realms
+                .entry(realm)
+                .or_insert_with(|| Arc::new(FdTable::new())),
+        )
     }
 }
 
@@ -377,34 +380,8 @@ fn push_json_str(out: &mut String, value: &str) {
     out.push('"');
 }
 
-fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .query
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.as_str())
-}
-
-fn required_param<'a>(request: &'a Request, name: &str) -> Result<&'a str, CapError> {
-    param(request, name)
-        .ok_or_else(|| CapError::new("EINVAL", format!("missing query parameter: {name}")))
-}
-
-fn flag(request: &Request, name: &str) -> bool {
-    matches!(param(request, name), Some("1") | Some("true"))
-}
-
-fn number(request: &Request, name: &str, default: i64) -> Result<i64, CapError> {
-    match param(request, name) {
-        None => Ok(default),
-        Some(value) => value
-            .parse::<i64>()
-            .map_err(|_| CapError::new("EINVAL", format!("{name} must be an integer: {value}"))),
-    }
-}
-
-fn parse_mode(request: &Request, default: u32) -> u32 {
-    match param(request, "mode") {
+fn parse_mode(params: &Params<'_>, default: u32) -> u32 {
+    match params.get("mode") {
         None => default,
         Some(value) => {
             let trimmed = value.trim();
@@ -418,29 +395,32 @@ fn parse_mode(request: &Request, default: u32) -> u32 {
 }
 
 /// 一条请求 → 一个响应。
-pub fn handle(workspace: &Workspace, fds: &FdTable, request: &Request) -> Reply {
+pub fn handle(workspace: &Workspace, fds: &FdTable, request: &Request<'_>) -> Reply {
     match dispatch(workspace, fds, request) {
         Ok(reply) => reply,
         Err(error) => Reply::error(error),
     }
 }
 
-fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<Reply, CapError> {
-    let path = request.path.as_str();
-    match path {
-        "/ping" => Ok(Reply::text("pong")),
+fn dispatch(
+    workspace: &Workspace,
+    fds: &FdTable,
+    request: &Request<'_>,
+) -> Result<Reply, CapError> {
+    match request.op {
+        Op::Ping => Ok(Reply::json(String::from("{\"ok\":true}"))),
 
-        "/read" => {
-            let raw = required_param(request, "path")?;
+        Op::Read => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
             let bytes = fs::read(&target).map_err(|error| CapError::from(error).with_path(raw))?;
             Ok(Reply::bytes(bytes))
         }
 
-        "/read-range" => {
-            let raw = required_param(request, "path")?;
-            let offset = number(request, "offset", 0)?;
-            let requested = number(request, "length", MAX_RANGE_BYTES as i64)?;
+        Op::ReadRange => {
+            let raw = request.params.required_query("path")?;
+            let offset = request.params.number("offset", 0)?;
+            let requested = request.params.number("length", MAX_RANGE_BYTES as i64)?;
             if offset < 0 {
                 return Err(CapError::new(
                     "EINVAL",
@@ -472,10 +452,10 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
         }
 
         // 批量读（模块预取）：一次请求读多个文件，响应是紧凑二进制（契约见 `readv` 文档）。
-        "/readv" => readv(workspace, request),
+        Op::Readv => readv(workspace, request),
 
-        "/write" => {
-            let raw = required_param(request, "path")?;
+        Op::Write => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|error| CapError::from(error).with_path(raw))?;
@@ -485,9 +465,9 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/write-range" => {
-            let raw = required_param(request, "path")?;
-            let offset = number(request, "offset", 0)?;
+        Op::WriteRange => {
+            let raw = request.params.required_query("path")?;
+            let offset = request.params.number("offset", 0)?;
             if offset < 0 {
                 return Err(CapError::new(
                     "EINVAL",
@@ -506,7 +486,7 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|error| CapError::from(error).with_path(raw))?;
             }
-            let create = flag(request, "create");
+            let create = request.params.flag("create");
             let mut options = OpenOptions::new();
             options.write(true).read(true);
             if create {
@@ -520,11 +500,11 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             let written = file
                 .write(&request.body)
                 .map_err(|error| CapError::from(error).with_path(raw))?;
-            Ok(Reply::json(200, format!("{{\"bytesWritten\":{written}}}")))
+            Ok(Reply::json(format!("{{\"bytesWritten\":{written}}}")))
         }
 
-        "/append" => {
-            let raw = required_param(request, "path")?;
+        Op::Append => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|error| CapError::from(error).with_path(raw))?;
@@ -539,9 +519,9 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/stat" | "/lstat" => {
-            let raw = required_param(request, "path")?;
-            let follow = path == "/stat";
+        Op::Stat | Op::Lstat => {
+            let raw = request.params.required_query("path")?;
+            let follow = request.op == Op::Stat;
             let (target, _) = workspace.guest_path(raw, follow)?;
             let meta = if follow {
                 fs::metadata(&target)
@@ -549,15 +529,15 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
                 fs::symlink_metadata(&target)
             }
             .map_err(|error| CapError::from(error).with_path(raw))?;
-            Ok(Reply::json(200, stat_json(&meta)))
+            Ok(Reply::json(stat_json(&meta)))
         }
 
         // 批量 stat：模块加载器一次要问几十上百个路径，逐次往返的 vsock 成本远大于
         // 一次解析带来的开销。请求体形状见 `statv`，单条失败只进 `error`，不整单失败。
-        "/statv" => statv(workspace, request),
+        Op::Statv => statv(workspace, request),
 
-        "/readdir" => {
-            let raw = required_param(request, "path")?;
+        Op::Readdir => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
             let entries =
                 fs::read_dir(&target).map_err(|error| CapError::from(error).with_path(raw))?;
@@ -582,14 +562,14 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
                 ));
             }
             out.push(']');
-            Ok(Reply::json(200, out))
+            Ok(Reply::json(out))
         }
 
-        "/mkdir" => {
-            let raw = required_param(request, "path")?;
+        Op::Mkdir => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
-            let recursive = flag(request, "recursive");
-            let mode = parse_mode(request, 0o755);
+            let recursive = request.params.flag("recursive");
+            let mode = parse_mode(&request.params, 0o755);
             if recursive {
                 fs::create_dir_all(&target)
                     .map_err(|error| CapError::from(error).with_path(raw))?;
@@ -604,11 +584,11 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/rm" => {
-            let raw = required_param(request, "path")?;
+        Op::Rm => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, false)?;
-            let recursive = flag(request, "recursive");
-            let force = flag(request, "force");
+            let recursive = request.params.flag("recursive");
+            let force = request.params.flag("force");
             let result = if recursive {
                 fs::remove_dir_all(&target)
             } else {
@@ -623,9 +603,9 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             }
         }
 
-        "/rename" => {
-            let from = required_param(request, "from")?;
-            let to = required_param(request, "to")?;
+        Op::Rename => {
+            let from = request.params.required_query("from")?;
+            let to = request.params.required_query("to")?;
             let (from_path, _) = workspace.guest_path(from, false)?;
             let (to_path, _) = workspace.guest_path(to, false)?;
             fs::rename(&from_path, &to_path)
@@ -633,9 +613,9 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/link" => {
-            let existing = required_param(request, "existing")?;
-            let next = required_param(request, "next")?;
+        Op::Link => {
+            let existing = request.params.required_query("existing")?;
+            let next = request.params.required_query("next")?;
             let (existing_path, _) = workspace.guest_path(existing, false)?;
             let (next_path, _) = workspace.guest_path(next, false)?;
             fs::hard_link(&existing_path, &next_path)
@@ -643,10 +623,10 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/chmod" => {
-            let raw = required_param(request, "path")?;
+        Op::Chmod => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
-            let mode = parse_mode(request, 0o644);
+            let mode = parse_mode(&request.params, 0o644);
             #[cfg(unix)]
             {
                 let permissions = fs::Permissions::from_mode(mode);
@@ -661,10 +641,10 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             }
         }
 
-        "/truncate" => {
-            let raw = required_param(request, "path")?;
+        Op::Truncate => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
-            let length = number(request, "length", 0)?.max(0) as u64;
+            let length = request.params.number("length", 0)?.max(0) as u64;
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -675,20 +655,20 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/realpath" => {
-            let raw = required_param(request, "path")?;
+        Op::Realpath => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
             let real =
                 fs::canonicalize(&target).map_err(|error| CapError::from(error).with_path(raw))?;
-            Ok(Reply::json(
-                200,
-                format!("{{\"path\":{}}}", json_string(&real.to_string_lossy())),
-            ))
+            Ok(Reply::json(format!(
+                "{{\"path\":{}}}",
+                json_string(&real.to_string_lossy())
+            )))
         }
 
-        "/access" => {
-            let raw = required_param(request, "path")?;
-            let mode = parse_mode(request, 0);
+        Op::Access => {
+            let raw = request.params.required_query("path")?;
+            let mode = parse_mode(&request.params, 0);
             let (target, _) = workspace.guest_path(raw, true)?;
             // Node 的 `fs.accessSync(p, X_OK)` 语义是"能否访问"，不是"是否存在"；
             // auto 目录选择器靠它找 zenity/kdialog，忽略 mode 会把无 GUI 误判成有 GUI。
@@ -696,9 +676,9 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/symlink" => {
-            let raw = required_param(request, "path")?;
-            let target = required_param(request, "target")?;
+        Op::Symlink => {
+            let raw = request.params.required_query("path")?;
+            let target = request.params.required_query("target")?;
             let (path, _) = workspace.guest_path(raw, false)?;
             #[cfg(unix)]
             {
@@ -713,21 +693,21 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             }
         }
 
-        "/readlink" => {
-            let raw = required_param(request, "path")?;
+        Op::Readlink => {
+            let raw = request.params.required_query("path")?;
             let (path, _) = workspace.guest_path(raw, false)?;
             let target =
                 fs::read_link(&path).map_err(|error| CapError::from(error).with_path(raw))?;
-            Ok(Reply::json(
-                200,
-                format!("{{\"target\":{}}}", json_string(&target.to_string_lossy())),
-            ))
+            Ok(Reply::json(format!(
+                "{{\"target\":{}}}",
+                json_string(&target.to_string_lossy())
+            )))
         }
 
-        "/chown" => {
-            let raw = required_param(request, "path")?;
-            let uid = number(request, "uid", 0)? as u32;
-            let gid = number(request, "gid", 0)? as u32;
+        Op::Chown => {
+            let raw = request.params.required_query("path")?;
+            let uid = request.params.number("uid", 0)? as u32;
+            let gid = request.params.number("gid", 0)? as u32;
             let (path, _) = workspace.guest_path(raw, true)?;
             #[cfg(unix)]
             {
@@ -742,10 +722,10 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             }
         }
 
-        "/utimes" => {
-            let raw = required_param(request, "path")?;
-            let atime = number(request, "atime", 0)?;
-            let mtime = number(request, "mtime", 0)?;
+        Op::Utimes => {
+            let raw = request.params.required_query("path")?;
+            let atime = request.params.number("atime", 0)?;
+            let mtime = request.params.number("mtime", 0)?;
             let (path, _) = workspace.guest_path(raw, true)?;
             let times = fs::FileTimes::new()
                 .set_accessed(UNIX_EPOCH + std::time::Duration::from_secs_f64(atime.max(0) as f64))
@@ -759,8 +739,8 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/mkdtemp" => {
-            let prefix = required_param(request, "prefix")?;
+        Op::Mkdtemp => {
+            let prefix = request.params.required_query("prefix")?;
             static COUNTER: AtomicU32 = AtomicU32::new(0);
             for _ in 0..32 {
                 let suffix = format!(
@@ -777,10 +757,10 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
                 #[cfg(unix)]
                 builder.mode(0o700);
                 if builder.create(&path).is_ok() {
-                    return Ok(Reply::json(
-                        200,
-                        format!("{{\"path\":{}}}", json_string(&candidate)),
-                    ));
+                    return Ok(Reply::json(format!(
+                        "{{\"path\":{}}}",
+                        json_string(&candidate)
+                    )));
                 }
             }
             Err(CapError::new(
@@ -789,9 +769,9 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             ))
         }
 
-        "/copy-file" => {
-            let from = required_param(request, "from")?;
-            let to = required_param(request, "to")?;
+        Op::CopyFile => {
+            let from = request.params.required_query("from")?;
+            let to = request.params.required_query("to")?;
             let (from_path, _) = workspace.guest_path(from, true)?;
             let (to_path, _) = workspace.guest_path(to, true)?;
             fs::copy(&from_path, &to_path)
@@ -799,8 +779,8 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             Ok(Reply::empty())
         }
 
-        "/statfs" => {
-            let raw = required_param(request, "path")?;
+        Op::Statfs => {
+            let raw = request.params.required_query("path")?;
             let (path, _) = workspace.guest_path(raw, true)?;
             #[cfg(unix)]
             {
@@ -816,20 +796,20 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
                     "{{\"type\":0,\"bsize\":{},\"blocks\":{},\"bfree\":{},\"bavail\":{},\"files\":{},\"ffree\":{}}}",
                     buffer.f_bsize, buffer.f_blocks, buffer.f_bfree, buffer.f_bavail, buffer.f_files, buffer.f_ffree
                 );
-                Ok(Reply::json(200, value))
+                Ok(Reply::json(value))
             }
             #[cfg(not(unix))]
             {
                 let _ = path;
-                Ok(Reply::json(200, "{\"type\":0,\"bsize\":4096,\"blocks\":0,\"bfree\":0,\"bavail\":0,\"files\":0,\"ffree\":0}".to_string()))
+                Ok(Reply::json("{\"type\":0,\"bsize\":4096,\"blocks\":0,\"bfree\":0,\"bavail\":0,\"files\":0,\"ffree\":0}".to_string()))
             }
         }
         #[cfg(unix)]
-        "/fd-chown" => {
+        Op::FdChown => {
             use std::os::unix::io::AsRawFd;
-            let fd = number(request, "fd", -1)?;
-            let uid = number(request, "uid", 0)? as libc::uid_t;
-            let gid = number(request, "gid", 0)? as libc::gid_t;
+            let fd = request.params.number("fd", -1)?;
+            let uid = request.params.number("uid", 0)? as libc::uid_t;
+            let gid = request.params.number("gid", 0)? as libc::gid_t;
             let result = fds.with(fd.max(0) as u32, |file| {
                 let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
                 if rc != 0 {
@@ -846,10 +826,10 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
         }
 
         #[cfg(unix)]
-        "/fd-futimes" => {
-            let fd = number(request, "fd", -1)?;
-            let atime = number(request, "atime", 0)?;
-            let mtime = number(request, "mtime", 0)?;
+        Op::FdFutimes => {
+            let fd = request.params.number("fd", -1)?;
+            let atime = request.params.number("atime", 0)?;
+            let mtime = request.params.number("mtime", 0)?;
             let times = fs::FileTimes::new()
                 .set_accessed(UNIX_EPOCH + std::time::Duration::from_secs_f64(atime.max(0) as f64))
                 .set_modified(UNIX_EPOCH + std::time::Duration::from_secs_f64(mtime.max(0) as f64));
@@ -861,11 +841,11 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             }
         }
         #[cfg(unix)]
-        "/fd-open" => {
-            let raw = required_param(request, "path")?;
+        Op::FdOpen => {
+            let raw = request.params.required_query("path")?;
             let (target, _) = workspace.guest_path(raw, true)?;
-            let flags = number(request, "flags", 0)? as i32;
-            let mode = parse_mode(request, 0o666);
+            let flags = request.params.number("flags", 0)? as i32;
+            let mode = parse_mode(&request.params, 0o666);
             let mut options = OpenOptions::new();
             let access = flags & 3;
             // access == 3 不是合法的 O_ACCMODE，但按"读写"处理更宽容（客户端可能拼错常量）。
@@ -888,12 +868,12 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             let file = options
                 .open(&target)
                 .map_err(|error| CapError::from(error).with_path(raw))?;
-            Ok(Reply::json(200, format!("{{\"fd\":{}}}", fds.insert(file))))
+            Ok(Reply::json(format!("{{\"fd\":{}}}", fds.insert(file))))
         }
 
         #[cfg(unix)]
-        "/fd-close" => {
-            let fd = number(request, "fd", -1)?;
+        Op::FdClose => {
+            let fd = request.params.number("fd", -1)?;
             if fd >= 0 {
                 fds.take(fd as u32);
             }
@@ -901,14 +881,16 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
         }
 
         #[cfg(unix)]
-        "/fd-read" => {
-            let fd = number(request, "fd", -1)?;
+        Op::FdRead => {
+            let fd = request.params.number("fd", -1)?;
             if fd < 0 {
                 return Err(CapError::new("EBADF", "fd is required"));
             }
-            let length =
-                number(request, "length", 65536)?.clamp(0, MAX_RANGE_BYTES as i64) as usize;
-            let position = number(request, "position", -1)?;
+            let length = request
+                .params
+                .number("length", 65536)?
+                .clamp(0, MAX_RANGE_BYTES as i64) as usize;
+            let position = request.params.number("position", -1)?;
             let result = fds.with(fd as u32, |file| {
                 let mut buffer = vec![0u8; length];
                 let read = if position < 0 {
@@ -929,12 +911,12 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
         }
 
         #[cfg(unix)]
-        "/fd-write" => {
-            let fd = number(request, "fd", -1)?;
+        Op::FdWrite => {
+            let fd = request.params.number("fd", -1)?;
             if fd < 0 {
                 return Err(CapError::new("EBADF", "fd is required"));
             }
-            let position = number(request, "position", -1)?;
+            let position = request.params.number("position", -1)?;
             let result = fds.with(fd as u32, |file| {
                 if position < 0 {
                     file.write(&request.body)
@@ -945,15 +927,13 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             match result {
                 None => Err(CapError::new("EBADF", "unknown fd")),
                 Some(Err(error)) => Err(CapError::from(error)),
-                Some(Ok(written)) => {
-                    Ok(Reply::json(200, format!("{{\"bytesWritten\":{written}}}")))
-                }
+                Some(Ok(written)) => Ok(Reply::json(format!("{{\"bytesWritten\":{written}}}"))),
             }
         }
 
         #[cfg(unix)]
-        "/fd-fstat" => {
-            let fd = number(request, "fd", -1)?;
+        Op::FdFstat => {
+            let fd = request.params.number("fd", -1)?;
             let meta = if fd < 0 {
                 return Err(CapError::new("EBADF", "fd is required"));
             } else {
@@ -961,13 +941,13 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
                     .ok_or_else(|| CapError::new("EBADF", "unknown fd"))?
                     .map_err(CapError::from)?
             };
-            Ok(Reply::json(200, stat_json(&meta)))
+            Ok(Reply::json(stat_json(&meta)))
         }
 
         #[cfg(unix)]
-        "/fd-truncate" => {
-            let fd = number(request, "fd", -1)?;
-            let length = number(request, "length", 0)?.max(0) as u64;
+        Op::FdTruncate => {
+            let fd = request.params.number("fd", -1)?;
+            let length = request.params.number("length", 0)?.max(0) as u64;
             let result = fds.with(fd as u32, |file| file.set_len(length));
             match result {
                 None => Err(CapError::new("EBADF", "unknown fd")),
@@ -977,9 +957,9 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
         }
 
         #[cfg(unix)]
-        "/fd-chmod" => {
-            let fd = number(request, "fd", -1)?;
-            let mode = parse_mode(request, 0o644);
+        Op::FdChmod => {
+            let fd = request.params.number("fd", -1)?;
+            let mode = parse_mode(&request.params, 0o644);
             #[cfg(unix)]
             {
                 let result = fds.with(fd as u32, |file| {
@@ -1000,8 +980,8 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
         }
 
         #[cfg(unix)]
-        "/fd-sync" => {
-            let fd = number(request, "fd", -1)?;
+        Op::FdSync => {
+            let fd = request.params.number("fd", -1)?;
             let result = fds.with(fd as u32, |file| file.sync_all());
             match result {
                 None => Err(CapError::new("EBADF", "unknown fd")),
@@ -1011,8 +991,8 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
         }
 
         #[cfg(unix)]
-        "/fd-datasync" => {
-            let fd = number(request, "fd", -1)?;
+        Op::FdDatasync => {
+            let fd = request.params.number("fd", -1)?;
             let result = fds.with(fd as u32, |file| file.sync_data());
             match result {
                 None => Err(CapError::new("EBADF", "unknown fd")),
@@ -1021,10 +1001,10 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             }
         }
         #[cfg(unix)]
-        "/fd-flock" => {
+        Op::FdFlock => {
             use std::os::unix::io::AsRawFd;
-            let fd = number(request, "fd", -1)?;
-            let op = number(request, "op", 0)? as i32;
+            let fd = request.params.number("fd", -1)?;
+            let op = request.params.number("op", 0)? as i32;
             let result = fds.with(fd.max(0) as u32, |file| {
                 let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
                 if rc != 0 {
@@ -1040,25 +1020,23 @@ fn dispatch(workspace: &Workspace, fds: &FdTable, request: &Request) -> Result<R
             }
         }
         #[cfg(not(unix))]
-        "/fd-flock" => Err(CapError::new("ENOSYS", "flock is only available on unix")),
+        Op::FdFlock => Err(CapError::new("ENOSYS", "flock is only available on unix")),
 
         // 进程能力：终端 inspector / process.kill / Ctrl-C 用。直接读 guest 的 procfs、
         // 直接发信号，不经过 workspace 的路径校验（它们操作的本来就不是文件路径）；
         // `proc-dump` 的 stats 档与 `proc-detail` 只依赖文件读取，宿主上也能跑（便于单测）。
-        "/proc-dump" => proc_dump(workspace, request),
-        "/proc-detail" => proc_detail(workspace, request),
+        Op::ProcDump => proc_dump(workspace, request),
+        Op::ProcDetail => proc_detail(workspace, request),
 
         #[cfg(unix)]
-        "/kill" => kill_request(request),
+        Op::Kill => kill_request(request),
         #[cfg(not(unix))]
-        "/kill" => Err(CapError::new("ENOSYS", "kill is only available on unix")),
+        Op::Kill => Err(CapError::new("ENOSYS", "kill is only available on unix")),
 
-        _ => Ok(Reply {
-            status: 404,
-            content_type: "text/plain; charset=utf-8",
-            body: b"not found".to_vec(),
-            error: false,
-        }),
+        _ => Err(CapError::new(
+            "EINVAL",
+            format!("unknown capability op: {}", request.op.name()),
+        )),
     }
 }
 
@@ -1316,7 +1294,7 @@ fn open_generic(workspace: &Workspace, raw: &str) -> Result<File, u8> {
 /// 5 EISDIR、7 EINVAL、8 ELOOP、10 EPERM、16 EFBIG（单文件 >8 MiB）、
 /// 17 ENOBUFS（累计 payload 将 >8 MiB，同步通道窗口）—— 16/17 应回退 `read-range`。
 /// 请求体非法（坏 JSON / 缺 paths / 非字符串 / 空数组 / >1024 项）→ 整单 EINVAL。
-fn readv(workspace: &Workspace, request: &Request) -> Result<Reply, CapError> {
+fn readv(workspace: &Workspace, request: &Request<'_>) -> Result<Reply, CapError> {
     let body = json::parse(&request.body).map_err(|error| {
         CapError::new(
             "EINVAL",
@@ -1439,7 +1417,7 @@ fn is_symlink_loop(error: &std::io::Error) -> bool {
 /// 请求体：`{"paths":["/a","/b"],"follow":true}`；响应：
 /// `{"items":[{"path":"/a","stat":{...}|null,"error":"ENOENT"|null}, ...]}`。
 /// 顺序与请求一致，单条失败只填 `error`（capd 侧读不到一个路径不该让整批失败）。
-fn statv(workspace: &Workspace, request: &Request) -> Result<Reply, CapError> {
+fn statv(workspace: &Workspace, request: &Request<'_>) -> Result<Reply, CapError> {
     let body = json::parse(&request.body).map_err(|error| {
         CapError::new(
             "EINVAL",
@@ -1497,7 +1475,7 @@ fn statv(workspace: &Workspace, request: &Request) -> Result<Reply, CapError> {
         out.push('}');
     }
     out.push_str("]}");
-    Ok(Reply::json(200, out))
+    Ok(Reply::json(out))
 }
 
 /// Linux 标准信号编号（0 是 `kill(2)` 的 liveness check，不投递信号）。
@@ -1568,8 +1546,8 @@ fn parse_signal(raw: &str) -> Result<i32, CapError> {
 /// 返回 `{"ok":true}`、不存在返回 `ESRCH`（僵尸进程按 `kill(2)` 语义仍算存在）。
 /// 成功返回 `{"ok":true}`；失败返回真实 errno（ESRCH / EPERM / EINVAL）。
 #[cfg(unix)]
-fn kill_request(request: &Request) -> Result<Reply, CapError> {
-    let raw_pid = required_param(request, "pid")?;
+fn kill_request(request: &Request<'_>) -> Result<Reply, CapError> {
+    let raw_pid = request.params.required_query("pid")?;
     let pid = raw_pid
         .parse::<i64>()
         .map_err(|_| CapError::new("EINVAL", format!("kill pid must be an integer: {raw_pid}")))?;
@@ -1583,12 +1561,12 @@ fn kill_request(request: &Request) -> Result<Reply, CapError> {
     }
     let pid = i32::try_from(pid)
         .map_err(|_| CapError::new("EINVAL", format!("kill pid out of range: {raw_pid}")))?;
-    let signal = parse_signal(param(request, "signal").unwrap_or("SIGTERM"))?;
+    let signal = parse_signal(request.params.get("signal").unwrap_or("SIGTERM"))?;
     let rc = unsafe { libc::kill(pid, signal) };
     if rc != 0 {
         return Err(CapError::from(std::io::Error::last_os_error()));
     }
-    Ok(Reply::json(200, String::from("{\"ok\":true}")))
+    Ok(Reply::json(String::from("{\"ok\":true}")))
 }
 
 /// `/proc-dump?level=stats|full`：进程表快照（终端 inspector 用）。
@@ -1602,15 +1580,15 @@ fn kill_request(request: &Request) -> Result<Reply, CapError> {
 ///
 /// 少数进程的 fd0/线程信息走 `proc-detail?pids=...`，不要为了两个终端进程全量扫。
 /// 单个文件读不到（进程刚退出、权限不足）stats 档跳过、full 档给 `null`，绝不整单失败。
-fn proc_dump(workspace: &Workspace, request: &Request) -> Result<Reply, CapError> {
-    let level = param(request, "level").unwrap_or("stats");
+fn proc_dump(workspace: &Workspace, request: &Request<'_>) -> Result<Reply, CapError> {
+    let level = request.params.get("level").unwrap_or("stats");
     let proc_root = workspace.root().join("proc");
     let pids = proc_pids(&proc_root)?;
     match level {
-        "stats" => Ok(Reply::json(200, proc_stats_json(&proc_root, &pids))),
+        "stats" => Ok(Reply::json(proc_stats_json(&proc_root, &pids))),
         "full" => {
             #[cfg(unix)]
-            return Ok(Reply::json(200, proc_full_json(&proc_root, &pids)));
+            return Ok(Reply::json(proc_full_json(&proc_root, &pids)));
             #[cfg(not(unix))]
             return Err(CapError::new(
                 "ENOSYS",
@@ -1759,8 +1737,8 @@ fn proc_full_json(proc_root: &Path, pids: &[i32]) -> String {
 /// `/proc-detail?pids=101,102,...`（逗号分隔，最多 64 个）：只读指定进程的 fd0 与线程。
 ///
 /// 第一屏/轮询用 `level=stats`；用户真正看某个终端 pane 时才查这几项，避免全量扫。
-fn proc_detail(workspace: &Workspace, request: &Request) -> Result<Reply, CapError> {
-    let raw = required_param(request, "pids")?;
+fn proc_detail(workspace: &Workspace, request: &Request<'_>) -> Result<Reply, CapError> {
+    let raw = request.params.required_query("pids")?;
     let mut pids: Vec<i32> = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
@@ -1822,7 +1800,7 @@ fn proc_detail(workspace: &Workspace, request: &Request) -> Result<Reply, CapErr
         out.push_str("}}");
     }
     out.push_str("}}");
-    Ok(Reply::json(200, out))
+    Ok(Reply::json(out))
 }
 
 /// 写 `threads` 映射：tid → 原样 `syscall` 文本（读不到给 `null`），按 tid 升序。
@@ -1961,21 +1939,57 @@ mod tests {
         (workspace, dir)
     }
 
-    fn make_request(method: &str, path: &str, body: &[u8]) -> Request {
-        Request {
-            method: method.to_string(),
-            path: path.to_string(),
-            query: Vec::new(),
-            body: body.to_vec(),
-            keep_alive: true,
+    /// 一条请求的测试夹具：params JSON 与 body 都是拥有的，`request()` 借用它们。
+    struct Fixture {
+        op: Op,
+        params: String,
+        body: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn request(&self) -> Request<'_> {
+            Request {
+                op: self.op,
+                params: Params::new(self.params.as_bytes()).expect("test params must be valid"),
+                body: &self.body,
+            }
         }
     }
 
-    fn with_query(mut request: Request, pairs: &[(&str, &str)]) -> Request {
-        for (key, value) in pairs {
-            request.query.push((key.to_string(), value.to_string()));
+    fn make_request(op: Op, pairs: &[(&str, &str)], body: &[u8]) -> Fixture {
+        let mut params = String::from("{");
+        for (index, (key, value)) in pairs.iter().enumerate() {
+            if index > 0 {
+                params.push(',');
+            }
+            params.push_str(&json_string(key));
+            params.push(':');
+            params.push_str(&json_string(value));
         }
-        request
+        params.push('}');
+        Fixture {
+            op,
+            params,
+            body: body.to_vec(),
+        }
+    }
+
+    /// 成功响应：v3 只有 error 位，错误体是 `{code,…}` JSON。
+    fn assert_ok(reply: &Reply) {
+        assert!(
+            !reply.error,
+            "expected a successful reply, got {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+
+    /// 错误响应：错误体必须是带 `code` 的 JSON。
+    fn assert_failed(reply: &Reply) {
+        assert!(
+            reply.error,
+            "expected an error reply, got {}",
+            String::from_utf8_lossy(&reply.body)
+        );
     }
 
     /// 解析 `/readv` 的 v1 二进制响应：返回 ([(length, code)], payload)。
@@ -2017,8 +2031,12 @@ mod tests {
         fs::write(dir.join("a.txt"), b"hello").unwrap();
         let fds = FdTable::new();
         let body = br#"{"paths":["a.txt","missing.txt","a.txt"],"follow":true}"#;
-        let reply = handle(&workspace, &fds, &make_request("POST", "/statv", body));
-        assert_eq!(reply.status, 200);
+        let reply = handle(
+            &workspace,
+            &fds,
+            &make_request(Op::Statv, &[], body).request(),
+        );
+        assert_ok(&reply);
         let value = crate::json::parse(&reply.body).unwrap();
         let items = value.get("items").unwrap().as_array().unwrap();
         assert_eq!(items.len(), 3);
@@ -2049,13 +2067,12 @@ mod tests {
             br#"{"paths":["a"],"follow":"yes"}"#,
         ];
         for body in bodies {
-            let reply = handle(&workspace, &fds, &make_request("POST", "/statv", body));
-            assert_ne!(
-                reply.status,
-                200,
-                "request body {:?} should be rejected",
-                String::from_utf8_lossy(body)
+            let reply = handle(
+                &workspace,
+                &fds,
+                &make_request(Op::Statv, &[], body).request(),
             );
+            assert_failed(&reply);
             let value = crate::json::parse(&reply.body).unwrap();
             assert_eq!(value.get("code").unwrap().as_str(), Some("EINVAL"));
         }
@@ -2067,10 +2084,9 @@ mod tests {
         let (workspace, dir) = temp_workspace("stat-fields");
         fs::write(dir.join("f"), b"x").unwrap();
         let fds = FdTable::new();
-        let mut request = make_request("GET", "/stat", &[]);
-        request.query.push(("path".to_string(), "f".to_string()));
-        let reply = handle(&workspace, &fds, &request);
-        assert_eq!(reply.status, 200);
+        let fixture = make_request(Op::Stat, &[("path", "f")], b"");
+        let reply = handle(&workspace, &fds, &fixture.request());
+        assert_ok(&reply);
         let value = crate::json::parse(&reply.body).unwrap();
         for field in [
             "dev", "rdev", "uid", "gid", "mode", "size", "ino", "nlink", "mtimeMs",
@@ -2099,22 +2115,17 @@ mod tests {
     fn kill_rejects_unsafe_or_invalid_pids() {
         let (workspace, _dir) = temp_workspace("kill-args");
         let fds = FdTable::new();
-        let cases: [&str; 4] = ["", "pid=0&signal=SIGTERM", "pid=abc", "pid=1&signal=NOPE"];
-        for query in cases {
-            let mut request = make_request("POST", "/kill", &[]);
-            for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                request.query.push((key.to_string(), value.to_string()));
-            }
-            let reply = handle(&workspace, &fds, &request);
-            #[cfg(unix)]
-            assert_ne!(reply.status, 200, "arguments {query:?} should be rejected");
-            // 非 unix 宿主直接 ENOSYS，同样不是 200。
-            #[cfg(not(unix))]
-            {
-                let _ = &reply;
-                assert_ne!(reply.status, 200);
-            }
+        let cases: [&[(&str, &str)]; 4] = [
+            &[],
+            &[("pid", "0"), ("signal", "SIGTERM")],
+            &[("pid", "abc")],
+            &[("pid", "1"), ("signal", "NOPE")],
+        ];
+        for pairs in cases {
+            let fixture = make_request(Op::Kill, pairs, b"");
+            let reply = handle(&workspace, &fds, &fixture.request());
+            // unix 上是参数校验失败，非 unix 宿主是 ENOSYS：都不是成功响应。
+            assert_failed(&reply);
         }
     }
 
@@ -2136,9 +2147,9 @@ mod tests {
         // 没有 fd/0 的进程：该项必须是 null，而不是让整个响应失败。
         fs::create_dir_all(workspace.root().join("proc").join("456")).unwrap();
         let fds = FdTable::new();
-        let request = with_query(make_request("GET", "/proc-dump", &[]), &[("level", "full")]);
-        let reply = handle(&workspace, &fds, &request);
-        assert_eq!(reply.status, 200);
+        let fixture = make_request(Op::ProcDump, &[("level", "full")], b"");
+        let reply = handle(&workspace, &fds, &fixture.request());
+        assert_ok(&reply);
         let value = crate::json::parse(&reply.body).unwrap();
         let pids = value.get("pids").unwrap().as_array().unwrap();
         assert_eq!(pids.len(), 2);
@@ -2190,12 +2201,9 @@ mod tests {
         // 非数字目录（/proc/self、/proc/sys 之类）：不算 pid。
         fs::create_dir_all(root.join("self")).unwrap();
         let fds = FdTable::new();
-        let request = with_query(
-            make_request("GET", "/proc-dump", &[]),
-            &[("level", "stats")],
-        );
-        let reply = handle(&workspace, &fds, &request);
-        assert_eq!(reply.status, 200);
+        let fixture = make_request(Op::ProcDump, &[("level", "stats")], b"");
+        let reply = handle(&workspace, &fds, &fixture.request());
+        assert_ok(&reply);
         let value = crate::json::parse(&reply.body).unwrap();
         let pids = value.get("pids").unwrap().as_array().unwrap();
         assert_eq!(pids.len(), 3);
@@ -2220,12 +2228,9 @@ mod tests {
         let (workspace, _dir) = temp_workspace("proc-level");
         fs::create_dir_all(workspace.root().join("proc")).unwrap();
         let fds = FdTable::new();
-        let request = with_query(
-            make_request("GET", "/proc-dump", &[]),
-            &[("level", "bogus")],
-        );
-        let reply = handle(&workspace, &fds, &request);
-        assert_ne!(reply.status, 200);
+        let fixture = make_request(Op::ProcDump, &[("level", "bogus")], b"");
+        let reply = handle(&workspace, &fds, &fixture.request());
+        assert_failed(&reply);
         assert_eq!(
             crate::json::parse(&reply.body)
                 .unwrap()
@@ -2254,12 +2259,9 @@ mod tests {
         )
         .unwrap();
         let fds = FdTable::new();
-        let request = with_query(
-            make_request("GET", "/proc-detail", &[]),
-            &[("pids", "101,999,101")],
-        );
-        let reply = handle(&workspace, &fds, &request);
-        assert_eq!(reply.status, 200);
+        let fixture = make_request(Op::ProcDetail, &[("pids", "101,999,101")], b"");
+        let reply = handle(&workspace, &fds, &fixture.request());
+        assert_ok(&reply);
         let value = crate::json::parse(&reply.body).unwrap();
         let procs = value.get("procs").unwrap();
         let first = procs.get("101").unwrap();
@@ -2298,9 +2300,9 @@ mod tests {
             .join(",");
         let cases: [&str; 4] = ["", "101,abc", "0,101", too_many.as_str()];
         for pids in cases {
-            let request = with_query(make_request("GET", "/proc-detail", &[]), &[("pids", pids)]);
-            let reply = handle(&workspace, &fds, &request);
-            assert_ne!(reply.status, 200, "pids={pids:?} should be rejected");
+            let fixture = make_request(Op::ProcDetail, &[("pids", pids)], b"");
+            let reply = handle(&workspace, &fds, &fixture.request());
+            assert_failed(&reply);
             assert_eq!(
                 crate::json::parse(&reply.body)
                     .unwrap()
@@ -2324,8 +2326,12 @@ mod tests {
         )
         .unwrap();
         let fds = FdTable::new();
-        let reply = handle(&workspace, &fds, &make_request("GET", "/proc-dump", &[]));
-        assert_eq!(reply.status, 200);
+        let reply = handle(
+            &workspace,
+            &fds,
+            &make_request(Op::ProcDump, &[], b"").request(),
+        );
+        assert_ok(&reply);
         let value = crate::json::parse(&reply.body).unwrap();
         assert!(
             value.get("stats").is_some(),
@@ -2350,9 +2356,13 @@ mod tests {
         fs::write(dir.join("empty.bin"), b"").unwrap();
         let fds = FdTable::new();
         let body = br#"{"paths":["a.bin","missing.bin","b.bin","empty.bin"]}"#;
-        let reply = handle(&workspace, &fds, &make_request("POST", "/readv", body));
-        assert_eq!(reply.status, 200);
-        assert_eq!(reply.content_type, "application/octet-stream");
+        let reply = handle(
+            &workspace,
+            &fds,
+            &make_request(Op::Readv, &[], body).request(),
+        );
+        assert_ok(&reply);
+        assert_eq!(reply.kind, BodyKind::Binary);
         let (records, payload) = parse_readv(&reply.body);
         assert_eq!(records.len(), 4);
         // a.bin：成功、5 字节；missing.bin：ENOENT；b.bin：成功；empty.bin：成功、0 字节。
@@ -2389,13 +2399,12 @@ mod tests {
             br#"{"paths":[1]}"#,
         ];
         for body in cases {
-            let reply = handle(&workspace, &fds, &make_request("POST", "/readv", body));
-            assert_ne!(
-                reply.status,
-                200,
-                "request body {:?} should be rejected",
-                String::from_utf8_lossy(body)
+            let reply = handle(
+                &workspace,
+                &fds,
+                &make_request(Op::Readv, &[], body).request(),
             );
+            assert_failed(&reply);
             assert_eq!(
                 crate::json::parse(&reply.body)
                     .unwrap()
@@ -2415,9 +2424,9 @@ mod tests {
         let reply = handle(
             &workspace,
             &fds,
-            &make_request("POST", "/readv", too_many.as_bytes()),
+            &make_request(Op::Readv, &[], too_many.as_bytes()).request(),
         );
-        assert_ne!(reply.status, 200);
+        assert_failed(&reply);
         assert_eq!(
             crate::json::parse(&reply.body)
                 .unwrap()
@@ -2428,4 +2437,3 @@ mod tests {
         );
     }
 }
-

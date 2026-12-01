@@ -4,19 +4,14 @@
  * Worker 里原生跑，文件操作回这边。没有机器快照：数据盘（IndexedDB 里的 CowDisk）是唯一跨会话状态。
  */
 import {
-  BaseDisk,
   createKernel,
-  bundledBoot,
   bundledKernelUrl,
-  HttpBase,
-  openDataDisk,
   loadKernelModule,
-  type CowDisk,
-  type BlockDevice,
   type CreateKernelOptions,
+  type DiskSpec,
   type HostCommandContext,
   type HostCommandResult,
-  type KernelInstance,
+  type WorkerKernel,
 } from "unkernel/web";
 import type { Pty, PtyEnd } from "unkernel";
 import { RUNTIME_ASSETS } from "virtual:runtime-assets";
@@ -56,7 +51,8 @@ import {
   type WorkerToMain,
 } from "./protocol.ts";
 import { createGuestProcessService } from "./guest-process.ts";
-import { createGuestNetworkBackend } from "./guest-network.ts";
+import { createGuestNetworkSpec } from "./guest-network.ts";
+import { CapabilityBroker } from "./capability/broker.ts";
 import { readWireFrame, writeWireFrame } from "./capability/wire-io.ts";
 import {
   peekWireRequestOp,
@@ -107,9 +103,14 @@ let bootReady: {
   readonly reject: (error: Error) => void;
 } | null = null;
 
-let vm: KernelInstance | null = null;
-/** Broker 交给 VM worker 的 capability 专用端口；不经过页面主线程。 */
-let capabilityChannel: MessagePort | null = null;
+/**
+ * 内核句柄：内核固定跑在内层 Worker（`createKernel({ worker: true, shared: true })`），
+ * 所以只有 `WorkerKernel` 一种。本文件用到的成员（`spawn`/`exec`/`addCommand`/`vsock`/
+ * `stats`/`sync`/`stop`/`memoryMiB`）都在它的面上。
+ */
+type Machine = WorkerKernel;
+
+let vm: Machine | null = null;
 /**
  * 页面预建的 guest 命令直连端口（VM↔DSH MessageChannel）的 VM 侧。
  *
@@ -120,21 +121,51 @@ let commandChannel: MessagePort | null = null;
 /** Node 版本（`node -v` 快路径；来自页面共享的 node-runtime/index.json）。 */
 let nodeVersion: string | null = null;
 let starting: Promise<void> | null = null;
-/** 只编译一次内核；数据盘模板与 createKernel 必须来自同一个 module。 */
+/** 只编译一次内核：盘 spec 与 createKernel 用的是同一份 module。 */
 let kernelModule: WebAssembly.Module | null = null;
-/** 可写数据盘（/dev/wdb：发行版占 wda，DSH 树没有镜像盘）。 */
-let dataDisk: CowDisk | null = null;
 let dataDiskMode: "persistent" | "snapshot" = "persistent";
 let dataDiskSizeMiB = 512;
-/** 数据盘为什么不是持久盘；页面在 ready 后如实展示。 */
-let dataDiskNotice: string | undefined;
+/**
+ * 数据盘的实况。
+ *
+ * spec 由内层 Worker 建，本文件拿不到 `CowDisk` 对象，所以从 `WorkerKernel.disks` 的
+ * 最近快照读回 persistent/identity/size/notice；读不到就是 undefined（不伪造）。
+ */
+let workerDataDisk: {
+  persistent?: boolean;
+  identity?: string;
+  size?: number;
+  notice?: string;
+} | null = null;
+
+/** 从内核的盘快照读回数据盘（`disks[0]`，见 {@link kernelOptions}）信息。 */
+function readWorkerDataDiskState(): void {
+  if (vm === null) return;
+  const state = vm.disks[0];
+  if (state === undefined) {
+    log(
+      "[data] kernel worker mode: the kernel reported no disk state (data disk info unavailable)",
+    );
+    return;
+  }
+  workerDataDisk = {
+    persistent: state.persistent,
+    ...(state.identity === undefined ? {} : { identity: state.identity }),
+    ...(state.size === undefined ? {} : { size: state.size }),
+    ...(state.notice === undefined ? {} : { notice: state.notice }),
+  };
+  log(
+    `[data] kernel worker mode: ${state.persistent ? "persistent" : "in-memory"}, ` +
+      `${String(Math.round(state.size / 1048576))} MiB, identity=${state.identity ?? "?"}` +
+      `${state.notice === undefined ? "" : `; ${state.notice}`}`,
+  );
+}
 /** 网络配置；guest 不启动网卡时保持 undefined。 */
 let networkConfig:
   | {
       mode: "off" | "wisp";
       servers: readonly string[];
       routes?: Readonly<Record<string, string>>;
-      doh?: string;
     }
   | undefined;
 /** guest 里 DSH 进程的 pid（页面/监控用）；没启动或已退出时为 null。 */
@@ -179,59 +210,54 @@ async function sh(
   return `${result.stdout}${result.stderr}`;
 }
 
-/** `/opt/dsh` 的只读 erofs 盘（单例：整个 VM 生命周期只有一块）。 */
-let erofsDisk: BlockDevice | null = null;
-
-/**
- * 打开 `/opt/dsh` 的只读 erofs 盘。
- *
- * 逻辑 URL 走 Service Worker 的 `serveSplitAsset`：SW 把 `Range` 翻译到
- * `.part-NN.bin` 分片，应答 `206` + `Content-Range`——`HttpBase` 的 `strict` 强校验这两个
- * 头，并在每次 Range 上核对镜像总长，换镜像后不会把两代的块混在一起。
- * `BaseDisk` 就是"没有 overlay"：guest 的写落到 EROFS，与 `mount -o ro` 一致。
- *
- * 打开时就做一次 Range 探测，所以"SW 没接手/资产清单缺失/服务器不给 206"这类问题在
- * `createKernel` 之前就以可读错误暴露，而不是让内核只报 EIO。
- */
-async function ensureErofsDisk(): Promise<BlockDevice> {
-  if (erofsDisk !== null) return erofsDisk;
-  const url = new URL(RUNTIME_ASSETS.dshErofs.path, self.location.origin).href;
-  let disk: BlockDevice;
-  try {
-    disk = new BaseDisk(
-      await HttpBase.open(url, {
-        // 1 MiB 一块（与发行版盘一致）：SW 一次 Range 覆盖更多块，把固定往返摊薄。
-        chunkSize: 1 << 20,
-        strict: true,
-        log: (message) => log(`[erofs] ${message}`),
-      }),
-    );
-  } catch (error) {
-    throw new Error(
-      `cannot open the /opt/dsh image over HTTP Range: ${errorText(error)} ` +
-        `(url=${url}; the service worker's split-asset route must answer 206 with Content-Range)`,
-    );
-  }
-  erofsDisk = disk;
-  return erofsDisk;
-}
-
 /**
  * 内核参数：`/dev/wda` 是发行版，`wdb` 是数据盘，`wdc` 是 `/opt/dsh` 的只读 erofs。
  * 没有 9p、也没有宿主侧的文件副本。
+ *
+ * 盘/网全部是 **spec**（内核 worker 模式只收纯数据：`BlockDevice`/`NetBackend` 对象不能跨
+ * 线程），由内层 Worker 自己构建：
+ * `{kind:"http", readOnly:true}` → `BaseDisk` + `HttpBase.open(strict)`，
+ * `{kind:"data"}` → `openDataDisk` 的 IndexedDB 后端。
  */
 async function kernelOptions(memoryMiB: number, cpus: number): Promise<CreateKernelOptions> {
-  // /dev/wda 是发行版；数据盘（wdb）之后是 `/opt/dsh` 的 erofs（wdc）。erofs 必须单文件
+  // 发行版（wda）之后依次是：数据盘（wdb）、`/opt/dsh` 的 erofs（wdc）。erofs 必须单文件
   // 才能按 Range 懒读（见 `copy-runtime-assets` 的上限检查）。
-  const disks: BlockDevice[] = [];
-  if (dataDisk !== null) disks.push(dataDisk);
-  disks.push(await ensureErofsDisk());
+  const disks: DiskSpec[] = [
+    // 数据盘 spec：名字/版本/大小与 `openDataDisk` 完全一致，换开法不会换一份盘。
+    {
+      kind: "data",
+      template: "bundled",
+      backend: "idb",
+      name: DATA_DISK_NAME,
+      version: DATA_DISK_VERSION,
+      size: dataDiskSizeMiB * 1024 * 1024,
+      mode: dataDiskMode,
+    },
+    // 只读 erofs spec：逻辑 URL 走 Service Worker 的 `serveSplitAsset`（SW 把 `Range` 翻译到
+    // `.part-NN.bin` 分片并应答 `206` + `Content-Range`）。`readOnly` 让 unkernel 用
+    // `HttpBase.open({strict:true})` + `BaseDisk`：没有 overlay，guest 的写落到 EROFS，与
+    // `mount -o ro` 一致；打开时就做一次 Range 探测，所以"SW 没接手/资产清单缺失/服务器不给
+    // 206"这类问题在 `createKernel` 之前就以可读错误暴露，而不是让内核只报 EIO。
+    {
+      kind: "http",
+      url: new URL(RUNTIME_ASSETS.dshErofs.path, self.location.origin).href,
+      readOnly: true,
+      chunkSize: 1 << 20,
+    },
+  ];
   // 有 wisp 服务器，或配了明文 HTTP 的 fetch 路由，都算"要装网卡"；两者都没有时 guest
   // 保持无网（不假装有网）。
   const routes = networkConfig?.routes ?? {};
   const wantsNetwork =
     networkConfig !== undefined &&
     (networkConfig.mode === "wisp" || Object.keys(routes).length > 0);
+  const guestNetwork = (): CreateKernelOptions["net"] =>
+    networkConfig === undefined
+      ? undefined
+      : createGuestNetworkSpec({
+          servers: networkConfig.servers,
+          ...(Object.keys(routes).length === 0 ? {} : { routes }),
+        });
   return {
     // 发行版镜像按 HTTP Range 懒读：Pages 单文件上限 25 MiB，镜像被切成 `.part-NN.bin`，
     // Service Worker 把逻辑 URL 上的 Range 翻译到具体分片（见 `app/sw.ts` 的
@@ -248,27 +274,22 @@ async function kernelOptions(memoryMiB: number, cpus: number): Promise<CreateKer
     jit: true,
     // 1 MiB 的 vsock 窗口（默认 256 KiB）：能力响应的单块上限跟着它走。
     vsock: { bufferSize: 1 << 20 },
-    // 发行版镜像占 /dev/wda；数据盘是唯一的附加盘（/dev/wdb）。
+    // 发行版镜像占 /dev/wda；`disks[0]` = 数据盘（/dev/wdb），`disks[1]` = erofs（/dev/wdc）。
     disks,
     ...(kernelModule === null ? {} : { kernel: kernelModule }),
-    ...(wantsNetwork && networkConfig !== undefined
-      ? {
-          net: createGuestNetworkBackend({
-            servers: networkConfig.servers,
-            ...(Object.keys(routes).length === 0 ? {} : { routes }),
-            ...(networkConfig.doh === undefined ? {} : { doh: networkConfig.doh }),
-            log,
-          }),
-        }
-      : {}),
+    ...(wantsNetwork ? { net: guestNetwork() } : {}),
   };
 }
 
+/** 数据盘在 IndexedDB 里的名字/格式版本。 */
+const DATA_DISK_NAME = "dshweb-data";
+const DATA_DISK_VERSION = "v1";
+
 /**
- * 编译一次内核。
+ * 编译一次内核（SMP）。
  *
- * 数据盘模板在内核 module 的自定义 section 里，而 `createKernel` 仍然需要同一份
- * module；两边各加载一次会让构建后的 wasm 被下载/编译两遍。这里只保留一份。
+ * `createKernel` 与盘 spec 必须来自同一份 module：两边各加载一次会让构建后的 wasm 被
+ * 下载/编译两遍。这里只保留一份。
  */
 async function ensureKernelModule(): Promise<WebAssembly.Module> {
   if (kernelModule !== null) return kernelModule;
@@ -278,53 +299,18 @@ async function ensureKernelModule(): Promise<WebAssembly.Module> {
 }
 
 /**
- * 打开数据盘。
- *
- * 正常路径是 IndexedDB 上的 `dshweb-data`；另一个标签页已经持有它时由页面先传
- * `mode: "snapshot"`，这里绝不和它抢写。格式不匹配/配额不足只让本次降级为内存盘，
- * 不清理用户已有的盘（是否重置由用户在 UI 里明确选择）。
- */
-async function ensureDataDisk(module: WebAssembly.Module): Promise<void> {
-  if (dataDisk !== null) return;
-  const template = bundledBoot(module).datadisk;
-  if (template === undefined)
-    throw new Error("kernel has no unkernel.datadisk template; cannot create the data disk");
-  const common = {
-    name: "dshweb-data",
-    version: "v1",
-    template,
-    size: dataDiskSizeMiB * 1024 * 1024,
-    log: (message: string) => log(`[data] ${message}`),
-    onError: (error: unknown) => log(`[data] write failed: ${errorText(error)}`),
-  };
-  try {
-    dataDisk = await openDataDisk({ ...common, mode: dataDiskMode });
-  } catch (error) {
-    log(
-      `[data] opening in ${dataDiskMode} mode failed; falling back to an in-memory disk: ${errorText(error)}`,
-    );
-    dataDisk = await openDataDisk({ ...common, mode: "snapshot" });
-  }
-  dataDiskNotice = dataDisk.notice;
-  if (dataDiskNotice !== undefined) log(`[data] ${dataDiskNotice}`);
-  log(
-    `[data] ${dataDisk.persistent ? "persistent" : "in-memory"}, ` +
-      `${((dataDisk.size ?? 0) / 1048576).toFixed(0)} MiB, identity=${dataDisk.identity ?? "?"}`,
-  );
-}
-
-/**
  * 把 `/dev/wdc`（`/opt/dsh` 的只读 erofs）挂到 `/opt/dsh`。
  *
  * boot.sh 与 capd 都在这块盘上，所以**必须在 `vm.spawn` 之前**挂好 —— 脚本自己做不到
- * 自举挂载。盘序见 {@link kernelOptions}：发行版占 wda，数据盘是 wdb，erofs 排在其后；
- * 没有数据盘时（内核模板拿不到）erofs 自己就是 wdb。
+ * 自举挂载。盘序见 {@link kernelOptions}：发行版占 wda，数据盘是 wdb，erofs 排在其后。
  *
  * 挂不上必须整体失败：少一棵只读树时 guest 只会吐 `/bin/sh: can't open '…boot.sh'`，
  * 看不出是挂载没做还是镜像缺文件。
  */
 async function mountOptDsh(): Promise<void> {
-  const device = dataDisk === null ? "/dev/wdb" : "/dev/wdc";
+  // 数据盘（wdb）由内层 Worker 按 spec 建，非 optional：建不出来就整体启动失败，
+  // 所以 erofs 恒为 wdc。
+  const device = "/dev/wdc";
   const result = await sh(
     "if ! grep -q ' /opt/dsh ' /proc/mounts; then " +
       `mkdir -p /opt/dsh && mount -t erofs -o ro ${device} /opt/dsh; fi; ` +
@@ -2232,8 +2218,21 @@ function resetMetrics(): void {
 
 async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   progress("启动内核");
-  vm = await createKernel(await kernelOptions(memoryMiB, cpus));
+  const options = await kernelOptions(memoryMiB, cpus);
+  const startedAt = performance.now();
+  // 内核跑在内层 Worker；`shared: true` 让 console/输入/帧/vsock 走 SAB
+  // （页面已 COI，SharedArrayBuffer 可用；不可用时内核按 BootError("support") 如实失败）。
+  const workerOptions: CreateKernelOptions & { worker: true; shared: true } = {
+    ...options,
+    worker: true,
+    shared: true,
+  };
+  vm = await createKernel(workerOptions);
   if (vm === null) throw new Error("the kernel is not running yet");
+  log(
+    `[boot] kernel worker mode: transport=${String(vm.transport)} ` +
+      `(${(performance.now() - startedAt).toFixed(0)} ms)`,
+  );
 
   // 没有页面投递资产（探针/单测）时补一次 index.json：`node -v` 仍能如实回答。
   if (nodeVersion === null) nodeVersion = await fetchNodeVersionFallback();
@@ -2284,6 +2283,8 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   log(`[boot] capd ready: ${(performance.now() - bootT0).toFixed(0)} ms`);
   // 数据盘必须真的挂上：失败就整体失败，不能带着未挂载的 /data 继续（错误说真话）。
   await dataReady;
+  // 数据盘是否持久只能问内核（spec 由内层 Worker 建）；此时第一次 stats 快照早已到达。
+  readWorkerDataDiskState();
   progress("等待操作服务就绪");
   log(
     tcpDataPort > 0
@@ -2293,80 +2294,97 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
 }
 
 /**
- * 接上 Broker 的 capability 端口。
+ * 处理一条 capability 请求帧（能力面的**唯一**实现）。
  *
- * 把 Broker 的二进制请求帧转成 **AF_VSOCK** 上的一条帧交换，再把完整响应交回去。
- *
- * 不用 `vm.connect(port)`：那是穿 kwtty 的 —— guest 侧会为每条连接 fork 一个 relay 子进程，
- * 再去连 Linux 回环 TCP（还带 1 s 探测）。`vm.vsock.connect()` 是 AF_VSOCK 直连（宿主 CID 2、
- * guest CID 3），少两次拷贝和一层协议栈。
- *
- * 连接走 `capabilityPool` 借/还（keep-alive）：capd 按请求循环读，复用连接省掉每次建连
- * 加 guest accept。
+ * Broker 就在本 Worker 里（直接模式）：它直接调用这里 —— 同线程，没有消息往返，
+ * 也就没有"等另一个 Worker 的事件循环"这一段延迟。
+ * 成功返回 `cap-response`；失败直接 throw（调用方翻译成 `cap-error`）。
  */
-function attachCapabilityPort(port: MessagePort): void {
-  capabilityChannel?.close();
-  capabilityChannel = port;
-  port.onmessage = (event: MessageEvent<CapabilityRequest | NetOpenRequest>): void => {
-    const frame = event.data;
-    if (frame?.type === "net-open") {
-      // 数据面端口转交（Broker 只转发一次，之后字节不经过它）。
-      handleNetOpen(frame);
+async function handleCapabilityRequest(
+  frame: CapabilityRequest,
+): Promise<Extract<CapabilityResponse, { type: "cap-response" }>> {
+  if (vm === null) throw new Error("machine is not running");
+  if (capabilityPort <= 0) throw new Error("the capability server has not reported its port yet");
+  const requestBytes = new Uint8Array(frame.frame);
+  const op = peekWireRequestOp(requestBytes);
+  // 进程能力：`/proc-*` 由 unkernel 的流式进程 API 直接服务，不转发 capd。
+  if (op !== null && op.startsWith("proc-")) {
+    // guest-process 只用 spawn/poll/wait（参数类型就是 `GuestProcessKernel`），不依赖 inline
+    // 专有成员。
+    const procResponse = await guestProcess.handleWire(vm, requestBytes);
+    const bytes = new Uint8Array(procResponse);
+    return { type: "cap-response", id: frame.id, frame: bytes.buffer };
+  }
+  const socket = await capabilityPool.connect(capabilityPort);
+  let responseBytes: Uint8Array;
+  try {
+    await writeWireFrame(socket, requestBytes);
+    responseBytes = await readWireFrame(socket, 25_000);
+    socket.release?.();
+  } catch (error) {
+    socket.discard?.();
+    throw error;
+  }
+  const out = responseBytes.slice();
+  return { type: "cap-response", id: frame.id, frame: out.buffer };
+}
+
+// ---------------------------------------------------------------------------
+// Broker 在本 Worker 内（直接模式）。
+//
+// 拓扑：lane（DSH 主客户端 / 子运行时 / 线程 / 页面）→ **本 Worker 的 Broker** → vsock → capd。
+// lane 端口仍由 host-worker 创建（它建子 Worker 的 MessageChannel），经页面转交的中转端口
+// 送进来；Broker 不把帧 postMessage 给"另一个 Worker"，也没有跨线程往返。
+// ---------------------------------------------------------------------------
+
+/** 本 Worker 里的 Broker；启动时无条件建立（见 `start`）。 */
+let capabilityBroker: CapabilityBroker | null = null;
+/** host-worker → 本 Worker 的 lane 中转端口。 */
+let laneRelayPort: MessagePort | null = null;
+
+/** 建 Broker（直接模式）+ lane 中转；重复调用无副作用。 */
+function ensureCapabilityBroker(): CapabilityBroker {
+  if (capabilityBroker !== null) return capabilityBroker;
+  const broker = new CapabilityBroker({
+    handle: handleCapabilityRequest,
+    handleNetOpen,
+    onLog: (message) => log(message),
+  });
+  capabilityBroker = broker;
+  log("[cap] capability broker running in the VM worker (direct mode; no cross-worker hop)");
+  if (laneRelayPort !== null) attachLaneRelay(laneRelayPort);
+  return broker;
+}
+
+/**
+ * 接上 host-worker 的 lane 中转端口。
+ *
+ * 一条消息 = 一条 lane：`{op:"register", id, port}` 注册，`{op:"detach", id}` 注销。
+ * 端口 transfer 之前排在它队列里的帧（子运行时的 `sync-init`）在注册后照常投递。
+ */
+function attachLaneRelay(port: MessagePort): void {
+  laneRelayPort?.close();
+  laneRelayPort = port;
+  port.onmessage = (event: MessageEvent<{ op?: unknown; id?: unknown; port?: unknown }>): void => {
+    const message = event.data;
+    const id = message?.id;
+    if (typeof id !== "string" || id === "") {
+      log("[cap] lane relay: a message without a client id was ignored");
       return;
     }
-    if (frame?.type !== "cap-request") return;
-    void (async () => {
-      try {
-        if (vm === null) throw new Error("machine is not running");
-        if (capabilityPort <= 0)
-          throw new Error("the capability server has not reported its port yet");
-        const requestBytes = new Uint8Array(frame.frame);
-        const op = peekWireRequestOp(requestBytes);
-        // 进程能力：`/proc-*` 由 unkernel 的流式进程 API 直接服务，不转发 capd。
-        if (op !== null && op.startsWith("proc-")) {
-          const procResponse = await guestProcess.handleWire(vm, requestBytes);
-          const bytes = new Uint8Array(procResponse);
-          if (capabilityChannel !== port) return;
-          port.postMessage(
-            {
-              type: "cap-response",
-              id: frame.id,
-              frame: bytes.buffer,
-            } satisfies CapabilityResponse,
-            [bytes.buffer],
-          );
-          return;
-        }
-        const socket = await capabilityPool.connect(capabilityPort);
-        let responseBytes: Uint8Array;
-        try {
-          await writeWireFrame(socket, requestBytes);
-          responseBytes = await readWireFrame(socket, 25_000);
-          socket.release?.();
-        } catch (error) {
-          socket.discard?.();
-          throw error;
-        }
-        if (capabilityChannel !== port) return;
-        const out = responseBytes.slice();
-        port.postMessage(
-          {
-            type: "cap-response",
-            id: frame.id,
-            frame: out.buffer,
-          } satisfies CapabilityResponse,
-          [out.buffer],
-        );
-      } catch (error) {
-        if (capabilityChannel !== port) return;
-        port.postMessage({
-          type: "cap-error",
-          id: frame.id,
-          message: errorText(error),
-        } satisfies CapabilityResponse);
-      }
-    })().catch(() => {});
+    const broker = ensureCapabilityBroker();
+    if (message.op === "detach") {
+      broker.detachLane(id);
+      return;
+    }
+    const lanePort = message.port;
+    if (!(lanePort instanceof MessagePort)) {
+      log(`[cap] lane relay: lane ${id} has no MessagePort; ignoring it`);
+      return;
+    }
+    broker.registerLane(id, lanePort);
   };
+  log("[cap] lane relay connected (host-worker ↔ VM worker; no frame relay through the page)");
 }
 
 /** 每个端口最多同时保持几条 vsock 连接。 */
@@ -3113,6 +3131,7 @@ async function start(message: Extract<MainToWorker, { type: "start" }>): Promise
   stopping = false;
   guestExit = undefined;
   dshPid = null;
+  workerDataDisk = null;
   resetMetrics();
   // 上一轮机器（stop → start）留下的空闲 vsock 连接已经随 VM 消失；清空池子再起。
   capabilityPool.reset();
@@ -3133,14 +3152,14 @@ async function start(message: Extract<MainToWorker, { type: "start" }>): Promise
           mode: message.network?.mode === "wisp" ? "wisp" : "off",
           servers: message.network?.servers ?? [],
           ...(hasRoutes ? { routes: { ...networkRoutes } } : {}),
-          ...(message.network?.doh === undefined ? {} : { doh: message.network.doh }),
         }
       : undefined;
 
-  // 数据盘模板在内核 module 里；先编译、再开盘，最后才 createKernel。
-  const module = await ensureKernelModule();
-  progress("准备数据盘");
-  await ensureDataDisk(module);
+  // 内核 module 只编译一次：数据盘模板在 module 的 unkernel.datadisk section 里，盘 spec 与
+  // `createKernel` 必须来自同一份（见 `kernelOptions`）。
+  await ensureKernelModule();
+  // Broker 就在本 Worker 里：启动时无条件建立，lane 注册随后由 host-worker 的中转端口送来。
+  ensureCapabilityBroker();
 
   await coldBoot(message.memoryMiB, message.cpus);
   // 把 guest 里的 `node` 接到 DSH Worker 的 runtime-host。注册失败只让 node 命令不可用
@@ -3171,7 +3190,8 @@ async function start(message: Extract<MainToWorker, { type: "start" }>): Promise
 scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
   const msg = event.data;
   if (msg.type === "cap-port") {
-    attachCapabilityPort(msg.port);
+    // host-worker 的 lane 中转端口：Broker 就在本 Worker 里，lane 注册直接落在这里。
+    attachLaneRelay(msg.port);
     return;
   }
   if (msg.type === "cmd-port") {
@@ -3199,11 +3219,13 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
           path,
           capabilityPort,
           ...(tcpDataPort > 0 ? { tcpDataPort } : {}),
-          dataDiskPersistent: dataDisk?.persistent,
-          dataDiskIdentity: dataDisk?.identity,
+          dataDiskPersistent: workerDataDisk?.persistent,
+          dataDiskIdentity: workerDataDisk?.identity,
           dataDiskSizeMiB:
-            dataDisk?.size === undefined ? undefined : Math.round(dataDisk.size / 1048576),
-          dataDiskNotice,
+            workerDataDisk?.size === undefined
+              ? undefined
+              : Math.round(workerDataDisk.size / 1048576),
+          dataDiskNotice: workerDataDisk?.notice,
           // 实际值（可能因内存分配回退 / SMP 不可用而与请求不同）：设置页要如实显示。
           ...(vm === null ? {} : { memoryMiB: vm.memoryMiB, cpus: vm.stats().cpus }),
         }),
@@ -3346,8 +3368,6 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
     dshPid = null;
     resetMetrics();
     stopCommandHeartbeat();
-    capabilityChannel?.close();
-    capabilityChannel = null;
     // 数据面连接跟着 VM 一起没意义了；先收掉，别让回调在 vm.stop() 之后跑。
     closeAllNetRelays("VM stopping");
     // 空闲的 vsock 连接跟着 VM 一起没意义了：现在关掉，别让回调在 vm.stop() 之后跑。

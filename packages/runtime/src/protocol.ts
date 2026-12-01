@@ -30,8 +30,6 @@ export type MainToWorker =
         readonly servers?: readonly string[];
         /** 没有 wisp 时的明文 HTTP 回退（host → baseURL，unkernel `fetchRoutes`）；只有 HTTP:80。 */
         readonly routes?: Readonly<Record<string, string>>;
-        /** DoH JSON endpoint；undefined → 默认 AliDNS，`"off"` 关闭。 */
-        readonly doh?: string;
       };
     }
   /** 在 guest 里跑一条 shell 命令（调试用；`session.ts` 的 `Machine.exec` 走这里）。 */
@@ -124,10 +122,11 @@ export type MainToWorker =
   /** 关掉机器。 */
   | { readonly type: "stop" }
   /**
-   * 接一条 capability 专用端口。
+   * 接一条 capability **lane 中转端口**。
    *
-   * 页面把 MessageChannel 的一端交给 VM worker；另一端由 Broker/DSH Worker
-   * 持有。之后 VM worker 只在这条端口上收发能力请求，不经过主线程。
+   * 页面把 MessageChannel 的一端交给 VM worker；另一端由 host-worker 持有。之后凡是在
+   * host-worker 建出的 capability lane 都经这条端口把 MessagePort 注册进 VM Worker 里的
+   * Broker，能力帧不经过主线程。
    */
   | { readonly type: "cap-port"; readonly port: MessagePort }
   /**

@@ -5,7 +5,7 @@ DSH 设置页里的 **dshweb** 面板：一台跑在浏览器里的 Linux 后端
 
 - **概览**：CPU / 内存 / 数据盘 / 网络四张实时卡片（每 2 s 采样），页面/虚拟机/DSH 状态、
   启动耗时，以及可折叠的启动进度与块 I/O 计数；
-- **设置**：vCPU、内存、数据盘容量、wisp 网络（服务器 + DoH）。保存后按页面返回的
+- **设置**：vCPU、内存、数据盘容量、wisp 网络（服务器）。保存后按页面返回的
   `warnings` / `restartRequired` 原样提示，并可从面板重启页面让设置生效；
 - **数据盘**：持久盘信息 + 导出 / 导入 / 清空（两段式确认）。
 
@@ -43,14 +43,13 @@ DSH 前端跑在 iframe（`/proxy/<port>/`）里，拿不到页面的 IndexedDB 
 
 `PageConfig`（localStorage `dshweb-config:v2`；`v1` 读取时迁移一次）：
 
-| 键                | 默认                           | 范围                     | 说明                                                                       |
-| ----------------- | ------------------------------ | ------------------------ | -------------------------------------------------------------------------- |
-| `cpus`            | 建议值（宿主线程一半，最多 4） | 1–8                      | guest vCPU；SMP 不可用时内核会退回 1                                       |
-| `memoryMiB`       | 2048                           | 512–8192                 | guest 内存；分配失败时内核按回退表换更小的，实际值看 `status.vm.memoryMiB` |
-| `dataDiskSizeMiB` | 4096                           | 4096–65536               | 内核数据盘模板本身就是 4 GiB（稀疏 kwsparse），**盘只增不减**              |
-| `network.mode`    | `off`                          | `off`/`wisp`             | 只有 wisp + 至少一个服务器才真的装网卡                                     |
-| `network.servers` | `[]`                           | 最多 8 个                | `ws://` / `wss://`；启动时交给 unkernel 的 wisp 后端竞速                   |
-| `network.doh`     | `auto`                         | `auto`/`off`/`https://…` | 只影响 guest 的 DNS；`auto` = 内核默认 AliDNS                              |
+| 键                | 默认                           | 范围         | 说明                                                                       |
+| ----------------- | ------------------------------ | ------------ | -------------------------------------------------------------------------- |
+| `cpus`            | 建议值（宿主线程一半，最多 4） | 1–8          | guest vCPU；SMP 不可用时内核会退回 1                                       |
+| `memoryMiB`       | 2048                           | 512–8192     | guest 内存；分配失败时内核按回退表换更小的，实际值看 `status.vm.memoryMiB` |
+| `dataDiskSizeMiB` | 4096                           | 4096–65536   | 内核数据盘模板本身就是 4 GiB（稀疏 kwsparse），**盘只增不减**              |
+| `network.mode`    | `off`                          | `off`/`wisp` | 只有 wisp + 至少一个服务器才真的装网卡                                     |
+| `network.servers` | `[]`                           | 最多 8 个    | `ws://` / `wss://`；启动时交给 unkernel 的 wisp 后端竞速                   |
 
 保存后 `changed` 里的键都会出现在 `restartRequired`（页面启动参数在创建 VM 时固定），
 面板显示“已保存的设置需要重启页面后生效：vCPU、内存…”，点「立即重启」才应用。重启只重载
@@ -95,8 +94,8 @@ DSH 前端跑在 iframe（`/proxy/<port>/`）里，拿不到页面的 IndexedDB 
 | `[data-dshweb-tab="overview\|settings\|data"]`                                                                    | 三个 tab（共享 kit） |
 | `[data-dshweb-metric="cpu\|memory\|disk\|network"]`                                                               | 监控卡               |
 | `[data-dshweb-row="…"]`                                                                                           | 状态/数据盘行        |
-| `[data-dshweb-field="cpus\|memory\|disk\|network\|servers\|doh"]`                                                 | 表单分组             |
-| `[data-dshweb-input="disk-size\|doh"]`                                                                            | 原生 input/select    |
+| `[data-dshweb-field="cpus\|memory\|disk\|network\|servers"]`                                                      | 表单分组             |
+| `[data-dshweb-input="disk-size"]`                                                                                 | 原生 input/select    |
 | `[data-dshweb-choice="cpus\|memory"]`                                                                             | 离散选项             |
 | `[data-dshweb-action="save\|reset\|restart\|probe\|refresh\|export\|import\|clear\|clear-confirm\|clear-cancel"]` | 按钮                 |
 | `[data-dshweb-banner="bad\|warn\|ok\|info"]`                                                                      | 横幅                 |

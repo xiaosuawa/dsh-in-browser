@@ -1,5 +1,5 @@
 /**
- * `NetTransport` 的 guest 桥：控制面是 capd vsock 端口上的 HTTP/1.1 + JSON（`/tcp-*`），数据面是
+ * `NetTransport` 的 guest 桥：控制面是 capd capability 帧（`tcp-*` op + 标量 params），数据面是
  * 第二个 vsock 端口（首帧 `token\n` → `OK\n` 后即裸字节流）。`requestSync` 必须有：libuv 的
  * bind/listen 是同步语义，拿不到真实端口或 EADDRINUSE 不能假装成功。握手后 `OK\n` 之后的多余
  * 字节必须 `unshift()` 回去（可能是第一个请求头）；返回的流是暂停态，写端 `end()` 表达 FIN。
@@ -12,7 +12,7 @@ import type { NetConnectOptions, NetErrorCode, NetStream, NetTransport } from ".
 
 // 控制面
 
-/** capd 控制面的一个请求（端点 + query/JSON body；host 适配层负责变成 HTTP）。 */
+/** capd 控制面的一个请求（op + query/JSON body；host 适配层负责变成 capability 帧）。 */
 export interface CapdControlRequest {
   readonly method: "GET" | "POST";
   /** 例如 `"/tcp-connect"`。 */
@@ -33,7 +33,7 @@ export interface CapdControlResponse {
 /**
  * 控制面通道。`request` 必须给；`requestSync` 可选 —— 有它才支持 `listen`。
  *
- * 实现方通常是宿主适配器（VM Worker 的 vsock HTTP、DSH Worker 的 Broker SAB lane）；
+ * 实现方通常是宿主适配器（VM Worker 的 capability 帧、DSH Worker 的 Broker SAB lane）；
  * 单测里是内存 mock（`test/net-capd-mock.mjs`）。
  */
 export interface CapdControlPlane {

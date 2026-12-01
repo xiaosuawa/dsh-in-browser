@@ -25,8 +25,8 @@
 //! [`MAX_ACCEPT_QUEUE`]，超限返回真实 ENOBUFS/EMFILE，不静默丢。
 
 use crate::fs::{json_string, CapError, Reply};
-use crate::json::{self, Value};
-use crate::request::Request;
+use crate::ops::Op;
+use crate::request::{Params, Request};
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -600,7 +600,7 @@ impl TcpService {
         }
     }
 
-    fn connect_endpoint(self: &Arc<Self>, params: &Params) -> Result<Reply, CapError> {
+    fn connect_endpoint(self: &Arc<Self>, params: &Params<'_>) -> Result<Reply, CapError> {
         let port = params.port("port", false)?;
         let host = params.host(Ipv4Addr::LOCALHOST)?;
         let timeout = Duration::from_millis(params.milliseconds(
@@ -608,7 +608,7 @@ impl TcpService {
             DEFAULT_CONNECT_TIMEOUT_MS,
             MAX_CONNECT_TIMEOUT_MS,
         )?);
-        let no_delay = params.flag("noDelay", true)?;
+        let no_delay = params.flag_or("noDelay", true)?;
         self.require_data_plane()?;
         self.stats.connect_requests.fetch_add(1, Ordering::Relaxed);
         let info = match self.raw_connect(host, port, timeout, no_delay) {
@@ -618,59 +618,50 @@ impl TcpService {
                 return Err(error);
             }
         };
-        Ok(Reply::json(
-            200,
-            format!(
-                "{{\"token\":{},\"localPort\":{},\"remoteAddress\":{},\"remotePort\":{}}}",
-                json_string(&info.token),
-                info.local.port(),
-                json_string(&info.peer.ip().to_string()),
-                info.peer.port(),
-            ),
-        ))
+        Ok(Reply::json(format!(
+            "{{\"token\":{},\"localPort\":{},\"remoteAddress\":{},\"remotePort\":{}}}",
+            json_string(&info.token),
+            info.local.port(),
+            json_string(&info.peer.ip().to_string()),
+            info.peer.port(),
+        )))
     }
 
-    fn listen_endpoint(self: &Arc<Self>, params: &Params) -> Result<Reply, CapError> {
+    fn listen_endpoint(self: &Arc<Self>, params: &Params<'_>) -> Result<Reply, CapError> {
         let port = params.port("port", true)?;
         let host = params.host(Ipv4Addr::LOCALHOST)?;
         let backlog = params.milliseconds("backlog", 128, 1024)? as u16;
         self.require_data_plane()?;
         let (listener, address) = self.raw_listen(host, port, backlog.max(1))?;
         self.stats.listens.fetch_add(1, Ordering::Relaxed);
-        Ok(Reply::json(
-            200,
-            format!(
-                "{{\"listener\":{},\"port\":{},\"address\":{}}}",
-                listener,
-                address.port(),
-                json_string(&address.ip().to_string()),
-            ),
-        ))
+        Ok(Reply::json(format!(
+            "{{\"listener\":{},\"port\":{},\"address\":{}}}",
+            listener,
+            address.port(),
+            json_string(&address.ip().to_string()),
+        )))
     }
 
-    fn accept_endpoint(&self, params: &Params) -> Result<Reply, CapError> {
+    fn accept_endpoint(&self, params: &Params<'_>) -> Result<Reply, CapError> {
         let listener = params.u32_value("listener")?;
         let wait = params.milliseconds("waitMs", DEFAULT_WAIT_MS, MAX_WAIT_MS)?;
         self.require_data_plane()?;
         match self.raw_accept(listener, Duration::from_millis(wait))? {
-            AcceptOutcome::Token { token, peer } => Ok(Reply::json(
-                200,
-                format!(
-                    "{{\"token\":{},\"listener\":{},\"remoteAddress\":{},\"remotePort\":{}}}",
-                    json_string(&token),
-                    listener,
-                    json_string(&peer.ip().to_string()),
-                    peer.port(),
-                ),
-            )),
+            AcceptOutcome::Token { token, peer } => Ok(Reply::json(format!(
+                "{{\"token\":{},\"listener\":{},\"remoteAddress\":{},\"remotePort\":{}}}",
+                json_string(&token),
+                listener,
+                json_string(&peer.ip().to_string()),
+                peer.port(),
+            ))),
             // listener 已经关了：运行时该停下 accept 循环。用 200 + `closed` 而不是 4xx，
             // 因为它不是错误，是正常生命周期事件。
-            AcceptOutcome::Closed => Ok(Reply::json(200, "{\"closed\":true}".to_string())),
+            AcceptOutcome::Closed => Ok(Reply::json("{\"closed\":true}".to_string())),
             AcceptOutcome::Timeout => Ok(Reply::empty()),
         }
     }
 
-    fn close_endpoint(&self, params: &Params) -> Result<Reply, CapError> {
+    fn close_endpoint(&self, params: &Params<'_>) -> Result<Reply, CapError> {
         let token = params.required("token")?.to_string();
         if self.raw_close(&token) {
             Ok(Reply::empty())
@@ -684,7 +675,7 @@ impl TcpService {
         }
     }
 
-    fn unlisten_endpoint(&self, params: &Params) -> Result<Reply, CapError> {
+    fn unlisten_endpoint(&self, params: &Params<'_>) -> Result<Reply, CapError> {
         let listener = params.u32_value("listener")?;
         if self.raw_unlisten(listener) {
             Ok(Reply::empty())
@@ -709,26 +700,24 @@ impl TcpService {
             self.live.load(Ordering::Relaxed),
             self.stats.snapshot(),
         );
-        Ok(Reply::json(200, body))
+        Ok(Reply::json(body))
     }
 
-    /// 控制面路由。`main` 只把 `/tcp-` 前缀的请求交给这里。
-    pub fn handle(self: &Arc<Self>, request: &Request) -> Reply {
+    /// 控制面路由。`main` 只把 TCP op（`Op::is_tcp`）交给这里。
+    pub fn handle(self: &Arc<Self>, request: &Request<'_>) -> Reply {
         let outcome = (|| -> Result<Reply, CapError> {
-            let params = Params::from_request(request)?;
-            match request.path.as_str() {
-                "/tcp-connect" => self.connect_endpoint(&params),
-                "/tcp-listen" => self.listen_endpoint(&params),
-                "/tcp-accept" => self.accept_endpoint(&params),
-                "/tcp-close" => self.close_endpoint(&params),
-                "/tcp-unlisten" => self.unlisten_endpoint(&params),
-                "/tcp-stats" => self.stats_endpoint(),
-                other => Ok(Reply {
-                    status: 404,
-                    content_type: "text/plain; charset=utf-8",
-                    body: format!("unknown tcp endpoint: {other}").into_bytes(),
-                    error: false,
-                }),
+            let params = &request.params;
+            match request.op {
+                Op::TcpConnect => self.connect_endpoint(params),
+                Op::TcpListen => self.listen_endpoint(params),
+                Op::TcpAccept => self.accept_endpoint(params),
+                Op::TcpClose => self.close_endpoint(params),
+                Op::TcpUnlisten => self.unlisten_endpoint(params),
+                Op::TcpStats => self.stats_endpoint(),
+                other => Err(CapError::new(
+                    "EINVAL",
+                    format!("unknown tcp endpoint: {}", other.name()),
+                )),
             }
         })();
         match outcome {
@@ -738,9 +727,9 @@ impl TcpService {
     }
 }
 
-/// 控制面路径判定（`main` 用它分派给 [`TcpService`] 还是文件能力）。
-pub fn is_tcp_path(path: &str) -> bool {
-    path.starts_with("/tcp-")
+/// 控制面 op 判定（`main` 用它分派给 [`TcpService`] 还是文件能力）。
+pub fn is_tcp_op(op: Op) -> bool {
+    op.is_tcp()
 }
 
 /// 绑定并 listen 一个 AF_VSOCK 端口。
@@ -1251,147 +1240,6 @@ fn wake_listener(runtime: &ListenerRuntime) {
     let _ = TcpStream::connect_timeout(&target, Duration::from_millis(50));
 }
 
-/// TCP 端点的参数：query 与 JSON body 合并（query 优先），数字/布尔都归一成字符串。
-#[derive(Debug)]
-struct Params {
-    values: HashMap<String, String>,
-}
-
-impl Params {
-    fn from_request(request: &Request) -> Result<Self, CapError> {
-        let mut values: HashMap<String, String> = request.query.iter().cloned().collect();
-        if !request.body.is_empty() {
-            let parsed = json::parse(&request.body).map_err(|error| {
-                CapError::new(
-                    "EINVAL",
-                    format!("tcp endpoint request body is not valid JSON: {error}"),
-                )
-            })?;
-            let Value::Object(entries) = parsed else {
-                return Err(CapError::new(
-                    "EINVAL",
-                    "tcp endpoint request body must be a JSON object",
-                ));
-            };
-            for (key, value) in entries {
-                let text = match value {
-                    Value::String(text) => text,
-                    Value::Number(number) => {
-                        if number.fract() == 0.0
-                            && number >= i64::MIN as f64
-                            && number <= i64::MAX as f64
-                        {
-                            format!("{}", number as i64)
-                        } else {
-                            format!("{number}")
-                        }
-                    }
-                    Value::Bool(flag) => {
-                        if flag {
-                            "1".to_string()
-                        } else {
-                            "0".to_string()
-                        }
-                    }
-                    Value::Null => continue,
-                    _ => {
-                        return Err(CapError::new(
-                            "EINVAL",
-                            format!("tcp endpoint parameter {key} must be a scalar"),
-                        ))
-                    }
-                };
-                values.insert(key, text);
-            }
-        }
-        Ok(Self { values })
-    }
-
-    fn get(&self, name: &str) -> Option<&str> {
-        self.values.get(name).map(String::as_str)
-    }
-
-    fn required(&self, name: &str) -> Result<&str, CapError> {
-        self.get(name)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| CapError::new("EINVAL", format!("missing parameter: {name}")))
-    }
-
-    fn u32_value(&self, name: &str) -> Result<u32, CapError> {
-        let raw = self.required(name)?;
-        raw.parse::<u32>().map_err(|_| {
-            CapError::new(
-                "EINVAL",
-                format!("{name} must be a non-negative integer: {raw}"),
-            )
-        })
-    }
-
-    /// 端口。`allow_zero` 只给 listen 用（0 = 让内核分配一个真实端口）。
-    fn port(&self, name: &str, allow_zero: bool) -> Result<u16, CapError> {
-        let raw = self.required(name)?;
-        let port = raw.parse::<u16>().map_err(|_| {
-            CapError::new(
-                "EINVAL",
-                format!("{name} must be an integer in 0..65535: {raw}"),
-            )
-        })?;
-        if port == 0 && !allow_zero {
-            return Err(CapError::new("EINVAL", format!("{name} must not be 0")));
-        }
-        Ok(port)
-    }
-
-    /// 毫秒数：缺省用 `default`，超过 `max` 截到 `max`，负数/非数字报 EINVAL。
-    fn milliseconds(&self, name: &str, default: u64, max: u64) -> Result<u64, CapError> {
-        match self.get(name) {
-            None => Ok(default),
-            Some(raw) => {
-                let value = raw.parse::<i64>().map_err(|_| {
-                    CapError::new(
-                        "EINVAL",
-                        format!("{name} must be an integer number of milliseconds: {raw}"),
-                    )
-                })?;
-                if value < 0 {
-                    return Err(CapError::new(
-                        "EINVAL",
-                        format!("{name} must not be negative: {raw}"),
-                    ));
-                }
-                Ok((value as u64).min(max))
-            }
-        }
-    }
-
-    fn flag(&self, name: &str, default: bool) -> Result<bool, CapError> {
-        match self.get(name) {
-            None => Ok(default),
-            Some("1") | Some("true") | Some("yes") => Ok(true),
-            Some("0") | Some("false") | Some("no") => Ok(false),
-            Some(other) => Err(CapError::new(
-                "EINVAL",
-                format!("{name} must be true or false: {other}"),
-            )),
-        }
-    }
-
-    fn host(&self, default: Ipv4Addr) -> Result<Ipv4Addr, CapError> {
-        match self.get("host") {
-            None => Ok(default),
-            Some("localhost") => Ok(Ipv4Addr::LOCALHOST),
-            Some(raw) => raw.parse::<Ipv4Addr>().map_err(|_| {
-                CapError::new(
-                    "EINVAL",
-                    format!(
-                        "host only accepts IPv4 literals or localhost (guest loopback only): {raw}"
-                    ),
-                )
-            }),
-        }
-    }
-}
-
 /// token 的随机种子：时间 + pid。token 不是凭证，只要不同 capd 实例的 token 不会
 /// 撞（撞了也只是"接错连接"这种内部错误，不是安全问题）。
 fn seed_rng() -> u64 {
@@ -1405,6 +1253,8 @@ fn seed_rng() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::BodyKind;
+    use crate::json::{self, Value};
     use std::net::Shutdown;
     use std::sync::mpsc;
 
@@ -1441,21 +1291,62 @@ mod tests {
         (client, server)
     }
 
-    fn make_request(path: &str, query: &[(&str, &str)], body: &[u8]) -> Request {
-        Request {
-            method: if body.is_empty() {
-                "GET".to_string()
-            } else {
-                "POST".to_string()
-            },
-            path: path.to_string(),
-            query: query
-                .iter()
-                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                .collect(),
-            body: body.to_vec(),
-            keep_alive: true,
+    /// 一条请求的测试夹具：params JSON 与 body 都是拥有的，`request()` 借用它们。
+    struct Fixture {
+        op: Op,
+        params: String,
+        body: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn request(&self) -> Request<'_> {
+            Request {
+                op: self.op,
+                params: Params::new(self.params.as_bytes()).expect("test params must be valid"),
+                body: &self.body,
+            }
         }
+    }
+
+    fn make_request(op: Op, pairs: &[(&str, &str)], body: &[u8]) -> Fixture {
+        let mut params = String::from("{");
+        for (index, (key, value)) in pairs.iter().enumerate() {
+            if index > 0 {
+                params.push(',');
+            }
+            params.push_str(&json_string(key));
+            params.push(':');
+            params.push_str(&json_string(value));
+        }
+        params.push('}');
+        Fixture {
+            op,
+            params,
+            body: body.to_vec(),
+        }
+    }
+
+    fn assert_ok(reply: &Reply) {
+        assert!(
+            !reply.error,
+            "expected a successful reply, got {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+
+    fn assert_failed(reply: &Reply) {
+        assert!(
+            reply.error,
+            "expected an error reply, got {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+
+    /// 空体成功响应（v3 没有 204 状态码：空体就是空体）。
+    fn assert_empty(reply: &Reply) {
+        assert_ok(reply);
+        assert_eq!(reply.kind, BodyKind::Empty);
+        assert!(reply.body.is_empty(), "an empty reply must carry no body");
     }
 
     fn reply_json(reply: &Reply) -> Value {
@@ -1883,22 +1774,25 @@ mod tests {
     }
 
     #[test]
-    fn tcp_paths_are_recognized() {
-        assert!(is_tcp_path("/tcp-connect"));
-        assert!(is_tcp_path("/tcp-accept"));
-        assert!(!is_tcp_path("/stat"));
-        assert!(!is_tcp_path("/tcp"));
+    fn tcp_ops_are_recognized() {
+        assert!(is_tcp_op(Op::TcpConnect));
+        assert!(is_tcp_op(Op::TcpAccept));
+        assert!(!is_tcp_op(Op::Stat));
+        assert!(!is_tcp_op(Op::ProcPoll));
     }
 
     #[test]
     fn connect_endpoint_without_data_plane_is_enodev() {
         let service = TcpService::new();
-        let reply = service.handle(&make_request(
-            "/tcp-connect",
-            &[],
-            br#"{"host":"127.0.0.1","port":1234}"#,
-        ));
-        assert_eq!(reply.status, 500);
+        let reply = service.handle(
+            &make_request(
+                Op::TcpConnect,
+                &[("host", "127.0.0.1"), ("port", "1234")],
+                b"",
+            )
+            .request(),
+        );
+        assert_failed(&reply);
         assert!(reply.error);
         let body = reply_json(&reply);
         assert_eq!(reply_field(&body, "code").as_str(), Some("ENODEV"));
@@ -1907,20 +1801,24 @@ mod tests {
     #[test]
     fn connect_endpoint_validates_params_before_data_plane() {
         let service = TcpService::new();
-        let reply = service.handle(&make_request("/tcp-connect", &[("port", "70000")], b""));
-        assert_eq!(reply.status, 500);
+        let reply =
+            service.handle(&make_request(Op::TcpConnect, &[("port", "70000")], b"").request());
+        assert_failed(&reply);
         let body = reply_json(&reply);
         assert_eq!(reply_field(&body, "code").as_str(), Some("EINVAL"));
 
-        let reply = service.handle(&make_request("/tcp-connect", &[("port", "0")], b""));
+        let reply = service.handle(&make_request(Op::TcpConnect, &[("port", "0")], b"").request());
         let body = reply_json(&reply);
         assert_eq!(reply_field(&body, "code").as_str(), Some("EINVAL"));
 
-        let reply = service.handle(&make_request(
-            "/tcp-connect",
-            &[("port", "1234"), ("host", "example.com")],
-            b"",
-        ));
+        let reply = service.handle(
+            &make_request(
+                Op::TcpConnect,
+                &[("port", "1234"), ("host", "example.com")],
+                b"",
+            )
+            .request(),
+        );
         let body = reply_json(&reply);
         assert_eq!(reply_field(&body, "code").as_str(), Some("EINVAL"));
     }
@@ -1928,17 +1826,19 @@ mod tests {
     #[test]
     fn close_and_unlisten_report_enoent_for_unknown_ids() {
         let service = TcpService::new();
-        let reply = service.handle(&make_request("/tcp-close", &[], br#"{"token":"deadbeef"}"#));
+        let reply =
+            service.handle(&make_request(Op::TcpClose, &[("token", "deadbeef")], b"").request());
         assert_eq!(
             reply_json(&reply).get("code").and_then(Value::as_str),
             Some("ENOENT")
         );
-        let reply = service.handle(&make_request("/tcp-unlisten", &[("listener", "9")], b""));
+        let reply =
+            service.handle(&make_request(Op::TcpUnlisten, &[("listener", "9")], b"").request());
         assert_eq!(
             reply_json(&reply).get("code").and_then(Value::as_str),
             Some("ENOENT")
         );
-        let reply = service.handle(&make_request("/tcp-close", &[], b""));
+        let reply = service.handle(&make_request(Op::TcpClose, &[], b"").request());
         assert_eq!(
             reply_json(&reply).get("code").and_then(Value::as_str),
             Some("EINVAL")
@@ -1948,8 +1848,8 @@ mod tests {
     #[test]
     fn stats_endpoint_reports_registry_state() {
         let service = TcpService::new();
-        let reply = service.handle(&make_request("/tcp-stats", &[], b""));
-        assert_eq!(reply.status, 200);
+        let reply = service.handle(&make_request(Op::TcpStats, &[], b"").request());
+        assert_ok(&reply);
         let body = reply_json(&reply);
         assert!(body.get("pending").is_some());
         assert!(body.get("listeners").is_some());
@@ -1957,10 +1857,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tcp_endpoint_is_404() {
+    fn unknown_tcp_endpoint_is_rejected() {
         let service = TcpService::new();
-        let reply = service.handle(&make_request("/tcp-nope", &[], b""));
-        assert_eq!(reply.status, 404);
+        // 非 TCP op 不该被路由到 TCP 控制面：EINVAL 而不是假装成功。
+        let reply = service.handle(&make_request(Op::Stat, &[], b"").request());
+        assert_failed(&reply);
+        let body = reply_json(&reply);
+        assert_eq!(reply_field(&body, "code").as_str(), Some("EINVAL"));
     }
 
     /// 打开 data_plane 标志（宿主上没有 vsock），验证端点层的成功路径与 JSON 形状。
@@ -1971,15 +1874,10 @@ mod tests {
     }
 
     #[test]
-    fn listen_accept_and_close_endpoints_work_through_http_shapes() {
+    fn listen_accept_and_close_endpoints_work_end_to_end() {
         let service = service_with_fake_data_plane();
-        let reply = service.handle(&make_request("/tcp-listen", &[], br#"{"port":0}"#));
-        assert_eq!(
-            reply.status,
-            200,
-            "body={}",
-            String::from_utf8_lossy(&reply.body)
-        );
+        let reply = service.handle(&make_request(Op::TcpListen, &[("port", "0")], b"").request());
+        assert_ok(&reply);
         let body = reply_json(&reply);
         let listener = match reply_field(&body, "listener") {
             Value::Number(number) => *number as u32,
@@ -1995,17 +1893,15 @@ mod tests {
         let mut client = TcpStream::connect(("127.0.0.1", port)).expect("guest connect");
         client.write_all(b"hello").expect("client write");
         let listener_text = listener.to_string();
-        let reply = service.handle(&make_request(
-            "/tcp-accept",
-            &[("listener", listener_text.as_str()), ("waitMs", "2000")],
-            b"",
-        ));
-        assert_eq!(
-            reply.status,
-            200,
-            "body={}",
-            String::from_utf8_lossy(&reply.body)
+        let reply = service.handle(
+            &make_request(
+                Op::TcpAccept,
+                &[("listener", listener_text.as_str()), ("waitMs", "2000")],
+                b"",
+            )
+            .request(),
         );
+        assert_ok(&reply);
         let body = reply_json(&reply);
         let token = reply_field(&body, "token")
             .as_str()
@@ -2013,106 +1909,103 @@ mod tests {
             .to_string();
 
         // accept 只交 token，不取走 pending：数据面还没接入前 /tcp-close 仍能取消它。
-        let reply = service.handle(&make_request(
-            "/tcp-close",
-            &[],
-            format!("{{\"token\":{}}}", json_string(&token)).as_bytes(),
-        ));
-        assert_eq!(reply.status, 204);
-        let reply = service.handle(&make_request(
-            "/tcp-close",
-            &[],
-            format!("{{\"token\":{}}}", json_string(&token)).as_bytes(),
-        ));
-        assert_eq!(reply.status, 500);
+        let reply = service
+            .handle(&make_request(Op::TcpClose, &[("token", token.as_str())], b"").request());
+        assert_empty(&reply);
+        let reply = service
+            .handle(&make_request(Op::TcpClose, &[("token", token.as_str())], b"").request());
+        assert_failed(&reply);
 
-        let reply = service.handle(&make_request(
-            "/tcp-unlisten",
-            &[("listener", listener_text.as_str())],
-            b"",
-        ));
-        assert_eq!(reply.status, 204);
+        let reply = service.handle(
+            &make_request(
+                Op::TcpUnlisten,
+                &[("listener", listener_text.as_str())],
+                b"",
+            )
+            .request(),
+        );
+        assert_empty(&reply);
     }
 
     #[test]
-    fn accept_endpoint_returns_204_when_nothing_arrives() {
+    fn accept_endpoint_returns_an_empty_reply_when_nothing_arrives() {
         let service = service_with_fake_data_plane();
-        let reply = service.handle(&make_request("/tcp-listen", &[], br#"{"port":0}"#));
+        let reply = service.handle(&make_request(Op::TcpListen, &[("port", "0")], b"").request());
         let body = reply_json(&reply);
         let listener = match reply_field(&body, "listener") {
             Value::Number(number) => *number as u32,
             other => panic!("listener is not a number: {other:?}"),
         };
         let listener_text = listener.to_string();
-        let reply = service.handle(&make_request(
-            "/tcp-accept",
-            &[("listener", listener_text.as_str()), ("waitMs", "60")],
-            b"",
-        ));
-        assert_eq!(reply.status, 204);
-        let reply = service.handle(&make_request(
-            "/tcp-unlisten",
-            &[("listener", listener_text.as_str())],
-            b"",
-        ));
-        assert_eq!(reply.status, 204);
+        let reply = service.handle(
+            &make_request(
+                Op::TcpAccept,
+                &[("listener", listener_text.as_str()), ("waitMs", "60")],
+                b"",
+            )
+            .request(),
+        );
+        assert_empty(&reply);
+        let reply = service.handle(
+            &make_request(
+                Op::TcpUnlisten,
+                &[("listener", listener_text.as_str())],
+                b"",
+            )
+            .request(),
+        );
+        assert_empty(&reply);
     }
 
     #[test]
     fn close_endpoint_cancels_pending_token() {
         let (port, server) = spawn_echo_server();
         let service = service_with_fake_data_plane();
-        let reply = service.handle(&make_request(
-            "/tcp-connect",
-            &[],
-            format!("{{\"port\":{port}}}").as_bytes(),
-        ));
-        assert_eq!(
-            reply.status,
-            200,
-            "body={}",
-            String::from_utf8_lossy(&reply.body)
-        );
+        let port_text = port.to_string();
+        let reply = service
+            .handle(&make_request(Op::TcpConnect, &[("port", port_text.as_str())], b"").request());
+        assert_ok(&reply);
         let body = reply_json(&reply);
         let token = reply_field(&body, "token")
             .as_str()
             .expect("token")
             .to_string();
-        let reply = service.handle(&make_request(
-            "/tcp-close",
-            &[],
-            format!("{{\"token\":{}}}", json_string(&token)).as_bytes(),
-        ));
-        assert_eq!(reply.status, 204);
-        let reply = service.handle(&make_request(
-            "/tcp-close",
-            &[],
-            format!("{{\"token\":{}}}", json_string(&token)).as_bytes(),
-        ));
-        assert_eq!(reply.status, 500);
+        let reply = service
+            .handle(&make_request(Op::TcpClose, &[("token", token.as_str())], b"").request());
+        assert_empty(&reply);
+        let reply = service
+            .handle(&make_request(Op::TcpClose, &[("token", token.as_str())], b"").request());
+        assert_failed(&reply);
         let _ = server.join();
     }
 
     #[test]
-    fn params_merge_query_and_json_body() {
-        let request = make_request(
-            "/tcp-connect",
-            &[("host", "127.0.0.2")],
-            br#"{"port":8080,"noDelay":false}"#,
+    fn params_come_from_the_params_object() {
+        // v3 只有一份标量参数：params JSON（不再有 query 与 body JSON 的合并）。
+        let fixture = make_request(
+            Op::TcpConnect,
+            &[
+                ("host", "127.0.0.2"),
+                ("port", "8080"),
+                ("noDelay", "false"),
+            ],
+            b"",
         );
-        let params = Params::from_request(&request).expect("params");
+        let request = fixture.request();
+        let params = &request.params;
         assert_eq!(params.get("host"), Some("127.0.0.2"));
         assert_eq!(params.port("port", false).expect("port"), 8080);
-        assert!(!params.flag("noDelay", true).expect("flag"));
+        assert!(!params.flag_or("noDelay", true).expect("flag"));
         assert_eq!(params.milliseconds("waitMs", 15, 30).expect("wait"), 15);
     }
 
     #[test]
-    fn params_reject_bad_json() {
-        let request = make_request("/tcp-connect", &[], b"{not json}");
-        assert_eq!(Params::from_request(&request).unwrap_err().code, "EINVAL");
-        let request = make_request("/tcp-connect", &[], b"[1,2]");
-        assert_eq!(Params::from_request(&request).unwrap_err().code, "EINVAL");
+    fn params_must_be_a_flat_scalar_object() {
+        assert!(Params::new(b"{not json}").is_err());
+        assert!(Params::new(b"[1,2]").is_err());
+        assert!(Params::new(br#"{"host":["127.0.0.2"]}"#).is_err());
+        // 扁平标量对象是唯一合法形状。
+        assert!(Params::new(br#"{"port":8080}"#).is_ok());
     }
 
     #[test]

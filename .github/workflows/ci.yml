@@ -69,3 +69,15 @@ jobs:
           "$NODE" --test packages/plugin-preview/test/*.test.mjs
           "$NODE" --test packages/plugin-files/test/*.test.mjs
           (cd packages/node-runtime && "$NODE" --test test/*.test.mjs)
+
+      # capd 的 Rust 代码有一半在 `#[cfg(target_os = "linux")]` / `#[cfg(unix)]` 里：
+      # 在 Windows 上 `cargo check` / `cargo test` 根本不编译那些分支，v3 协议重写时
+      # 就漏掉了一处对已删函数的调用（`fs.rs` 的 `kill_request`），直到交叉编译才暴露。
+      # 所以 CI 必须跑：host 单测（覆盖 unix 分支）+ fmt + 交叉目标检查（覆盖 aarch64）。
+      - name: Rust checks (capd)
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path packages/capd/Cargo.toml --check
+          cargo test --manifest-path packages/capd/Cargo.toml
+          rustup target add aarch64-unknown-linux-musl
+          cargo check --manifest-path packages/capd/Cargo.toml --target aarch64-unknown-linux-musl

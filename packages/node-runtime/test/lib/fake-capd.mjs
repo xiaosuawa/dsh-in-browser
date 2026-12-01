@@ -1,6 +1,7 @@
 /**
- * 测试用的"假 capd"：同时实现同步 lane（`sync()`）与异步 lane（`fetch()`），端点形状、
- * 错误体、`/statv` 与 `/readv` 的二进制协议都按 `packages/capd/src/fs.rs` 的真实契约来。
+ * 测试用的"假 capd"：同时实现同步 lane（`sync()`）与异步 lane（`request()`），op 名、
+ * 错误体（throw 带 code 的 Error）、`statv` 与 `readv` 的二进制协议都按
+ * `packages/capd/src/fs.rs` 的真实契约来（v3：op 是码位，params 是标量对象）。
  * 同步 lane 用 `Atomics.wait` 真阻塞，异步 lane 用 `setTimeout` 让出事件循环，
  * "心跳"测试才有意义（microtask 包同步会饿死定时器）。
  */
@@ -11,20 +12,6 @@ import { READV_ERRORS } from "../../src/errno.ts";
 export { READV_ERRORS };
 
 const MAX_RANGE_BYTES = 8 * 1024 * 1024;
-const NUMERIC_QUERY = new Set([
-  "fd",
-  "flags",
-  "mode",
-  "position",
-  "length",
-  "offset",
-  "uid",
-  "gid",
-  "atime",
-  "mtime",
-  "recursive",
-  "force",
-]);
 
 const sleepSync = (delayMs) => {
   if (!(delayMs > 0)) return;
@@ -286,10 +273,7 @@ export function createFakeCapdTransport(options = {}) {
         return { path, stat: null, error: errorOf(error).code };
       }
     });
-    return new Response(JSON.stringify({ items }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
+    return { value: { items }, body: empty };
   };
 
   /** POST /readv：紧凑二进制 v1（u8 version | u16 count | count×[u32 length,u8 code] | payload）。 */
@@ -331,64 +315,41 @@ export function createFakeCapdTransport(options = {}) {
       body.set(payload, offset);
       offset += payload.byteLength;
     }
-    return new Response(body, {
-      status: 200,
-      headers: { "content-type": "application/octet-stream" },
-    });
+    return { value: undefined, body };
   };
 
-  /** 异步 lane：capd 的 HTTP 形状（path 直接是端点名）。 */
-  const fetchLane = async (input, init = {}) => {
+  /**
+   * 异步 lane（v3：op + 标量 params + 原始 body → `{value, body}`）。
+   *
+   * 错误按 capd 的真实契约 **throw** 带 `code`/`path`/`syscall` 的 Error（不是返回状态码）。
+   */
+  const request = async (op, params = {}, body = empty) => {
     calls.async += 1;
-    const url = new URL(input, "http://capd");
-    const method = url.pathname.replace(/^\//u, "");
-    const body = init.body === undefined ? empty : new Uint8Array(init.body);
-    calls.byMethod[method] = (calls.byMethod[method] ?? 0) + 1;
+    calls.byMethod[op] = (calls.byMethod[op] ?? 0) + 1;
     // 真 setTimeout：等待期间事件循环可以跑定时器（这正是异步 lane 与同步 lane 的区别）。
     await delay(asyncLatencyMs);
     if (options.failFetch === true) {
-      return new Response(
-        JSON.stringify({ code: "EIO", message: "fake capd fetch 失败（测试注入）" }),
-        {
-          status: 500,
-          headers: { "content-type": "application/json" },
-        },
-      );
+      throw Object.assign(new Error("fake capd async lane failed (test injection)"), {
+        code: "EIO",
+      });
     }
-    if (method === "statv") {
+    if (op === "statv") {
       calls.statv += 1;
       calls.statvPaths += (JSON.parse(new TextDecoder().decode(body)).paths ?? []).length;
       return statv(body);
     }
-    if (method === "readv") {
+    if (op === "readv") {
       calls.readv += 1;
       const paths = JSON.parse(new TextDecoder().decode(body)).paths ?? [];
       calls.readvPaths += paths.length;
       return readv(body);
     }
-    const params = {};
-    for (const [key, value] of url.searchParams.entries()) {
-      params[key] = NUMERIC_QUERY.has(key) ? Number(value) : value;
-    }
     try {
-      const result = dispatch(method, params, body);
-      if (result.body.byteLength > 0) {
-        return new Response(result.body, {
-          status: 200,
-          headers: { "content-type": "application/octet-stream" },
-        });
-      }
-      if (result.value === null) return new Response(null, { status: 204 });
-      return new Response(JSON.stringify(result.value), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
+      const result = dispatch(op, params, body);
+      return { value: result.value, body: result.body };
     } catch (error) {
       const failure = errorOf(error);
-      return new Response(JSON.stringify({ code: failure.code, message: failure.message }), {
-        status: 500,
-        headers: { "content-type": "application/json" },
-      });
+      throw Object.assign(new Error(failure.message), { code: failure.code });
     }
   };
 
@@ -401,16 +362,6 @@ export function createFakeCapdTransport(options = {}) {
       sleepSync(syncLatencyMs);
       return dispatch(method, params, body);
     },
-    fetch: fetchLane,
-    /** 二进制 transport 的测试适配：把 op/params/body 翻成假 capd 的 URL 形状。 */
-    request(op, params = {}, body) {
-      const query = new URLSearchParams();
-      for (const [key, value] of Object.entries(params)) {
-        if (value !== undefined) query.set(key, String(value));
-      }
-      const init =
-        body === undefined || body.byteLength === 0 ? { method: "GET" } : { method: "POST", body };
-      return fetchLane(`http://capd/${op}${query.size === 0 ? "" : `?${query.toString()}`}`, init);
-    },
+    request,
   };
 }

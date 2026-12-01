@@ -13,7 +13,7 @@ import { encodeWireResponse } from "../src/capability/wire.ts";
 const encoder = new TextEncoder();
 
 const frameOf = (id, text) =>
-  encodeWireResponse({ id, status: 200, kind: "binary", body: encoder.encode(text) });
+  encodeWireResponse({ id, error: false, kind: "binary", body: encoder.encode(text) });
 
 const socketOf = (chunks) => ({
   readable: new ReadableStream({
@@ -56,4 +56,27 @@ test("帧中途关闭：报错而不是返回半帧", async () => {
   const bytes = frameOf(4, "hello");
   const socket = socketOf([bytes.subarray(0, 10)]);
   await assert.rejects(readWireFrame(socket, 1_000), /closed mid-frame/u);
+});
+
+test("整帧落在一次 read 里：直接返回缓冲区的视图（不复制）", async () => {
+  const bytes = frameOf(5, "view");
+  const socket = socketOf([bytes]);
+  const frame = await readWireFrame(socket, 1_000);
+  assert.deepEqual(frame, bytes);
+  // 同一个底层缓冲区、同一个偏移：热路径上不多拷一份。
+  assert.equal(frame.buffer, bytes.buffer);
+  assert.equal(frame.byteOffset, bytes.byteOffset);
+});
+
+test("读超时：一条连接的读取共用一个 deadline，超时后连接作废", async () => {
+  // 永远不吐数据的 readable：不 pull 任何 chunk。
+  const socket = {
+    readable: new ReadableStream({ pull() {} }),
+    writable: new WritableStream(),
+  };
+  const startedAt = Date.now();
+  await assert.rejects(readWireFrame(socket, 60), /timed out/u);
+  assert.ok(Date.now() - startedAt < 1_000, "超时必须按时返回，不能挂在 read 上");
+  // 连接已作废：下一次读取立刻失败（不会把半帧留在状态里）。
+  await assert.rejects(readWireFrame(socket, 60));
 });

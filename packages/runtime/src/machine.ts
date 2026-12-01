@@ -46,8 +46,6 @@ export interface MachineOptions {
   readonly network?: {
     readonly mode: "off" | "wisp";
     readonly servers?: readonly string[];
-    /** DoH JSON endpoint；undefined → 默认 AliDNS，`"off"` 关闭。 */
-    readonly doh?: string;
   };
   /** 诊断日志（VM 内部在做什么）；默认关闭，调试代码可直接订阅。 */
   readonly onLog?: (message: string) => void;
@@ -177,10 +175,10 @@ export class WorkerMachine {
   }
 
   /**
-   * 把 capability 专用端口交给 VM worker。
+   * 把 capability **lane 中转端口**交给 VM worker。
    *
-   * 页面只做端口转移，不参与后续请求；Broker Worker 直接在这条端口上与 guest
-   * capability server 通信。
+   * 页面只做端口转移，不参与后续请求：Broker 在 VM Worker 里，host-worker 建出的每条 lane
+   * 都经这条端口注册过去，帧既不经过页面、也不经过 host-worker 的转发循环。
    */
   attachCapability(port: MessagePort): void {
     this.worker.postMessage({ type: "cap-port", port } satisfies MainToWorker, [port]);

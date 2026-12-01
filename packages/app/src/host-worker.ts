@@ -22,11 +22,7 @@ import {
   type GuestPtyOpenFrame,
   type PageRuntimeAssets,
 } from "@dshweb/runtime/protocol";
-import {
-  CapabilityBroker,
-  capabilityBrokerStats,
-  PAGE_CLIENT_ID,
-} from "@dshweb/runtime/capability/broker";
+import { PAGE_CLIENT_ID } from "@dshweb/runtime/capability/broker";
 import { ptyChildSeqOf, ptyLocalIdOf, ptyWireId } from "@dshweb/runtime/pty-ids";
 import {
   capabilityStats,
@@ -61,77 +57,72 @@ interface WorkerScope {
 const scope = self as unknown as WorkerScope;
 
 /** 同步通道 + 异步 fetch；握手消息由它自己消费。 */
-// 本 Worker 同时是 Broker 宿主（host-worker 拓扑）：DSH 主客户端与 Broker 之间是一条
-// 本地 MessageChannel（同线程、不经过页面）；Broker 只把帧转发给 VM Worker 的端口。
-// Broker 在这里绝不 `Atomics.wait`（它只 await VM 回帧），所以本线程可以安全地
-// 承载同步 lane 的转发循环。
+// Broker 在 VM Worker 里：本 Worker 只剩一条 **lane 中转端口** —— 端口仍由这里建（它是子
+// Worker MessageChannel 的创建者），但注册发生在 VM Worker 里，帧不再经过本线程。
 const capabilityLane = new MessageChannel();
 const capability = attachDshCapabilityClient(capabilityLane.port2 as unknown as MessagePort);
 /** 本 Worker 自己的 lane id（只给 profile 引导的异步 fs 用；不建同步 lane 语义）。 */
 const HOST_CLIENT_ID = "host";
-let capabilityBroker: CapabilityBroker | null = null;
-let brokerVmPort: MessagePort | null = null;
+/** host-worker → VM Worker 的 lane 中转端口。 */
+let vmLanePort: MessagePort | null = null;
+/** 页面 lane 先到、中转端口还没到时暂存在这里。 */
 let brokerPagePort: MessagePort | null = null;
 
-/** 等页面把 VM / page 端口送来后建 Broker（两条端口到达顺序不定）。 */
-const connectCapabilityBroker = (): void => {
-  if (capabilityBroker !== null || brokerVmPort === null) return;
-  const broker = new CapabilityBroker({ vmPort: brokerVmPort });
-  // 本 Worker 自己的 lane 只给 profile 引导用（异步 request，绝不 Atomics.wait）。
-  broker.registerLane(HOST_CLIENT_ID, capabilityLane.port1);
-  if (brokerPagePort !== null) broker.registerLane(PAGE_CLIENT_ID, brokerPagePort);
-  brokerPagePort = null;
-  capabilityBroker = broker;
+/**
+ * 注册一条 capability lane：把端口转给 VM Worker 里的 Broker。
+ *
+ * 端口由本 Worker 建（子 Worker 的 MessageChannel），交给"处理能力帧的那一侧"。
+ * 端口 transfer 前排队在它上面的帧（客户端 `sync-init`）在 VM Worker 注册后照常投递。
+ */
+const registerCapabilityLane = (id: string, port: MessagePort): void => {
+  const relay = vmLanePort;
+  if (relay === null) {
+    try {
+      port.close();
+    } catch {
+      // 已经关了。
+    }
+    throw new Error(
+      "the capability broker is not connected; the child process cannot read or write files",
+    );
+  }
+  relay.postMessage({ op: "register", id, port }, [port]);
 };
 
+/** 注销一条 lane（转交同一条消息）。 */
+const detachCapabilityLane = (id: string): void => {
+  vmLanePort?.postMessage({ op: "detach", id });
+};
+
+/** Broker 是否已经可用（VM Worker 里的中转端口已接上）。 */
+const capabilityBrokerReady = (): boolean => vmLanePort !== null;
+
 scope.addEventListener("message", (event: MessageEvent<unknown>): void => {
-  const data = event.data as { type?: string; role?: string; port?: MessagePort } | null;
-  if (data?.type !== "dshweb-cap-port" || !(data.port instanceof MessagePort)) return;
-  if (data.role === "vm") {
-    brokerVmPort = data.port;
-    connectCapabilityBroker();
+  const data = event.data as {
+    type?: string;
+    role?: string;
+    port?: MessagePort;
+  } | null;
+  if (data?.type === "dshweb-lane-relay" && data.port instanceof MessagePort) {
+    vmLanePort = data.port;
+    // 本 Worker 自己的 lane 与页面 lane 立刻转交；子运行时的 lane 在各自 boot 时注册。
+    registerCapabilityLane(HOST_CLIENT_ID, capabilityLane.port1);
+    if (brokerPagePort !== null) {
+      const page = brokerPagePort;
+      brokerPagePort = null;
+      registerCapabilityLane(PAGE_CLIENT_ID, page);
+    }
+    console.log(
+      "[host-worker] capability broker runs in the VM worker; lanes are transferred there",
+    );
     return;
   }
+  if (data?.type !== "dshweb-cap-port" || !(data.port instanceof MessagePort)) return;
   if (data.role === "page") {
-    if (capabilityBroker === null) {
-      brokerPagePort = data.port;
-    } else {
-      capabilityBroker.registerLane(PAGE_CLIENT_ID, data.port);
-    }
+    if (vmLanePort === null) brokerPagePort = data.port;
+    else registerCapabilityLane(PAGE_CLIENT_ID, data.port);
   }
 });
-
-// 诊断入口：Broker 侧 VM 往返样本（含 DSH 子进程与页面 lane）。
-(globalThis as { __dshwebBrokerStats?: () => unknown }).__dshwebBrokerStats = () => ({
-  vmRequests: capabilityBrokerStats.vmRequests,
-  vmLatency: [...capabilityBrokerStats.vmLatency],
-});
-
-/**
- * 诊断（仅 dev）：每 200 次 VM 往返打一行摘要，回答"每次 capability 里
- * Broker→VM→vsock→capd→回来"占多少。生产构建里 `import.meta.env.DEV` 为 false，
- * 整段会被 tree-shake 掉；不改任何转发语义。
- */
-if (import.meta.env.DEV) {
-  let printed = 0;
-  const pick = (sorted: readonly number[], p: number): string => {
-    if (sorted.length === 0) return "?";
-    const index = Math.min(
-      sorted.length - 1,
-      Math.max(0, Math.ceil((p / 100) * sorted.length) - 1),
-    );
-    return (sorted[index] as number).toFixed(3);
-  };
-  setInterval(() => {
-    const stats = capabilityBrokerStats;
-    if (stats.vmRequests < printed + 200) return;
-    printed = stats.vmRequests;
-    const sorted = [...stats.vmLatency].sort((left, right) => left - right);
-    console.log(
-      `[host-worker] broker: ${String(stats.vmRequests)} VM round trips: p50=${pick(sorted, 50)} ms p90=${pick(sorted, 90)} ms p99=${pick(sorted, 99)} ms`,
-    );
-  }, 500);
-}
 
 /**
  * 事件循环心跳（诊断，不参与控制流）。
@@ -240,9 +231,10 @@ const CAPABILITY_LANE_BYTES = SYNC_DATA_BYTES_SUB;
  * 必须保留：Worker 里的 stdout/stderr/console 不进页面时，失败现场只剩前端一句
  * "本轮运行失败"，堆栈完全看不到。
  *
- * 合批：DSH 的 stdout/stderr 按行来，逐行 `postMessage` 会把 Broker 转发循环
- * 切成碎片。这里按 tick 合并成一次任务发送（一次最多 500 条），保序、不丢尾部；终态
- * （DSH 退出 / 启动失败）显式 `flushDshLogs()`，保证失败摘要前日志已经在页面上。
+ * 合批：DSH 的 stdout/stderr 按行来，逐行 `postMessage` 会把宿主事件循环
+ * （RuntimeHost / pty 与线程 relay）切成碎片。这里按 tick 合并成一次任务发送（一次最多
+ * 500 条），保序、不丢尾部；终态（DSH 退出 / 启动失败）显式 `flushDshLogs()`，保证失败
+ * 摘要前日志已经在页面上。
  */
 const dshLogBatcher = createLogBatcher<DshLogEntry>({
   send: (entry) => scope.postMessage({ type: "dshweb-dsh-log", ...entry }),
@@ -298,8 +290,8 @@ const machineReady = new Promise<void>((resolve) => {
 type LlmConfig = DshLlmOptions;
 let llmConfig: LlmConfig | undefined;
 let resolveLlm: (() => void) | undefined;
-/** 页面下发的 host 级外网配置（wisp servers + 可选 DoH）；所有 runtime-host 共用。 */
-let networkConfig: { readonly servers: readonly string[]; readonly doh?: string } | undefined;
+/** 页面下发的 host 级外网配置（wisp servers）；所有 runtime-host 共用。 */
+let networkConfig: { readonly servers: readonly string[] } | undefined;
 const llmReady = new Promise<void>((resolve) => {
   resolveLlm = resolve;
 });
@@ -312,14 +304,12 @@ scope.addEventListener("message", (event) => {
     modelName?: string;
     port?: MessagePort;
     servers?: readonly string[];
-    doh?: string;
   };
   if (data?.type === "dshweb-network" && Array.isArray(data.servers)) {
     networkConfig = {
       servers: data.servers.filter(
         (server): server is string => typeof server === "string" && server !== "",
       ),
-      ...(typeof data.doh === "string" ? { doh: data.doh } : {}),
     };
   }
   if (data?.type === "dshweb-machine-ready") resolveMachineReady?.();
@@ -556,7 +546,7 @@ const startGuestCommand = (frame: GuestCommandStartFrame): void => {
   }
   // 子进程各有自己的 capability lane；Broker 还没接上时注册 lane 会直接抛错。
   // 这里提前给出能看懂的原因，而不是把 "capability broker is not connected" 甩给用户。
-  if (!capability.connected || capabilityBroker === null) {
+  if (!capability.connected || !capabilityBrokerReady()) {
     sendGuestReply({
       v: 1,
       kind: "cmd",
@@ -733,15 +723,15 @@ const createChildThreadService = (
     assets: { index: assets.index, nodeLib: assets.nodeLib, dshIndex: assets.dshIndex },
     mountPath: DSH_TREE,
     attachClient: (clientId, port) => {
-      const broker = capabilityBroker;
-      if (broker === null) {
+      // 线程 lane 与其它 lane 同一条路：端口转交给 VM Worker 里的 Broker 注册。
+      if (!capabilityBrokerReady()) {
         throw new Error(
           "the capability broker is not connected; cannot register a thread capability lane",
         );
       }
-      broker.registerLane(clientId, port);
+      registerCapabilityLane(clientId, port);
     },
-    detachClient: (clientId) => capabilityBroker?.detachLane(clientId),
+    detachClient: (clientId) => detachCapabilityLane(clientId),
     onLog: (message) => console.log(`[host-worker] thread: ${message}`),
   });
   service.attach(channelLocal);
@@ -793,20 +783,19 @@ const ensureGuestCommandService = (): void => {
       },
       transport: {
         attach: (clientId) => {
-          const broker = capabilityBroker;
-          if (broker === null) {
+          if (!capabilityBrokerReady()) {
             throw new Error(
               "the capability broker is not connected yet; the child process cannot read or write files",
             );
           }
           const channel = new MessageChannel();
-          // 端口一端在 Broker 注册成独立 lane；另一端随 boot 帧转给子 Worker。
-          broker.registerLane(clientId, channel.port2);
+          // 端口一端在 Broker 注册成独立 lane（转交给 VM Worker）；另一端随 boot 帧转给子 Worker。
+          registerCapabilityLane(clientId, channel.port2);
           // DOM MessagePort 的 onmessage 事件类型（MessageEvent）比 RuntimeMessagePort 的
           // 结构类型（RuntimeMessageEvent）更宽，运行时形状一致；这里只做边界类型归一。
           return channel.port1 as unknown as RuntimeMessagePort;
         },
-        detach: (clientId) => capabilityBroker?.detachLane(clientId),
+        detach: (clientId) => detachCapabilityLane(clientId),
       },
       onLog: (message) => console.log(`[host-worker] node-runtime: ${message}`),
     }),

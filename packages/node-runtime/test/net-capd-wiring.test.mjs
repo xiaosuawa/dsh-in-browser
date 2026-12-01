@@ -25,19 +25,13 @@ function createMockCapabilityClient(bridge) {
         query: params,
         body: undefined,
       });
-      const headers = response.headers ?? {};
-      const text = response.body === undefined ? "" : JSON.stringify(response.body);
-      return {
-        status: response.status,
-        headers: {
-          forEach(callback) {
-            for (const [key, value] of Object.entries(headers)) callback(value, key);
-          },
-        },
-        async text() {
-          return text;
-        },
-      };
+      // v3：失败是 throw（带 code），成功是 `{value, body}`（没有状态码/头）。
+      if (response.status >= 400 || (response.headers?.["x-dsh-cap-error"] ?? "") !== "") {
+        throw Object.assign(new Error(response.body?.message ?? "request failed"), {
+          code: response.body?.code ?? "EIO",
+        });
+      }
+      return { value: response.body, body: new Uint8Array(0) };
     },
     sync(method, params = {}) {
       calls.sync.push({ method, params });
@@ -57,19 +51,24 @@ function createMockCapabilityClient(bridge) {
   };
 }
 
-test("capd-control：POST /tcp-connect 走异步 fetch，错误码/头原样回来", async () => {
+test("capd-control：/tcp-connect 走异步 capability 请求，capd 的 errno 原样上抛", async () => {
   const bridge = createMockCapdBridge();
   const client = createMockCapabilityClient(bridge);
   const control = createCapdCapabilityControl(client);
   try {
-    const response = await control.request({
-      method: "POST",
-      path: "/tcp-connect",
-      body: { host: "127.0.0.1", port: 9999 },
-    });
-    assert.equal(response.status, 500);
-    assert.equal(response.headers["x-dsh-cap-error"], "1");
-    assert.equal(response.body.code, "ECONNREFUSED");
+    await assert.rejects(
+      () =>
+        control.request({
+          method: "POST",
+          path: "/tcp-connect",
+          body: { host: "127.0.0.1", port: 9999 },
+        }),
+      (error) => {
+        assert.equal(error.code, "ECONNREFUSED");
+        assert.equal(error.syscall, "connect");
+        return true;
+      },
+    );
     assert.equal(client.calls.request[0].op, "tcp-connect");
     assert.deepEqual(client.calls.request[0].params, { host: "127.0.0.1", port: "9999" });
   } finally {

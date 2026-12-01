@@ -1,6 +1,7 @@
 /**
  * guest 进程服务（VM Worker 内）：用 unkernel 的流式进程 API 提供 `child_process` 后端。
- * 只有 VM Worker 持有 `KernelInstance`，所以 `proc-*` op 在这里拦截、不转发 capd（capd 只做 fs）。
+ * 内核只在这个 Worker 手里（`WorkerKernel`），所以 `proc-*` op 在这里拦截、不转发 capd
+ * （capd 只做 fs）。
  *
  * **只有一条创建路径**：`proc-spawn`（真 guest 进程）。等待方式有两种，都是薄适配：
  *  - 流式：异步 `proc-poll`（`child_process.spawn`）；
@@ -53,9 +54,18 @@ interface ProcEntry {
   pumpDone: Promise<void>;
 }
 
+/**
+ * guest 进程服务用到的内核面：只有 `spawn`（`KernelInstance` 与 `WorkerKernel` 的这组重载
+ * 完全相同）。
+ *
+ * 不直接用 `KernelInstance` 是因为内核固定跑在内层 Worker（`WorkerKernel`），两个类各自带
+ * 私有字段、整类不可互换；这里只声明真正用到的方法，边界更小也更诚实。
+ */
+export type GuestProcessKernel = Pick<KernelInstance, "spawn">;
+
 export interface GuestProcessService {
   /** capability 二进制帧入口（VM Worker 拦截 `proc-*` op 时调用）。 */
-  handleWire(vm: KernelInstance, requestFrame: Uint8Array): Promise<Uint8Array>;
+  handleWire(vm: GuestProcessKernel, requestFrame: Uint8Array): Promise<Uint8Array>;
   /** 机器重开：收掉残留进程，但服务本身继续可用。 */
   reset(): void;
   disposeAll(): void;
@@ -331,7 +341,7 @@ export function createGuestProcessService(
   };
 
   const spawn = async (
-    vm: KernelInstance,
+    vm: GuestProcessKernel,
     params: Record<string, unknown>,
     body: Uint8Array | undefined,
   ): Promise<Response> => {
@@ -479,7 +489,7 @@ export function createGuestProcessService(
   };
 
   const dispatch = async (
-    vm: KernelInstance,
+    vm: GuestProcessKernel,
     op: string,
     params: Record<string, unknown>,
     body: Uint8Array | undefined,

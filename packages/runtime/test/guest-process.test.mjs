@@ -9,16 +9,31 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createGuestProcessService } from "../src/guest-process.ts";
-import { decodeResponseFrame, encodeWireRequest } from "../src/capability/wire.ts";
+import {
+  WIRE_HEADER_BYTES,
+  decodeWireHeader,
+  decodeWireResponse,
+  encodeWireRequest,
+} from "../src/capability/wire.ts";
 
 const enc = new TextEncoder();
 
 const frameFor = (op, params, body) =>
   encodeWireRequest({ id: 1, op, params, ...(body === undefined ? {} : { body }) });
 
-const decodeJson = (responseFrame) => {
-  const view = decodeResponseFrame(responseFrame);
-  return { status: view.status, body: JSON.parse(new TextDecoder().decode(view.body)) };
+/**
+ * 解一条响应帧：v3 没有状态码，只有 `FLAG_ERROR` 与 JSON 位。
+ * 返回 `{error, kind, body}`（body 是 JSON 解码后的值）。
+ */
+const decodeReply = (responseFrame) => {
+  const header = decodeWireHeader(responseFrame.subarray(0, WIRE_HEADER_BYTES));
+  const response = decodeWireResponse(header, responseFrame.subarray(WIRE_HEADER_BYTES));
+  const text = new TextDecoder().decode(response.body);
+  return {
+    error: response.error,
+    kind: response.kind,
+    body: text === "" ? undefined : JSON.parse(text),
+  };
 };
 
 const toBytes = (chunk) => (typeof chunk === "string" ? enc.encode(chunk) : chunk);
@@ -110,8 +125,8 @@ test("proc-spawn：JSON params 直接进 vm.spawn；body 写 stdin 并按 closeS
       enc.encode("input"),
     ),
   );
-  const { status, body } = decodeJson(response);
-  assert.equal(status, 200);
+  const { error, body } = decodeReply(response);
+  assert.equal(error, false);
   assert.equal(body.pid, 7);
   assert.deepEqual(spawn.calls[0].args, ["-n"]);
   assert.deepEqual(spawn.calls[0].options, { pty: false, cwd: "/tmp", env: { A: "1" } });
@@ -131,10 +146,10 @@ test("proc-wait：等到退出/关闭后带回输出与 code，不再有一次�
   const vm = vmWith({ calls: [], impl: () => Promise.resolve(killer.sub) });
   await service.handleWire(vm, frameFor("proc-spawn", { cmd: "/bin/sh" }));
   await tick(20);
-  const { status, body } = decodeJson(
+  const { error, body } = decodeReply(
     await service.handleWire(vm, frameFor("proc-wait", { id: 8, timeoutMs: 50 })),
   );
-  assert.equal(status, 200);
+  assert.equal(error, false);
   assert.equal(body.exited, true);
   assert.equal(body.code, 3);
   assert.equal(body.stdoutClosed, true);
@@ -152,7 +167,7 @@ test("proc-wait：单次只吐 maxBytes，剩下的留给下一次（同步 lane
   let text = "";
   let calls = 0;
   for (;;) {
-    const { body } = decodeJson(
+    const { body } = decodeReply(
       await service.handleWire(vm, frameFor("proc-wait", { id: 9, timeoutMs: 50, maxBytes: 4 })),
     );
     text += Buffer.from(body.stdout, "base64").toString();
@@ -173,7 +188,7 @@ test("proc-poll：异步适配仍然一次取干并带 closed/exited", async () 
   const vm = vmWith({ calls: [], impl: () => Promise.resolve(killer.sub) });
   await service.handleWire(vm, frameFor("proc-spawn", { cmd: "/bin/echo" }));
   await tick(10);
-  const { body } = decodeJson(await service.handleWire(vm, frameFor("proc-poll", { id: 10 })));
+  const { body } = decodeReply(await service.handleWire(vm, frameFor("proc-poll", { id: 10 })));
   assert.equal(Buffer.from(body.stdout, "base64").toString(), "async");
   assert.equal(body.exited, true);
   assert.equal(body.stdoutClosed, true);
@@ -184,30 +199,32 @@ test("proc-kill：信号真的送到 guest 进程", async () => {
   const killer = makeSub({ pid: 11, exitDelayMs: 60_000 });
   const vm = vmWith({ calls: [], impl: () => Promise.resolve(killer.sub) });
   await service.handleWire(vm, frameFor("proc-spawn", { cmd: "/bin/sleep", args: ["60"] }));
-  const { status } = decodeJson(
+  const { error } = decodeReply(
     await service.handleWire(vm, frameFor("proc-kill", { id: 11, signal: "SIGKILL" })),
   );
-  assert.equal(status, 200);
+  assert.equal(error, false);
   assert.deepEqual(killer.signals, ["SIGKILL"]);
 });
 
-test("参数是 JSON：坏形状回 EINVAL，未知 op 回 ENOENT（不静默降级）", async () => {
+test("参数是 JSON：坏形状回 EINVAL，非 proc op 回 ENOENT（不静默降级）", async () => {
   const service = createGuestProcessService();
-  const badArgs = decodeJson(
+  const badArgs = decodeReply(
     await service.handleWire(
       { spawn: () => Promise.resolve(makeSub().sub) },
       frameFor("proc-spawn", { cmd: "/bin/x", args: "not-an-array" }),
     ),
   );
-  assert.equal(badArgs.status, 400);
+  assert.equal(badArgs.error, true);
   assert.equal(badArgs.body.code, "EINVAL");
 
-  const unknown = decodeJson(
+  // 码位表里的 op 但没有 proc- 前缀：VM Worker 只在 `proc-*` 上走这条路，其余必须拒绝。
+  const unknown = decodeReply(
     await service.handleWire(
       { spawn: () => Promise.reject(new Error("unused")) },
-      frameFor("proc-nope", {}),
+      frameFor("stat", {}),
     ),
   );
-  assert.equal(unknown.status, 404);
+  assert.equal(unknown.error, true);
   assert.equal(unknown.body.code, "ENOENT");
+  assert.match(unknown.body.message, /unknown proc op: stat/u);
 });

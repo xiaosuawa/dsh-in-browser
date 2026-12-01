@@ -41,7 +41,6 @@ export interface MachineStatus {
     readonly servers?: readonly string[];
     /** 本次启动的明文 HTTP 路由回退（host → baseURL）；只有 HTTP:80 生效。 */
     readonly routes?: Readonly<Record<string, string>>;
-    readonly doh?: string;
     readonly applied?: boolean;
     readonly source?: string;
   };
@@ -96,7 +95,6 @@ export interface VmMetrics {
 export interface PageNetwork {
   readonly mode: "off" | "wisp";
   readonly servers: readonly string[];
-  readonly doh: string;
 }
 
 export interface PageConfig {
@@ -120,8 +118,6 @@ export interface Draft {
   readonly dataDiskGiB: number;
   readonly networkMode: "off" | "wisp";
   readonly wispText: string;
-  readonly dohMode: "auto" | "off" | "custom";
-  readonly dohCustom: string;
 }
 
 export interface DraftIssue {
@@ -261,8 +257,7 @@ export function describeStatus(status: MachineStatus | null): {
 }
 
 export function draftFromConfig(config: PageConfig): Draft {
-  const network = config.network ?? { mode: "off", servers: [], doh: "auto" };
-  const doh = network.doh === "auto" || network.doh === "off" ? network.doh : "custom";
+  const network = config.network ?? { mode: "off", servers: [] };
   return {
     cpus: typeof config.cpus === "number" ? config.cpus : 2,
     memoryMiB: typeof config.memoryMiB === "number" ? config.memoryMiB : 2048,
@@ -270,8 +265,6 @@ export function draftFromConfig(config: PageConfig): Draft {
       typeof config.dataDiskSizeMiB === "number" ? Math.round(config.dataDiskSizeMiB / 1024) : 4,
     networkMode: network.mode === "wisp" ? "wisp" : "off",
     wispText: Array.isArray(network.servers) ? network.servers.join("\n") : "",
-    dohMode: doh,
-    dohCustom: doh === "custom" ? String(network.doh) : "",
   };
 }
 
@@ -296,20 +289,11 @@ export function isWispUrl(value: string): boolean {
   }
 }
 
-export function isHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 export function draftToPatch(draft: Draft): {
   cpus: number;
   memoryMiB: number;
   dataDiskSizeMiB: number;
-  network: { mode: "off" | "wisp"; servers: string[]; doh: string };
+  network: { mode: "off" | "wisp"; servers: string[] };
 } {
   return {
     cpus: Number(draft.cpus),
@@ -318,7 +302,6 @@ export function draftToPatch(draft: Draft): {
     network: {
       mode: draft.networkMode === "wisp" ? "wisp" : "off",
       servers: parseServers(draft.wispText),
-      doh: draft.dohMode === "custom" ? String(draft.dohCustom).trim() : draft.dohMode,
     },
   };
 }
@@ -353,9 +336,6 @@ export function validateDraft(draft: Draft): DraftIssue[] {
   if (draft.networkMode === "wisp" && servers.length === 0) {
     issues.push({ field: "servers", message: "启用 wisp 需要至少一个服务器地址" });
   }
-  if (draft.dohMode === "custom" && !isHttpUrl(String(draft.dohCustom).trim())) {
-    issues.push({ field: "doh", message: "DoH 必须是 http(s) 地址" });
-  }
   return issues;
 }
 
@@ -368,7 +348,6 @@ export function isDraftDirty(draft: Draft | null, config: PageConfig | null): bo
     patch.memoryMiB !== config.memoryMiB ||
     patch.dataDiskSizeMiB !== config.dataDiskSizeMiB ||
     patch.network.mode !== config.network?.mode ||
-    patch.network.servers.join("\n") !== savedServers.join("\n") ||
-    patch.network.doh !== config.network?.doh
+    patch.network.servers.join("\n") !== savedServers.join("\n")
   );
 }

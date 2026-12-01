@@ -18,7 +18,7 @@ const PAGE_CONFIG = {
   dataDiskSizeMiB: 4096,
   cpus: 2,
   memoryMiB: 2048,
-  network: { mode: "off", servers: [], routes: {}, doh: "auto" },
+  network: { mode: "off", servers: [], routes: {} },
 } as const;
 
 /** 页面 console 的一条记录（页面与各 Worker 的都收，失败时整段附到报告里）。 */

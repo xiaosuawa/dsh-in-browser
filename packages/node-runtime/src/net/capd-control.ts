@@ -20,9 +20,9 @@ export interface CapdCapabilityClient {
     params?: Readonly<Record<string, string | number | boolean>>,
     body?: Uint8Array,
   ): Promise<{
-    readonly status: number;
-    readonly headers: { forEach(callback: (value: string, key: string) => void): void };
-    text(): Promise<string>;
+    /** FLAG_JSON 时解码好的值（capd 的 JSON 体）；二进制/空体为 undefined。 */
+    readonly value: unknown;
+    readonly body: Uint8Array;
   }>;
   sync(
     method: string,
@@ -60,35 +60,25 @@ export function createCapdCapabilityControl(client: CapdCapabilityClient): CapdC
         ...scalarParams(request.query as Record<string, unknown> | undefined),
       };
       const op = request.path.replace(/^\//u, "");
-      let response: Awaited<ReturnType<CapdCapabilityClient["request"]>>;
+      let reply: Awaited<ReturnType<CapdCapabilityClient["request"]>>;
       try {
-        response = await client.request(op, params);
+        reply = await client.request(op, params);
       } catch (error) {
+        // capd 的错误在客户端就 throw 了（带 code）；这里补上控制面的 syscall 语义。
         throw controlFailure(request, error);
       }
-      const responseHeaders: Record<string, string> = {};
-      response.headers.forEach((value, key) => {
-        responseHeaders[key.toLowerCase()] = value;
-      });
-      let text: string;
-      try {
-        text = await response.text();
-      } catch (error) {
-        throw controlFailure(request, error);
-      }
-      let parsed: unknown;
-      if (text !== "") {
-        try {
-          parsed = JSON.parse(text) as unknown;
-        } catch {
-          // 非 JSON（例如 capd 的 404 文本）：原样当 message 交给错误映射。
-          parsed = text;
-        }
+      // 空体（例如 `tcp-accept` 没等到连接）在 `CapdControlResponse` 里仍用 204 表达：
+      // 那是适配层的既有契约，不是帧里的状态码（v3 帧没有状态码）。
+      if (reply.value === undefined && reply.body.byteLength === 0) {
+        return { status: 204, headers: {} };
       }
       return {
-        status: response.status,
-        headers: responseHeaders,
-        ...(parsed === undefined ? {} : { body: parsed }),
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body:
+          reply.value === undefined
+            ? new TextDecoder().decode(reply.body)
+            : (reply.value as CapdControlResponse["body"]),
       };
     },
 
@@ -100,7 +90,7 @@ export function createCapdCapabilityControl(client: CapdCapabilityClient): CapdC
           { syscall: "listen" },
         );
       }
-      // `sync(method)` 会被 Broker 拼成 `/<method>?<params>`：path 去掉前导 `/`。
+      // `sync(method)` 只送 op 名与标量 params（v3 没有 path/query）。
       const method = request.path.replace(/^\//u, "");
       if (method === "" || method.includes("/")) {
         throw transportError(
@@ -121,10 +111,11 @@ export function createCapdCapabilityControl(client: CapdCapabilityClient): CapdC
       } catch (error) {
         throw controlFailure(request, error);
       }
+      if (result.value === undefined) return { status: 204, headers: {} };
       return {
         status: 200,
         headers: { "content-type": "application/json" },
-        ...(result.value === undefined ? {} : { body: result.value }),
+        body: result.value as CapdControlResponse["body"],
       };
     },
   };

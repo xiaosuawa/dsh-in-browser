@@ -22,6 +22,7 @@ export {
   resetCapabilityStats,
   type AsyncFsStatsSnapshot,
   type CapabilityStats,
+  type CapabilityReply,
   type CapabilitySyncTransport,
   type FsLaneBenchFsModule,
   type FsLaneBenchOptions,

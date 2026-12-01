@@ -124,16 +124,8 @@ class PolledProcess implements StreamingProcess {
       const request = this.transport.request;
       if (typeof request !== "function")
         throw new Error("proc-poll requires the capability async channel");
-      const response = await request("proc-poll", { id: this.pid });
-      if (!response.ok) {
-        this.finish({
-          code: null,
-          signal: null,
-          error: `proc-poll status ${String(response.status)}`,
-        });
-        return;
-      }
-      const raw = (await response.json()) as RawPollResult;
+      const reply = await request("proc-poll", { id: this.pid });
+      const raw = reply.value as RawPollResult;
       this.emit("stdout", decodeBase64(raw.stdout ?? ""));
       this.emit("stderr", decodeBase64(raw.stderr ?? ""));
       if (raw.error !== undefined && raw.error !== null) {
@@ -176,8 +168,8 @@ class PolledProcess implements StreamingProcess {
     const request = this.transport.request;
     if (typeof request !== "function")
       throw new Error("proc-stdin requires the capability async channel");
-    const response = await request("proc-stdin", { id: this.pid }, data);
-    if (!response.ok) throw new Error(`proc-stdin status ${String(response.status)}`);
+    // 失败一律由客户端 throw（错误体带 `code`），这里不需要再判状态码。
+    await request("proc-stdin", { id: this.pid }, data);
   }
 
   async endInput(): Promise<void> {

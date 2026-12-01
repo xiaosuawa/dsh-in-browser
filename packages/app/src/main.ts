@@ -19,11 +19,7 @@ import {
   type PreviewFetchFrame,
   type StartProgress,
 } from "@dshweb/runtime";
-import {
-  createPageCapability,
-  type PageCapability,
-  type PageCapabilityResponse,
-} from "@dshweb/runtime/capability/page-client";
+import { createPageCapability, type PageCapability } from "@dshweb/runtime/capability/page-client";
 import {
   announcePageAssets,
   loadRuntimeAssets,
@@ -113,7 +109,7 @@ const PREVIEW_TAB_STORAGE_KEY = "dshweb-preview-tab";
 /**
  * 数据盘名与格式版本。
  *
- * 必须和 `packages/runtime/src/vm-worker.ts` 里 `openDataDisk` 的 name/version 一致：
+ * 必须和 `packages/runtime/src/vm-worker.ts` 里数据盘 spec 的 name/version 一致：
  * 导出/导入只是同一块盘的另一条读写路径。格式版本对不上时宁可报错，也不能让两份
  * 不同格式的盘互相覆盖。
  */
@@ -152,11 +148,6 @@ interface PageNetworkConfig {
    * 只对 HTTP:80 生效；与 wisp 并存时路由优先。空表 = 不启用。
    */
   routes: Record<string, string>;
-  /**
-   * DoH JSON endpoint：`"auto"` = 用内核默认（AliDNS）；`"off"` = 关闭；其他 = 自定义
-   * `https://…` 地址。只影响 guest 的 DNS 解析。
-   */
-  doh: "auto" | "off" | string;
 }
 
 interface PageConfig {
@@ -186,7 +177,7 @@ function defaultPageConfig(): PageConfig {
     dataDiskSizeMiB: DEFAULT_DATA_DISK_MIB,
     cpus: suggestedCpus(),
     memoryMiB: DEFAULT_MEMORY_MIB,
-    network: { mode: "off", servers: [], routes: {}, doh: "auto" },
+    network: { mode: "off", servers: [], routes: {} },
   };
 }
 
@@ -199,7 +190,6 @@ function clonePageConfig(config: PageConfig): PageConfig {
       mode: config.network.mode,
       servers: [...config.network.servers],
       routes: { ...config.network.routes },
-      doh: config.network.doh,
     },
   };
 }
@@ -310,7 +300,7 @@ function mergePageConfig(
     } else {
       const networkInput = network as Record<string, unknown>;
       for (const key of Object.keys(networkInput)) {
-        if (key !== "mode" && key !== "servers" && key !== "routes" && key !== "doh") {
+        if (key !== "mode" && key !== "servers" && key !== "routes") {
           warnings.push(`未知网络配置项 network.${key}，已忽略`);
         }
       }
@@ -363,18 +353,6 @@ function mergePageConfig(
             warnings.push(`network.routes 有 ${String(dropped)} 项 host/baseURL 非法，已忽略`);
           }
           config.network.routes = parsed;
-        }
-      }
-      if (networkInput.doh !== undefined) {
-        const doh = networkInput.doh;
-        if (doh === "auto" || doh === "off") {
-          config.network.doh = doh;
-        } else if (typeof doh === "string" && isHttpUrl(doh.trim())) {
-          config.network.doh = doh.trim();
-        } else {
-          warnings.push(
-            `network.doh 只能是 "auto"、"off" 或 http(s) 地址，收到 ${String(doh)}，已忽略`,
-          );
         }
       }
     }
@@ -455,7 +433,12 @@ function loadPageConfig(): { config: PageConfig; warnings: string[]; persisted: 
     }
   }
   try {
-    const merged = mergePageConfig(defaults, JSON.parse(raw));
+    const stored = JSON.parse(raw) as unknown;
+    // 退役字段（v2 的 `network.doh`）在读盘时丢掉，并**立刻写回**一份干净的配置：
+    // 这样它只会出现一次，`mergePageConfig` 的白名单不必再为它保留例外。
+    const retired = dropRetiredConfigKeys(stored);
+    const merged = mergePageConfig(defaults, retired.value);
+    if (retired.changed) savePageConfig(merged.config);
     return { config: merged.config, warnings: merged.warnings, persisted: true };
   } catch (error) {
     return {
@@ -464,6 +447,25 @@ function loadPageConfig(): { config: PageConfig; warnings: string[]; persisted: 
       persisted: false,
     };
   }
+}
+
+/**
+ * 丢掉已退役的配置键（目前只有 v2 的 `network.doh`，DoH 已整体删除）。
+ *
+ * `changed` 让调用方把干净版本写回 storage：退役字段只会在第一次读盘时出现，
+ * 之后既不会刷警告、也不需要 `mergePageConfig` 再认识它。
+ */
+function dropRetiredConfigKeys(input: unknown): { value: unknown; changed: boolean } {
+  if (input === null || typeof input !== "object" || Array.isArray(input))
+    return { value: input, changed: false };
+  const record = input as Record<string, unknown>;
+  const network = record.network;
+  if (network === null || typeof network !== "object" || Array.isArray(network))
+    return { value: input, changed: false };
+  if (!("doh" in (network as Record<string, unknown>))) return { value: input, changed: false };
+  const clean = { ...(network as Record<string, unknown>) };
+  delete clean.doh;
+  return { value: { ...record, network: clean }, changed: true };
 }
 
 /** 写持久化配置；返回是否真的写进去了。成功后删除 v1 键，迁移只发生一次。 */
@@ -763,7 +765,6 @@ interface MachineStatus {
     servers: string[];
     /** 本次启动使用的明文 HTTP 路由表（host → baseURL）；空对象 = 未启用。 */
     routes: Record<string, string>;
-    doh: "auto" | "off" | string;
     /** 网卡是否真的接在正在运行的 VM 上（有 wisp 服务器或 HTTP 路由）。 */
     applied: boolean;
     /** 配置来源：启动参数只来自保存的配置。 */
@@ -1707,7 +1708,6 @@ async function main(): Promise<void> {
     mode: config.network.mode,
     servers: [...config.network.servers],
     routes: { ...config.network.routes },
-    doh: config.network.doh,
   };
   const networkSource = "config" as const;
   const hasRoutes = Object.keys(bootNetwork.routes).length > 0;
@@ -1718,7 +1718,6 @@ async function main(): Promise<void> {
           mode: bootNetwork.mode,
           servers: bootNetwork.servers,
           ...(hasRoutes ? { routes: bootNetwork.routes } : {}),
-          ...(bootNetwork.doh === "auto" ? {} : { doh: bootNetwork.doh }),
         }
       : undefined;
   // 宿主 Node 的 wisp transport：只认服务器；只有 routes 时它没有可用的 external，保持不动。
@@ -1726,7 +1725,6 @@ async function main(): Promise<void> {
     bootNetwork.mode === "wisp" && bootNetwork.servers.length > 0
       ? {
           servers: bootNetwork.servers,
-          ...(bootNetwork.doh === "auto" ? {} : { doh: bootNetwork.doh }),
         }
       : undefined;
 
@@ -1803,8 +1801,7 @@ async function main(): Promise<void> {
     if (
       config.network.mode !== bootedConfig.network.mode ||
       config.network.servers.join("\u0000") !== bootedConfig.network.servers.join("\u0000") ||
-      routesKey(config.network.routes) !== routesKey(bootedConfig.network.routes) ||
-      config.network.doh !== bootedConfig.network.doh
+      routesKey(config.network.routes) !== routesKey(bootedConfig.network.routes)
     ) {
       keys.push("network");
     }
@@ -1861,7 +1858,6 @@ async function main(): Promise<void> {
       mode: bootNetwork.mode,
       servers: [...bootNetwork.servers],
       routes: { ...bootNetwork.routes },
-      doh: bootNetwork.doh,
       applied: machine?.state === "running" && machineNetwork !== undefined,
       source: networkSource,
     },
@@ -1895,8 +1891,7 @@ async function main(): Promise<void> {
     if (
       next.network.mode !== config.network.mode ||
       next.network.servers.join("\u0000") !== config.network.servers.join("\u0000") ||
-      routesKey(next.network.routes) !== routesKey(config.network.routes) ||
-      next.network.doh !== config.network.doh
+      routesKey(next.network.routes) !== routesKey(config.network.routes)
     ) {
       changed.push("network");
     }
@@ -1941,32 +1936,13 @@ async function main(): Promise<void> {
 
   const bytesText = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
 
-  /** capd 的错误体是 `{code,message,path,syscall}`；没有体时退回状态码。 */
-  const capErrorText = (response: PageCapabilityResponse): string => {
-    const text = bytesText(response.body).trim();
-    if (text !== "") {
-      try {
-        const parsed = JSON.parse(text) as { code?: unknown; message?: unknown; path?: unknown };
-        const code =
-          typeof parsed.code === "string" ? parsed.code : `HTTP ${String(response.status)}`;
-        const message = typeof parsed.message === "string" ? parsed.message : text;
-        const path = typeof parsed.path === "string" ? ` (${parsed.path})` : "";
-        return `${code}: ${message}${path}`;
-      } catch {
-        return text;
-      }
-    }
-    return `capability request failed: HTTP ${String(response.status)}`;
-  };
-
   const capRequest = async (
     op: string,
     params: Record<string, unknown>,
     body?: Uint8Array,
   ): Promise<Uint8Array> => {
-    const response = await pageCap().call(op, params, body);
-    if (response.status >= 400) throw new Error(capErrorText(response));
-    return response.body;
+    // v3：capd 的错误由 capability 客户端直接 throw（带 code/path/syscall 的 Error）。
+    return (await pageCap().call(op, params, body)).body;
   };
 
   const capJson = async (
@@ -2634,7 +2610,6 @@ async function main(): Promise<void> {
     dsh.postMessage({
       type: "dshweb-network",
       servers: hostNetwork.servers,
-      ...(hostNetwork.doh === undefined ? {} : { doh: hostNetwork.doh }),
     });
   }
   // 页面把 DSH Worker 的启停归结成"在 guest 里 spawn 一个 dsh 进程"：只负责把请求转给
@@ -2825,17 +2800,16 @@ async function main(): Promise<void> {
 
   ui.setProgress({ phase: "启动 DSH" });
 
-  // Worker 拓扑：DSH Worker 同时是 Broker 宿主（host-worker）⇄ VM Worker（capd）。
-  // Broker 与 DSH 主客户端之间是一条 Worker 内的本地 MessageChannel（host-worker 自建），
-  // 页面只把 VM 端口和页面自己的异步 lane 端口交给它。
-  const vmGateway = new MessageChannel();
-  machine.attachCapability(vmGateway.port1);
-  dsh.postMessage({ type: "dshweb-cap-port", role: "vm", port: vmGateway.port2 }, [
-    vmGateway.port2,
-  ]);
+  // Worker 拓扑：Broker 在 VM Worker 里，host-worker 只建 lane 端口并经一条 **lane 中转
+  // 通道**把注册转交过去（端口仍由 host-worker 建：它是子 Worker MessageChannel 的创建者）。
+  // 页面只负责把这条通道的两端分别交给两个 Worker。
+  const laneRelay = new MessageChannel();
+  machine.attachCapability(laneRelay.port1);
+  dsh.postMessage({ type: "dshweb-lane-relay", port: laneRelay.port2 }, [laneRelay.port2]);
 
-  // 页面自己的异步 lane：文件面板（`@dshweb/files`）经 `control("fs.*")` →
-  // 这里 → DSH Worker 里的 Broker → VM Worker → capd。只走 `cap-call`，不建 SAB 同步 lane。
+  // 页面自己的异步 lane：文件面板（`@dshweb/files`）经 `control("fs.*")` → 这里 →
+  // host-worker 转交 lane 端口 → VM Worker 里的 Broker → capd。只走 `cap-call`，
+  // 不建 SAB 同步 lane。
   const pageGateway = new MessageChannel();
   dsh.postMessage({ type: "dshweb-cap-port", role: "page", port: pageGateway.port2 }, [
     pageGateway.port2,

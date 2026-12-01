@@ -1,9 +1,9 @@
 /**
- * host-worker ↔ capability Broker ↔ VM Worker ↔ AF_VSOCK ↔ capd。
- * 每个客户端（DSH 主进程、guest `node` 命令、线程、页面）一条独立 MessagePort 与可选的
- * SAB 同步 lane：一个客户端卡在 `Atomics.wait` 上不影响别人；lane 大小有上限，大文件必须用
- * range。lane 由宿主直接注册（`registerLane`），没有"主客户端"特权：宿主建端口，宿主负责
- * 注销，子运行时自己不能注册别的客户端。
+ * capability lane（DSH 主进程 / guest `node` 命令 / 线程 / 页面）→ capability Broker
+ * （VM Worker 内）→ AF_VSOCK → capd。
+ * 每个客户端一条独立 MessagePort 与可选的 SAB 同步 lane：一个客户端卡在 `Atomics.wait` 上不影响
+ * 别人；lane 大小有上限，大文件必须用 range。lane 由宿主直接注册（`registerLane`），没有
+ * "主客户端"特权：宿主建端口，宿主负责注销，子运行时自己不能注册别的客户端。
  */
 import type { CapabilityRequest, CapabilityResponse, NetOpenRequest } from "../protocol.ts";
 import { encodeWireResponse, peekWireRequestOp } from "./wire.ts";
@@ -29,28 +29,6 @@ export const DEFAULT_CAPABILITY_TIMEOUT_MS = 30_000;
  */
 const SYNC_ABANDON_POLL_MS = 250;
 
-/**
- * Broker 视角的往返直方图（**纯诊断**，不参与转发语义）。
- *
- * `vmLatency` = 从 `requestVm` 里 `postMessage(cap-request)` 到 VM Worker 的
- * `cap-response` 回到 Broker 的墙钟，也就是"Broker→VM Worker→vsock→capd→回来"整段。
- * 它**不含** DSH Worker 的编码 / SAB 唤醒 / Broker 解码写回（那些在同步 lane 里）。
- * 数组有上限，不会无限增长；dev 下由 `cap-broker` 入口打一行摘要即可（`capabilityBrokerStats`
- * 是导出对象，诊断默认关闭）。
- */
-export const capabilityBrokerStats = {
-  /** VM 往返次数。 */
-  vmRequests: 0,
-  /** 最近 4096 次 VM 往返（ms）。 */
-  vmLatency: [] as number[],
-};
-const BROKER_STATS_CAP = 4096;
-const recordBrokerLatency = (ms: number): void => {
-  capabilityBrokerStats.vmRequests += 1;
-  if (capabilityBrokerStats.vmLatency.length < BROKER_STATS_CAP)
-    capabilityBrokerStats.vmLatency.push(ms);
-};
-
 /** DSH worker / 子运行时 → Broker: initialize the bounded synchronous lane. */
 export interface CapabilitySyncInit {
   readonly type: "sync-init";
@@ -63,8 +41,8 @@ export interface CapabilitySyncInit {
 /**
  * Client → Broker: 一条**已编码**的异步 capability 请求帧。
  *
- * 帧的编码在客户端做（`encodeWireRequest`）；Broker 只做透明转发（见 {@link handleCall}），
- * 不再解析 op/params/body。这样 Broker 不依赖 wire 语义，可以并入 host-worker。
+ * 帧的编码在客户端做（`encodeWireRequest`）；Broker 只按 id 把帧原样交给处理侧（见
+ * {@link handleCall}），不解析 params/body，也不依赖 wire 语义（只读一下 op 名做错误标签）。
  */
 export interface CapabilityCallRequest {
   readonly type: "cap-call";
@@ -99,8 +77,21 @@ export type BrokerToDsh =
       readonly error?: string;
     };
 
+/**
+ * 能力帧处理器：Broker 与处理代码同线程。
+ *
+ * 生产拓扑把 Broker 放进 VM Worker，帧不需要跨线程——直接调用本地处理器，省掉一次
+ * Worker 消息往返（也省掉这个往返带来的排队）。
+ */
+export type CapabilityFrameHandler = (
+  request: CapabilityRequest,
+) => Promise<CapabilityResponse> | CapabilityResponse;
+
 export interface CapabilityBrokerOptions {
-  readonly vmPort: MessagePort;
+  /** 能力帧处理器（Broker 所在线程自己处理）。 */
+  readonly handle: CapabilityFrameHandler;
+  /** 数据面端口转交；缺省时 `net-open` 立刻回可读错误。 */
+  readonly handleNetOpen?: (request: NetOpenRequest) => void;
   /** 诊断用：Broker 不做任何文件/网络语义，日志只报注册/超时这类传输事实。 */
   readonly onLog?: (message: string) => void;
 }
@@ -109,8 +100,8 @@ interface PendingVmRequest {
   readonly resolve: (response: Extract<CapabilityResponse, { type: "cap-response" }>) => void;
   readonly reject: (error: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
-  /** 诊断：发出去的时刻（`performance.now()`，同一 Worker 内可比）。 */
-  readonly startedAt: number;
+  /** 这条请求的 op 名（已解码）：只用于超时/失败错误里的可读标签。 */
+  readonly label: string;
 }
 
 /** 一个客户端 = 一条 MessagePort + 一条（可选）SAB 同步 lane。 */
@@ -177,7 +168,9 @@ const waitForRequest = async (control: Int32Array, isClosed: () => boolean): Pro
 };
 
 export class CapabilityBroker {
-  private readonly vmPort: MessagePort;
+  /** 能力帧处理器（Broker 所在线程自己处理）。 */
+  private readonly handle: CapabilityFrameHandler;
+  private readonly handleNetOpen: ((request: NetOpenRequest) => void) | undefined;
   private readonly onLog: (message: string) => void;
   private readonly vmPending = new Map<number, PendingVmRequest>();
   /** clientId → lane。lane 全部由宿主注册（宿主建端口、宿主注销）。 */
@@ -185,10 +178,9 @@ export class CapabilityBroker {
   private nextVmId = 1;
 
   constructor(options: CapabilityBrokerOptions) {
-    this.vmPort = options.vmPort;
     this.onLog = options.onLog ?? (() => {});
-    this.vmPort.onmessage = (event: MessageEvent<CapabilityResponse>) =>
-      this.onVmMessage(event.data);
+    this.handle = options.handle;
+    this.handleNetOpen = options.handleNetOpen;
   }
 
   /** 当前注册的客户端数（诊断用）。 */
@@ -298,13 +290,23 @@ export class CapabilityBroker {
       token: message.token,
       port,
     };
+    const handler = this.handleNetOpen;
+    if (handler === undefined) {
+      this.failNetOpen(
+        port,
+        "ENODEV",
+        "the capability broker runs in the VM Worker but has no data-plane handler: " +
+          "net.connect/listen cannot be completed",
+      );
+      return;
+    }
     try {
-      this.vmPort.postMessage(frame, [port]);
+      handler(frame);
     } catch (error) {
       this.failNetOpen(
         port,
         "ENODEV",
-        `cannot transfer the capd data-plane endpoint to the VM Worker: ${errorText(error)}`,
+        `cannot hand the capd data-plane endpoint to the VM Worker: ${errorText(error)}`,
       );
     }
   }
@@ -321,22 +323,30 @@ export class CapabilityBroker {
 
   private onVmMessage(message: CapabilityResponse): void {
     if (message?.type === "cap-response") {
-      const pending = this.vmPending.get(message.id);
-      if (pending === undefined) return;
-      this.vmPending.delete(message.id);
-      clearTimeout(pending.timer);
-      recordBrokerLatency(performance.now() - pending.startedAt);
-      pending.resolve(message);
+      this.settleVm(message);
       return;
     }
     if (message?.type === "cap-error") {
-      const pending = this.vmPending.get(message.id);
-      if (pending === undefined) return;
-      this.vmPending.delete(message.id);
-      clearTimeout(pending.timer);
-      recordBrokerLatency(performance.now() - pending.startedAt);
-      pending.reject(new Error(message.message));
+      this.rejectVm(message.id, message.message);
     }
+  }
+
+  /** 一条 VM 往返成功：按 id 命中、唤醒等待方。 */
+  private settleVm(message: Extract<CapabilityResponse, { type: "cap-response" }>): void {
+    const pending = this.vmPending.get(message.id);
+    if (pending === undefined) return;
+    this.vmPending.delete(message.id);
+    clearTimeout(pending.timer);
+    pending.resolve(message);
+  }
+
+  /** 一条 VM 往返失败（传输层/超时之外的真实错误）。 */
+  private rejectVm(id: number, message: string): void {
+    const pending = this.vmPending.get(id);
+    if (pending === undefined) return;
+    this.vmPending.delete(id);
+    clearTimeout(pending.timer);
+    pending.reject(new Error(message));
   }
 
   private requestVmFrame(
@@ -345,15 +355,26 @@ export class CapabilityBroker {
     timeoutMs: number = DEFAULT_CAPABILITY_TIMEOUT_MS,
   ): Promise<Extract<CapabilityResponse, { type: "cap-response" }>> {
     const id = this.nextVmId++;
-    const startedAt = performance.now();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.vmPending.delete(id);
         reject(new Error(`capability request timed out: ${label}`));
       }, timeoutMs);
-      this.vmPending.set(id, { resolve, reject, timer, startedAt });
+      this.vmPending.set(id, { resolve, reject, timer, label });
       const request: CapabilityRequest = { type: "cap-request", id, frame };
-      this.vmPort.postMessage(request, [frame]);
+      // 同线程调用，不经过 message 队列（帧也不 transfer）。
+      void Promise.resolve()
+        .then(() => this.handle(request))
+        .then(
+          (response) => {
+            // 处理器可以回 cap-response（成功）或 cap-error（失败）。
+            if (response?.type === "cap-error") this.rejectVm(id, response.message);
+            else this.onVmMessage(response);
+          },
+          (error: unknown) => {
+            this.rejectVm(id, errorText(error));
+          },
+        );
     });
   }
 
@@ -418,7 +439,8 @@ export class CapabilityBroker {
    * 为一个客户端启动同步 lane 循环。
    *
    * 每条 lane 有自己的 control/data SAB 和独立循环：一个客户端卡在自己的请求上
-   * （`Atomics.wait`）不影响别的客户端。后端 `vmPort` 是共享的，响应按请求 id 回填。
+   * （`Atomics.wait`）不影响别的客户端。后端（`vmPort` 或本线程的处理器）是共享的，
+   * 响应按请求 id 回填。
    */
   private startSyncLoop(lane: ClientLane, init: CapabilitySyncInit): void {
     if (lane.syncStarted || lane.closed) return;

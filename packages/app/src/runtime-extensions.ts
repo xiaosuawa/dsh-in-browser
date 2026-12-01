@@ -26,19 +26,8 @@ import {
   type RuntimeMessagePort,
   type WorkerThreadSpawner,
 } from "@dshweb/node-runtime";
-import { createDohResolver } from "@dshweb/node-runtime/net/doh";
 import type { DshCapabilityClient } from "@dshweb/runtime/capability/dsh-client";
 import { createPtyOpenSync, PTY_OPEN_TIMEOUT_MS, waitPtyOpenSync } from "@dshweb/runtime/protocol";
-
-/**
- * 宿主（浏览器）fetch 的**绑定版**，供 DoH 解析器使用。
- *
- * 必须在构建运行时之前抓住：`installNodeFetchGlobals` 会把本 Worker 的 `globalThis.fetch`
- * 换成树内 undici，而 undici 的 fetch 走 `node:net` → `NetworkRouter` → 解析器。DoH 再用全局
- * fetch 就成了 fetch → net → DoH → fetch 的递归，解析永远不返回，所有出网请求一起挂住。
- * 顺带也解释了为什么不能只写 `globalThis.fetch`：脱离 receiver 调用会抛 `Illegal invocation`。
- */
-const BROWSER_FETCH: typeof fetch = globalThis.fetch.bind(globalThis);
 
 /** `flock(2)` 的 Linux 常量：LOCK_EX=2，LOCK_NB=4（非阻塞）。 */
 const LOCK_EX = 2;
@@ -56,7 +45,7 @@ const LOCK_NB = 4;
 function installGuestNetwork(
   runtime: NodeRuntime,
   client: DshCapabilityClient,
-  network?: { readonly servers: readonly string[]; readonly doh?: string },
+  network?: { readonly servers: readonly string[] },
 ): void {
   const stream = runtime.require("node:stream") as {
     Duplex: new (options: Record<string, unknown>) => unknown;
@@ -81,44 +70,12 @@ function installGuestNetwork(
   const transport = createCapdTransport({ control, openData });
   let external: ReturnType<typeof createWispTransport> | undefined;
   if (network !== undefined && network.servers.length > 0) {
-    const fake = createFakeIpResolver();
-    const dohEnabled = network.doh !== undefined && network.doh !== "off" && network.doh !== "";
-    const doh = dohEnabled
-      ? createDohResolver({
-          endpoint: network.doh === "auto" ? "https://dns.alidns.com/resolve" : network.doh,
-          // 必须显式给宿主 fetch：全局 fetch 已经是 undici，DoH 走它就会递归（见 BROWSER_FETCH）。
-          fetch: BROWSER_FETCH,
-        })
-      : undefined;
-    const ipToHost = new Map<string, string>();
-    const ambiguous = new Set<string>();
-    const resolver = {
-      async resolve(host: string): Promise<string[]> {
-        if (doh === undefined) return fake.resolve(host);
-        try {
-          const addresses = await doh.resolve(host);
-          for (const address of addresses) {
-            const previous = ipToHost.get(address);
-            if (previous !== undefined && previous !== host) ambiguous.add(address);
-            else ipToHost.set(address, host);
-          }
-          return addresses;
-        } catch {
-          return fake.resolve(host);
-        }
-      },
-      reverse(address: string): string | undefined {
-        if (ambiguous.has(address)) return undefined;
-        return ipToHost.get(address) ?? fake.reverse(address);
-      },
-      get fake(): boolean {
-        return doh === undefined;
-      },
-    };
+    // 只有假 IP 解析：Wisp 的 CONNECT 把主机名交给服务端，客户端只需要一个地址让 dns/net
+    // 两边对得上（详见 `net/wisp-transport.ts`）。
     external = createWispTransport({
       servers: network.servers,
       Duplex: stream.Duplex as unknown as Parameters<typeof createWispTransport>[0]["Duplex"],
-      resolver,
+      resolver: createFakeIpResolver(),
     });
   }
   installNetworkRouter(
@@ -131,7 +88,7 @@ export interface DshRuntimeExtensionsOptions {
   readonly channels: Readonly<Record<string, RuntimeMessagePort>>;
   /** 子进程的 capability 客户端（boot 帧 `capPort` 接上后才有）。 */
   readonly capabilityClient?: DshCapabilityClient;
-  readonly network?: { readonly servers: readonly string[]; readonly doh?: string };
+  readonly network?: { readonly servers: readonly string[] };
   /** DSH 安装树挂载点（`node-addon-system` 的两个包路径从这里拼）。 */
   readonly treeMount: string;
   readonly dshScope: string;
@@ -145,7 +102,7 @@ export function createDshRuntimeExtensions(
   const log = options.log ?? (() => {});
   let networkInstalled = false;
 
-  /** 网络：capd TCP + wisp/DoH；一个运行时只装一次。 */
+  /** 网络：capd TCP + wisp；一个运行时只装一次。 */
   const guestNetwork: RuntimeExtension = {
     id: "guest-network",
     install() {

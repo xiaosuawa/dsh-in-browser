@@ -91,11 +91,8 @@ test("预取 fd：同步 fstat 在物化前后都一致，read 读的是同一�
     });
     return out;
   };
-  const json = (value, status = 200) =>
-    new Response(JSON.stringify(value), {
-      status,
-      headers: { "content-type": "application/json" },
-    });
+  const json = (value) => ({ value, body: new Uint8Array(0) });
+
   const transport = {
     sync(method, params = {}) {
       if (method === "fd-open") {
@@ -123,13 +120,13 @@ test("预取 fd：同步 fstat 在物化前后都一致，read 读的是同一�
       }
       if (method === "readv") {
         const request = JSON.parse(new TextDecoder().decode(body));
-        return new Response(readvBody(request.paths), { status: 200 });
+        return { value: undefined, body: readvBody(request.paths) };
       }
       return this.syncResponse(method, params);
     },
     syncResponse(method, params) {
       const result = this.sync(method, params);
-      return json(result.value ?? {}, result.value === null ? 204 : 200);
+      return json(result.value ?? undefined);
     },
   };
   const table = new FdTable();

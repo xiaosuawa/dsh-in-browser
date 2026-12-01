@@ -13,6 +13,7 @@
 
 mod fs;
 mod json;
+mod ops;
 mod request;
 mod tcp;
 mod wire;
@@ -299,15 +300,18 @@ fn handle_connection<S: Read + Write>(
         let realm = frame.realm;
         // 每个 realm 一张 fd 表：跨运行时的 fd 号在 capd 侧同样是 EBADF。
         let realm_fds = fds.of(realm);
-        let request = match frame.into_request() {
+        let request = match frame.request() {
             Ok(request) => request,
             Err(error) => {
+                // 畸形帧（未知 opcode/坏 params）只坏这一条：回 EINVAL 后继续服务。
                 let reply = fs::Reply::error(fs::CapError::new("EINVAL", error.to_string()));
-                let _ = wire::write_reply(&mut stream, realm, id, &reply);
-                return;
+                if wire::write_reply(&mut stream, realm, id, &reply).is_err() {
+                    return;
+                }
+                continue;
             }
         };
-        let reply = if tcp::is_tcp_path(&request.path) {
+        let reply = if tcp::is_tcp_op(request.op) {
             tcp.handle(&request)
         } else {
             fs::handle(&workspace, &realm_fds, &request)

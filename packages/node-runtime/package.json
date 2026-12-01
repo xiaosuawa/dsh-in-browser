@@ -29,7 +29,6 @@
     ".": "./src/index.ts",
     "./src/*": "./src/*.ts",
     "./fs-tree": "./src/fs-tree.ts",
-    "./net/doh": "./src/net/doh.ts",
     "./net/capd-tcp": "./src/net/capd-tcp.ts",
     "./package.json": "./package.json"
   },

@@ -1,32 +1,81 @@
-# DSH in Browser
+<p align="center">
+  <h1 align="center">DSH in Browser</h1>
+  <p align="center">
+    <strong>把官方 <a herf="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> 一行不改地塞进浏览器标签页里。</strong>
+  </p>
+  <p align="center">
+    <a href="https://github.com/xiaosuawa/dsh-in-browser/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: MPL-2.0"></a>
+    <a href="https://github.com/xiaosuawa/dsh-in-browser/actions/workflows/ci.yml"><img src="https://github.com/xiaosuawa/dsh-in-browser/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  </p>
+  <p align="center">
+  无需在本地安装 Node.js，也无需远端 DSH 后端
+  <br>
+  打开网页即可在浏览器本地沙盒中运行真实的 DSH、Linux 命令行环境与第三方插件。
+  </p>
+</p>
 
-[![CI](https://github.com/xiaosuawa/dsh-in-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaosuawa/dsh-in-browser/actions/workflows/ci.yml)
+### 👉 [立刻在线体验](https://dsh-in-browser.xiaosu.icu/)
 
-把 [**DeepSeek Harness**](https://github.com/deepseek-ai/deepseek-harness) 原样跑在浏览器标签页里：官方 DSH 不做任何修改，也不需要远端 DSH 后端。
+---
 
-#### [立刻尝试](https://dsh-in-browser.xiaosu.icu/)
+## ✨ 为什么做这个项目？
 
-> 仓库名是 **DSH in Browser**（避免和官方 `dsh web` CLI 混淆）；代码里的 `@dshweb/*` 包名是历史标识，保持不变。
+- **零安装开箱体验**：点开链接即可试用 DeepSeek Harness，不污染本机环境，适合尝鲜、受限设备或临时办公。
+- **天然浏览器沙盒隔离**：Agent 拥有真实的 Linux 文件系统与命令行工具，即使在里面折腾文件或运行陌生脚本，也完全被限制在浏览器的沙盒中。
+- **官方 DSH 一行源码未改**：所有平台适配均通过外围构建、浏览器壳、自研 WebWorker Node 24 运行时与内核能力桥接完成，原生还原官方前端与插件生态。
+- **纯端侧隐私安全**：默认模式下没有任何作者后端服务器；你的对话、文件与 API Key 均留在本地浏览器中，直连模型官方接口。
 
-基于 [unkernel](https://github.com/pithings/unkerne) Wasm aarch64 Linux VM 与 WebWorker Node 运行时，在你的浏览器里运行一个真实的 DSH，并能够真的安装第三方插件。
+## 🚀 在线使用指南
 
-> 本项目仍处于早期，可能在许多细节处会有问题，例如部分 node 运行时的模拟，欢迎各位大佬参与共享。
->
-> 本项目大量借助 DSH 与 DS 进行开发，AI 含量极高，不是每一行代码都经过人的审阅，但还是倾注了作者许多的时间和心血。
+### 1. 浏览器要求
+由于底层使用了较新的 Web 能力，请使用现代桌面端浏览器（推荐最新版 **Chrome / Edge**）：
+- 支持 **WebAssembly JSPI**
+- 支持 **ES Module Service Worker** 与 **`SharedArrayBuffer`**
 
-## 架构
+### 2. 默认模式 vs. 完整联网模式（Wisp）
+
+受限于浏览器安全沙盒，网页自身无法直接发起任意原始 TCP/UDP 连接，因此联网能力分为两种模式：
+
+| 功能                                               | 默认模式                                     | 启用 Wisp 代理后 |
+| :------------------------------------------------- | :------------------------------------------- | :--------------- |
+| **DeepSeek 官方 API Key 对话**                     | ✅ **可用**（官方 API 支持 CORS，浏览器直连） | ✅ 可用           |
+| **VM 本地环境（`bash`/`python3`/`git` 本地操作）** | ✅ **可用**                                   | ✅ 可用           |
+| **文件浏览编辑 / 本地端口网页预览**                | ✅ **可用**                                   | ✅ 可用           |
+| **网页登录**                                       | ⚠️ 暂不可用（无 CORS）                        | ✅ **可用**       |
+| **在线安装第三方 npm 插件**                        | ⚠️ 暂不可用（受 CORS 与网络限制）             | ✅ **可用**       |
+| **VM 内访问外网（`curl` / `git clone` / `pip`）**  | ⚠️ 暂不可用                                   | ✅ **可用**       |
+
+> 💡 **快速上手建议**：直接点开体验链接，在 DSH 设置中填入你自己的 **DeepSeek API Key** 即可立刻开始使用全部核心功能（本仓库不附带任何凭据）。如需使用 OAuth 登录、安装第三方插件或让虚拟机内访问外网，可参考下方 [配置本地 Wisp](#本地-wisp完整联网)。
+
+## 🧰 浏览器里到底跑了什么？
+
+本项目基于 [**unkernel**](https://github.com/pithings/unkernel)（Wasm aarch64 Linux VM）与自研的 **WebWorker Node 运行时**构建，内置了完整的开发与交互体验：
+
+- **完整的 DSH 环境**：官方前端、会话管理、Cordis 插件体系与工作区持久化（基于 IndexedDB `CowDisk` 的 `ext4` 数据盘，默认 `4096 MiB`）。
+- **内置浏览器增强插件**：
+  - `plugin-files`：接管官方文件页，支持目录浏览与代码编辑。
+  - `plugin-preview`：右侧栏网页预览，自动将虚拟机内本机服务端口反代至同源 `/proxy/<port>`。
+  - `plugin-status`：资源监控、数据盘管理与网络（Wisp）配置入口。
+- **开箱即用的 Linux 工具链**（自建 Alpine 发行版）：
+  - DSH 依赖：`bash`、`readline`、`ncurses`、`bubblewrap`、`libcap2`
+  - 常用开发工具：`python3`、`py3-pip`、`git`、`curl`、`jq`、`htop`、`tree`、`file`、`less`、`unzip` / `zip`、`ncdu`、`ca-certificates`
+- **抢救面板**：若未能正常启动，可直接在浏览器内打开终端排障，或直接从 IndexedDB 导出/清空数据盘。
+
+## 🏗️ 架构概览
+
+为了避免纯 CPU 模拟运行 Node.js 和 470 MB / 4.2 万个文件的 DSH 过于缓慢，本项目采用了**混合架构**：**JS 逻辑直接在浏览器原生 WebWorker 中高速执行，Linux 系统调用与文件系统边界则通过 capability 通道交由 `unkernel` Wasm 虚拟机处理**：
 
 ```text
 页面主线程（packages/app/src/main.ts）
-├── vm-worker（@dshweb/runtime）       unkernel VM
-│     ├── /            alpine.erofs（HTTP Range 懒读）
+├── vm-worker（@dshweb/runtime）       unkernel Wasm aarch64 Linux VM
+│     ├── /            alpine.erofs（8 MiB 分片，HTTP Range 懒读）
 │     ├── /opt/dsh     dsh.erofs → 只读块盘（DSH 本体，元数据走 dsh-index.json）
-│     ├── /data        ext4 数据盘（IndexedDB 上的 CowDisk，默认 4096 MiB）
-│     └── guest: capd（Rust，AF_VSOCK）
+│     ├── /data        ext4 数据盘（IndexedDB CowDisk，默认 4096 MiB）
+│     └── guest: capd（Rust 守护进程，AF_VSOCK）
 ├── host-worker（packages/app/src/host-worker.ts）
 │                                     Broker（SAB 同步/异步帧）+ 唯一的 RuntimeHost
 │     ├── node-host-worker ×N         每个子进程一个 NodeRuntime（DSH CLI / node 命令）
-│     ├── node-thread-worker ×M       真 Worker 线程（worker_threads / sharp pthread）
+│     ├── node-thread-worker ×M       真 Worker 线程（worker_threads / sharp-wasm32）
 │     ├── /opt/dsh 走本地只读树
 │     ├── /data、/tmp 走 capability 通道
 │     └── HTTP/PTY 帧 relay → 页面
@@ -35,7 +84,10 @@
       └── /plugins/** → SW → 页面 → guest
 ```
 
-## 仓库结构
+> 命名说明：仓库名为 **DSH in Browser**（避免与官方 `dsh web` CLI 混淆）；代码内部 `@dshweb/*` 包名为历史标识。
+
+<details>
+<summary>📦 <strong>点击展开：仓库包结构说明</strong></summary>
 
 | 路径                      | 作用                                                                                |
 | ------------------------- | ----------------------------------------------------------------------------------- |
@@ -51,20 +103,40 @@
 | `packages/plugin-kit`     | 插件共享的 TSX 控件与 DSH token 样式                                                |
 | `packages/tools`          | 开发期工具（本地 wisp 服务器）                                                      |
 
-## 环境要求
+</details>
 
-- Node.js >= 22（`pnpm install` 会安装仓库内 Node 24；镜像/探针命令需要带 JSPI 的 Node 24）
-- pnpm
-- 现代浏览器：WebAssembly JSPI、ES Module Service Worker、`SharedArrayBuffer`
-- 页面必须处于 **cross-origin isolation**（`COOP: same-origin` + `COEP: require-corp`）；
-  `vite dev` / `preview` 已配置
+## 🛠️ 本地部署与开发
 
-## 快速开始
+### 本地 Wisp（完整联网）
 
+如果你需要体验 **OAuth 登录、安装第三方插件或 VM 内联网**，可以在本地启动仓库自带的 Wisp v1 服务器（只监听本地回环地址，不消耗远端代理）：
+
+```bash
+git clone https://github.com/xiaosuawa/dsh-in-browser.git
+cd dsh-in-browser
+pnpm install
+
+pnpm wisp                    # 默认监听 ws://127.0.0.1:6001
+# 可选参数：
+pnpm wisp --port 7000 --allow example.com --verbose
+```
+
+启动后，在网页内打开 **设置 → `DSH in Browser` → 设置 → 网络**，选择 `wisp` 并填入 `ws://127.0.0.1:6001`，保存并重启即可。  
+*(安全提示：默认绑定 `127.0.0.1`、出站不限制；切勿将 `--host 0.0.0.0` 的实例暴露到不可信网络。)*
+
+<details>
+<summary>🔧 <strong>点击展开：完整从零构建镜像与运行开发服务器步骤</strong></summary>
+
+#### 环境要求
+- **Node.js >= 22**（`pnpm install` 会安装仓库内 Node 24；镜像/探针命令需要带 JSPI 的 Node 24）
+- **pnpm**
+- 页面必须处于 **cross-origin isolation**（`COOP: same-origin` + `COEP: require-corp`），`vite dev` / `preview` 已自动配置。
+
+#### 构建与启动
 ```bash
 pnpm install
 
-# 1) DSH 输入树（一次性，约 470 MB / 42k 文件）
+# 1) 准备 DSH 输入树（一次性，约 470 MB / 42k 文件）
 pnpm image:tree
 
 # 2) 交叉编译 capd（Rust aarch64-musl），产出 packages/image/.work/deps/capd
@@ -73,7 +145,7 @@ pnpm image:capd
 # 3) 装配镜像目录（dist/image = guest 的 /opt/dsh）
 #    先由 rolldown 把插件的 TS/TSX 重打成 lib/client.js，再装配镜像
 pnpm image:build
-# 只重建插件产物 / 校验产物是否最新
+# 若只重建插件产物或校验产物新鲜度：
 pnpm client:build
 pnpm client:check
 
@@ -86,45 +158,14 @@ pnpm image:erofs
 pnpm dev     # http://localhost:5173/
 ```
 
-`packages/image/dsh` 是只读输入（npm 原样的树）。`image:build` 直接读它，把结果装配进
-`dist/image`；`dist/image` 就是 guest 的 `/opt/dsh` 的全部内容。
+- `packages/image/dsh` 是只读输入（npm 原样的树），`image:build` 会将结果装配进 `dist/image`（即 guest 的 `/opt/dsh`）。
+- `packages/node-runtime/assets/rustls.wasm`（`node:tls` 的客户端 TLS）为入库发布物，源码在 `packages/node-runtime/rustls-wasm/`（Rust + rustls），修改后可单独重建：
+  ```bash
+  pnpm --filter @dshweb/node-runtime build:tls-wasm
+  ```
+- Alpine rootfs（`alpine.erofs`）的构建与装配方式详见 `packages/image/distro/README.md`。
 
-`packages/node-runtime/assets/rustls.wasm`（`node:tls` 的客户端 TLS）是**入库的发布物**，
-源码在 `packages/node-runtime/rustls-wasm/`（Rust + rustls）。改它之后重建：
-
-```bash
-pnpm --filter @dshweb/node-runtime build:tls-wasm
-```
-
-## VM 内的环境
-
-自建 Alpine 发行版（`alpine.erofs`）内置常用开发工具，并通过 kwcmd 提供了一个基于 WebWorker 的 Node 运行时：
-
-DSH 运行时依赖:
-
-- bash、readline、ncurses、bubblewrap、libcap2
-
-开发工具集:
-
-- `git`、`ca-certificates`、`curl`、`jq`、`unzip`、`zip`、`file`、`less`、`htop`、`ncdu`、`tree` 及其依赖；以及 `python3` + `py3-pip`。
-
-rootfs 的构建与装配见 `packages/image/distro/README.md`。
-
-## 本地 wisp（开发/测试）
-
-本项目 VM 内的完整网络访问需要依赖 Wisp 以实现对底层 TCP / UDP 包的收发。
-仓库自带一个只监听回环地址的 Wisp v1 服务器，如有需要可以尝试自行部署或寻找 Wisp 服务器：
-
-```bash
-pnpm wisp                    # ws://127.0.0.1:6001
-pnpm wisp --port 7000 --allow example.com --verbose
-```
-
-然后在设置页 → `DSH in Browser` → 设置 → 网络选 `wisp`，填 `ws://127.0.0.1:6001`，保存并重启。
-默认绑定 `127.0.0.1`、出站不限制；不要把 `--host 0.0.0.0` 的实例暴露到不可信网络。
-
-## 验证
-
+#### 验证与测试
 ```bash
 pnpm typecheck
 
@@ -133,9 +174,6 @@ cd packages/node-runtime && pnpm test
 pnpm test:upstream
 pnpm audit:bindings
 
-# 镜像侧探针（VM 冷启动、capd、fd 读写、软链遍历；镜像目录以块盘挂进 guest）
-pnpm image:probe
-
 # 插件：产物新鲜度 + mock 页面单测
 pnpm client:check
 node --test "packages/plugin-status/test/*.test.mjs"
@@ -143,24 +181,26 @@ node --test "packages/plugin-preview/test/*.test.mjs"
 node --test "packages/plugin-files/test/*.test.mjs"
 ```
 
-## 已知限制
+</details>
 
-- `crypto` 的非对称部分（证书、签名、TLS 服务端）不可用；`zlib` 的 brotli 只支持解压，
-  zstd 解码真实、编码为合法的 store 帧（不压缩）。
-- TLS 客户端可用（rustls wasm），TLS 服务端与 HTTP/2 不可用。
-- AsyncLocalStorage 是近似实现（跨微任务可能串上下文）。
-- 工作区会话需要用户自己登录 / 配置 API Key；本仓库不附带任何凭据。
-- 若不配置 Wisp 服务器，外网访问将受限。
-- 以及其他已知或未知的 Node Runtime 模拟不到位。
+## ⚠️ 已知限制与开发说明
 
-## 许可证
+1. **Node 运行时局部裁剪**：
+   - `crypto` 的非对称部分（证书、签名、TLS 服务端）暂不可用；`zlib` 的 brotli 仅支持解压，zstd 编码输出为合法的 store 帧（不压缩）。
+   - TLS 客户端可用（基于 `rustls.wasm`），TLS 服务端与 HTTP/2 不可用。
+   - `AsyncLocalStorage` 为近似实现（跨微任务可能存在上下文串扰）；`child_process.fork` 暂未实现真实 IPC。
+2. **网络与存储**：
+   - 暂不支持 IPv6、UDP、Unix Socket；无 Wisp 服务器时外网访问受浏览器 CORS 限制。
+   - 其余可能存在的 Node Runtime 模拟细节差异，欢迎提 Issue 反馈。
+3. **关于 AI 辅助开发（Dogfooding）**：
+   - 本项目在开发过程中重度使用了 **DSH 与 DeepSeek** 协作完成（用 DSH 来构建浏览器里的 DSH）。虽然并非每一行代码都经过逐行人工审阅，但作者投入了大量时间打磨架构不变量、边界协议与自动化验证测试（详见 [`AGENTS.md`](AGENTS.md)）。
+   - 项目仍处于早期阶段，非常欢迎各位大佬提 Issue、修 Bug 或参与共建！
 
-Copyright (C) 2026 xiaosu。
+## 📄 许可证
 
-本项目以 **GNU General Public License v3.0 or later**（`GPL-3.0-or-later`）发布，完整文本见
-[LICENSE](LICENSE)。源码：<https://github.com/xiaosuawa/dsh-in-browser>。
+Copyright (C) 2026 xiaosu.
 
-构建产物（`dsh.erofs`、`dsh-index.json`、`alpine.erofs`、`unkernel.wasm`、`rustls.wasm`）还包含第三方组件；
-分发时的许可证文本与对应源码获取方式见 [THIRD-PARTY.md](THIRD-PARTY.md)。
+本项目以 **GNU General Public License v3.0 or later**（`GPL-3.0-or-later`）开源，完整文本见 [LICENSE](LICENSE)。  
+构建产物（`dsh.erofs`、`dsh-index.json`、`alpine.erofs`、`unkernel.wasm`、`rustls.wasm`）包含的第三方组件许可证文本与源码获取方式见 [THIRD-PARTY.md](THIRD-PARTY.md)。
 
-本项目是非官方项目，与 DeepSeek 没有隶属关系。DeepSeek Harness 本身以 MIT 发布。
+> 本项目为独立非官方社区项目，与 DeepSeek 官方没有隶属关系。DeepSeek Harness 本身以 MIT 协议发布。

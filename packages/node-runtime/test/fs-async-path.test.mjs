@@ -38,18 +38,16 @@ const createRecordingTransport = () => {
     async request(method, params = {}, body = new Uint8Array(0)) {
       calls.push({ method, params, body });
       if (method === "fd-open") {
-        return new Response(JSON.stringify({ fd: 9 }), { status: 200 });
+        return { value: { fd: 9 }, body: new Uint8Array(0) };
       }
       if (method === "statv") {
         const request = JSON.parse(new TextDecoder().decode(body));
-        return new Response(
-          JSON.stringify({
-            items: request.paths.map((path) => ({ path, stat: null, error: "ENOENT" })),
-          }),
-          { status: 200 },
-        );
+        return {
+          value: { items: request.paths.map((path) => ({ path, stat: null, error: "ENOENT" })) },
+          body: new Uint8Array(0),
+        };
       }
-      return new Response(null, { status: 204 });
+      return { value: undefined, body: new Uint8Array(0) };
     },
   };
   return { calls, transport };

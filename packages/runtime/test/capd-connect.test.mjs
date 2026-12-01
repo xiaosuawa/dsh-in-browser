@@ -18,10 +18,9 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 /** 把一次 `tcp-connect` 的响应编成 wire 帧。 */
-function controlFrame(body, { status = 200, error = false } = {}) {
+function controlFrame(body, { error = false } = {}) {
   return encodeWireResponse({
     id: 0,
-    status,
     error,
     kind: "json",
     body: encoder.encode(typeof body === "string" ? body : JSON.stringify(body)),
@@ -145,11 +144,11 @@ test("capd-connect：数据面回 ERR 行时如实报错，并关掉那条连接
   assert.equal(data.closed, true, "握手失败必须收掉数据面连接");
 });
 
-test("capd-connect：tcp-connect 返回错误状态时带出 capd 的 errno 与 message", async () => {
+test("capd-connect：tcp-connect 的错误帧带出 capd 的 errno 与 message", async () => {
   const { control } = fakeControl(
     controlFrame(
       { code: "ECONNREFUSED", message: "connect to 127.0.0.1:3080 failed: Connection refused" },
-      { status: 502, error: true },
+      { error: true },
     ),
   );
   await assert.rejects(

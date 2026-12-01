@@ -13,6 +13,20 @@ import { errnoFromCode, READV_ERRORS } from "../errno.ts";
 /** 批量原语的 JSON 体编解码（与异步 lane 共用一份）。 */
 export const textEncoder = new TextEncoder();
 
+/**
+ * 一次 capability 往返的结果（`@dshweb/runtime` 的 `CapabilityReply` 的结构镜像）。
+ *
+ * 这里不 import runtime 的类型：node-runtime 不依赖 runtime，两边靠结构兼容（与
+ * `NetDataFrame` 同一条约定）。错误不走返回值 —— capability 客户端把 capd 的
+ * `{code,message,path?,syscall?}` 直接 throw 成带 `code` 的 Error。
+ */
+export interface CapabilityReply {
+  /** FLAG_JSON 时解码好的值；二进制/空体为 undefined。 */
+  readonly value: unknown;
+  /** 原始 body（二进制 op 用）。 */
+  readonly body: Uint8Array;
+}
+
 export interface CapabilitySyncTransport {
   sync(
     method: string,
@@ -20,8 +34,12 @@ export interface CapabilitySyncTransport {
     body?: Uint8Array,
     options?: { readonly timeoutMs?: number },
   ): { value: unknown; body: Uint8Array };
-  /** 异步 capability：二进制帧请求（op + 标量 params + body），返回 Fetch 形状响应。 */
-  request(op: string, params?: Record<string, unknown>, body?: Uint8Array): Promise<Response>;
+  /** 异步 capability：帧请求（op + 标量 params + body），返回解码好的 `{value, body}`。 */
+  request(
+    op: string,
+    params?: Record<string, unknown>,
+    body?: Uint8Array,
+  ): Promise<CapabilityReply>;
   /**
    * 同步 lane 单次能带的 body 上限（字节）。
    */
@@ -584,25 +602,16 @@ export interface PrefetchedFile {
   realFdPending?: Promise<number>;
 }
 
-/** 从 capd 的错误响应体造 Node 形状错误（错误体是 `{code,message,path,syscall}`）。 */
-export const errorFromResponse = async (
-  response: Response,
-  syscall: string,
-  path: string,
-): Promise<Error> => {
-  let detail: { code?: unknown; message?: unknown; path?: unknown; syscall?: unknown } = {};
-  try {
-    detail = (await response.json()) as typeof detail;
-  } catch {
-    // 非 JSON（例如未知端点的 text/plain）：下面按 HTTP 状态给错误码。
-  }
-  const code = typeof detail.code === "string" ? detail.code : `E${String(response.status)}`;
-  return capabilityFailure(
-    code,
-    typeof detail.syscall === "string" ? detail.syscall : syscall,
-    typeof detail.path === "string" ? detail.path : path,
-    typeof detail.message === "string"
-      ? detail.message
-      : `${code}: capd ${syscall === "" ? "request" : syscall} failed (HTTP ${String(response.status)})`,
-  );
+/**
+ * 把 capability 客户端抛出的错误规范成 fs 错误，并补上调用点的缺省 `syscall`/`path`。
+ *
+ * 客户端已经把 capd 的错误体（`{code,message,path?,syscall?}`）解成带 `code` 的 Error；
+ * 这里只在字段缺失时补调用点的说法，不覆盖 capd 的。errno 归一仍走 {@link asCapabilityError}。
+ */
+export const withCapabilityDetail = (error: unknown, syscall: string, path: string): Error => {
+  const source = error instanceof Error ? error : new Error(String(error));
+  const typed = source as Error & { syscall?: unknown; path?: unknown };
+  if (typeof typed.syscall !== "string" && syscall !== "") typed.syscall = syscall;
+  if (typeof typed.path !== "string" && path !== "") typed.path = path;
+  return asCapabilityError(source, syscall, path);
 };

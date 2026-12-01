@@ -23,7 +23,7 @@ import type {
 const FAKE_BASE = ((198 << 24) | (18 << 16)) >>> 0;
 const FAKE_SIZE = 1 << 17;
 
-/** 结构化最小面；将来换 DoH 只换 `resolve`，`wisp.ts` 不用动。 */
+/** 结构化最小面；解析策略由宿主注入，`wisp.ts` 不用动。 */
 export interface NetResolver {
   /** 主机名 → 地址列表。IP 字面量原样返回（与 Node dns.lookup 的"不查 DNS"一致）。 */
   resolve(host: string): Promise<string[]>;

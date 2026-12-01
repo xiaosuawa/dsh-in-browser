@@ -7,6 +7,7 @@
 import {
   captureServerUrl,
   captureServerUrls,
+  type CapabilityReply,
   type CapabilitySyncTransport,
   type ChildSpawnOptions,
   type FsAlias,
@@ -127,13 +128,15 @@ function bootstrapEnv(input: {
   };
 }
 
-/** profile 的 `node_modules/@deepseek-ai` 软链在路由层的别名（纯词法前缀）。 */
-function treeAliases(dshHome: string, profile: string, dshTree: string): readonly FsAlias[] {
+/**
+ * `$DSH_HOME/node_modules/@deepseek-ai` 软链在路由层的别名（纯词法前缀）。
+ *
+ * 只有这一条：profile 自己的 `node_modules` 里**不放**软链（原因见 {@link prepareProfile}），
+ * 所以也不需要它的别名。导出给 `test/dsh-launcher.test.mjs` 盯住这一点。
+ */
+export function treeAliases(dshHome: string, dshTree: string): readonly FsAlias[] {
   const target = joinPosix(dshTree, "node_modules", DSH_SCOPE);
-  return [
-    { from: joinPosix(dshHome, "profiles", profile, "node_modules", DSH_SCOPE), to: target },
-    { from: joinPosix(dshHome, "node_modules", DSH_SCOPE), to: target },
-  ];
+  return [{ from: joinPosix(dshHome, "node_modules", DSH_SCOPE), to: target }];
 }
 
 /**
@@ -141,10 +144,16 @@ function treeAliases(dshHome: string, profile: string, dshTree: string): readonl
  *
  * 父侧运行时已经删除：引导期不再为 DSH 起第二个 Node 运行时，只借用同一条 capd 通道
  * 做目录/软链/patch 写入。错误码保持 capd 的 errno 名（ENOENT/EACCES/...）。
+ *
+ * 导出给 `test/dsh-launcher.test.mjs` 用假 fs 验证软链布局。
  */
-interface ProfileFs {
+export interface ProfileFs {
   mkdir(path: string, recursive: boolean): Promise<void>;
   exists(path: string): Promise<boolean>;
+  /** `lstat`（不跟随最后一个分量）：用来区分"我们建的软链"和用户自己的目录。 */
+  lstat(path: string): Promise<"link" | "directory" | "other" | null>;
+  /** 读软链自身的目标（不跟随）；不是软链或不存在时返回 null。 */
+  readlink(path: string): Promise<string | null>;
   symlink(target: string, path: string): Promise<void>;
   readFile(path: string): Promise<string>;
   writeFile(path: string, data: string): Promise<void>;
@@ -156,32 +165,17 @@ const createProfileFs = (transport: CapabilitySyncTransport): ProfileFs => {
     method: string,
     params: Record<string, unknown>,
     body?: Uint8Array,
-  ): Promise<Response> => {
-    const response = await transport.request(method, params, body);
-    if (response.ok) return response;
-    let detail: { code?: unknown; message?: unknown } = {};
-    try {
-      detail = (await response.json()) as typeof detail;
-    } catch {
-      // 非 JSON 错误体（例如未知端点）：按 HTTP 状态给码。
-    }
-    const code = typeof detail.code === "string" ? detail.code : `E${String(response.status)}`;
-    throw Object.assign(
-      new Error(
-        typeof detail.message === "string"
-          ? detail.message
-          : `${code}: capd ${method} failed (HTTP ${String(response.status)})`,
-      ),
-      { code, status: response.status },
-    );
+  ): Promise<CapabilityReply> => await transport.request(method, params, body);
+  const isMissing = (error: unknown): boolean => {
+    const code = (error as { code?: unknown }).code;
+    return code === "ENOENT" || code === "ENOTDIR";
   };
   const exists = async (path: string): Promise<boolean> => {
     try {
       await call("stat", { path });
       return true;
     } catch (error) {
-      const code = (error as { code?: unknown }).code;
-      if (code === "ENOENT" || code === "ENOTDIR") return false;
+      if (isMissing(error)) return false;
       throw error;
     }
   };
@@ -190,12 +184,32 @@ const createProfileFs = (transport: CapabilitySyncTransport): ProfileFs => {
       await call("mkdir", { path, recursive: recursive ? 1 : 0 });
     },
     exists,
+    async lstat(path) {
+      try {
+        const value = (await call("lstat", { path })).value as
+          { symlink?: unknown; directory?: unknown } | undefined;
+        if (value?.symlink === true) return "link";
+        if (value?.directory === true) return "directory";
+        return "other";
+      } catch (error) {
+        if (isMissing(error)) return null;
+        throw error;
+      }
+    },
+    async readlink(path) {
+      try {
+        const value = (await call("readlink", { path })).value as { target?: unknown } | undefined;
+        return typeof value?.target === "string" ? value.target : null;
+      } catch (error) {
+        if (isMissing(error)) return null;
+        throw error;
+      }
+    },
     async symlink(target, path) {
       await call("symlink", { path, target });
     },
     async readFile(path) {
-      const response = await call("read", { path });
-      return new TextDecoder().decode(new Uint8Array(await response.arrayBuffer()));
+      return new TextDecoder().decode((await call("read", { path })).body);
     },
     async writeFile(path, data) {
       await call("write", { path }, new TextEncoder().encode(data));
@@ -208,10 +222,15 @@ const createProfileFs = (transport: CapabilitySyncTransport): ProfileFs => {
 /**
  * profile 目录、损坏 manifest、`@deepseek-ai` 软链、本地 LLM patch。
  *
+ * 软链只建在 `$DSH_HOME/node_modules/<scope>`，**不进** profile 自己的 `node_modules`（那里是
+ * pnpm 的工程目录，见函数内关于 bin 链接的注释）。
+ *
  * 返回 profileDir；所有写入都是宿主侧（capability fs）操作，调用方随后必须让
  * 加载器/fs 缓存失效（`loader.invalidateResolution()`）。
+ *
+ * 导出给 `test/dsh-launcher.test.mjs`（用假 fs 跑，不需要 guest）。
  */
-async function prepareProfile(input: {
+export async function prepareProfile(input: {
   fs: ProfileFs;
   dshTree: string;
   dshHome: string;
@@ -222,7 +241,8 @@ async function prepareProfile(input: {
   const { fs, dshTree, dshHome, profile } = input;
 
   const profileDir = joinPosix(dshHome, "profiles", profile);
-  await fs.mkdir(joinPosix(profileDir, "node_modules"), true);
+  const modulesDir = joinPosix(profileDir, "node_modules");
+  await fs.mkdir(modulesDir, true);
 
   // 标签页被强杀时 `profiles/<name>/package.json` 可能只写了一半甚至是空文件；之后每次
   // 启动都会在 `JSON.parse` 处炸掉，而 DSH 只在文件不存在时才按模板重建。这里只做
@@ -243,12 +263,29 @@ async function prepareProfile(input: {
   }
 
   const target = joinPosix(dshTree, "node_modules", DSH_SCOPE);
-  // Node 的模块解析会从 baseDir 逐级向上找 `node_modules`；DSH 的 agent preset（!!js
-  // 表达式）有时以 `$DSH_HOME/profiles` 为 baseUrl 解析，所以两层都建软链。
-  for (const base of [joinPosix(profileDir, "node_modules"), joinPosix(dshHome, "node_modules")]) {
-    await fs.mkdir(base, true);
-    const link = joinPosix(base, DSH_SCOPE);
-    if (await fs.exists(link)) continue;
+
+  // 老版本在 profile 自己的 `node_modules` 里也建了一条 `@deepseek-ai` 软链。它会踩到 pnpm 的
+  // bin 链接：profile 是 `node-linker: hoisted`，pnpm 于是默认 `prefer-symlinked-executables`，
+  // `linkBins` 扫整个 `node_modules`（`readdir` 会穿透这条软链）并对每个 bin 的**源文件**
+  // `chmod 0755` —— 官方包的 bin 在只读 erofs 上，于是每次 `pnpm add` 都以 EROFS 失败。
+  // 软链现在只放在 `$DSH_HOME/node_modules`（见下面），旧的那条在这里清掉。
+  // 只删指向这棵只读树的那条：profile 的 `node_modules` 是 pnpm 的工程目录，别动用户的东西。
+  const staleLink = joinPosix(modulesDir, DSH_SCOPE);
+  if ((await fs.lstat(staleLink)) === "link" && (await fs.readlink(staleLink)) === target) {
+    await fs.unlink(staleLink);
+    input.log(
+      `[launcher] removed the stale ${staleLink} symlink (pnpm's bin linking would chmod the read-only tree)`,
+    );
+  }
+
+  // Node 的模块解析会从 baseDir 逐级向上找 `node_modules`：profile 自己 → `$DSH_HOME/profiles`
+  // → `$DSH_HOME`。DSH 的 agent preset（`!!js` 表达式）有时以 `$DSH_HOME/profiles` 为 baseUrl
+  // 解析，插件也从 `profiles/<name>/node_modules/<plugin>` 出发解析 `@deepseek-ai/*`，这两条链
+  // 都会落到 `$DSH_HOME/node_modules`，一层软链就够——而且它不在 pnpm 的工程目录里。
+  const base = joinPosix(dshHome, "node_modules");
+  await fs.mkdir(base, true);
+  const link = joinPosix(base, DSH_SCOPE);
+  if (!(await fs.exists(link))) {
     try {
       await fs.symlink(target, link);
     } catch (error) {
@@ -372,7 +409,7 @@ export async function launchDshProcess(options: DshProcessOptions): Promise<DshP
     cause instanceof DshLaunchError ? cause : new DshLaunchError(stage, cause, outputState());
 
   const env = bootstrapEnv({ dshHome, profile, llmApiKey: options.llm?.apiKey, env: options.env });
-  const aliases = treeAliases(dshHome, profile, dshTree);
+  const aliases = treeAliases(dshHome, dshTree);
   const binJs = joinPosix(dshTree, "node_modules", DSH_SCOPE, "dsh", "lib", "bin.js");
   const officePatch = joinPosix(dshTree, "dshweb", "office.patch.yml");
   const statusPatch = joinPosix(dshTree, "dshweb", "status.patch.yml");
@@ -415,8 +452,8 @@ export async function launchDshProcess(options: DshProcessOptions): Promise<DshP
   }
 
   // 2) 启动子运行时：能力全部继承 host 级配置（与普通 guest `node` 命令同一套，见
-  //    host-worker 的 nodeHost）；这里只叠加过程性差异 treeAliases（profile 的
-  //    `node_modules/<scope>` 别名）。pty / threads 通道与外网都在 host 上。
+  //    host-worker 的 nodeHost）；这里只叠加过程性差异 treeAliases（`$DSH_HOME/node_modules/
+  //    <scope>` 别名）。pty / threads 通道与外网都在 host 上。
   let child: RuntimeChild;
   try {
     child = await options.spawn({

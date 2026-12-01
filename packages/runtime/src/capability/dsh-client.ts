@@ -12,6 +12,7 @@ import {
   type CapabilityCallRequest,
   type CapabilitySyncInit,
 } from "./broker.ts";
+import type { CapabilityReply } from "./wire.ts";
 import { decodeResponseFrame, encodeWireRequest } from "./wire.ts";
 
 /** 复用 broker 的常量：每条同步 lane 的 data SAB 大小。 */
@@ -19,22 +20,14 @@ export { SYNC_DATA_BYTES_SUB } from "./broker.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 /**
- * 同步帧除 body 之外的空间：24 B wire 头 + op + JSON meta（以及响应帧同样的头/meta）。
+ * 同步帧除 body 之外的空间：24 B wire 头 + params JSON（响应帧只有头 + body）。
  * body 若占满整块 lane，请求帧请求会被 `sync` 判为 TOO_LARGE，响应也会被 Broker 退成
  * `ERR_DSH_CAP_SYNC_TOO_LARGE`。pnpm 5.7 MB tarball 的 `fs.writeSync` 分片正是踩在这里。
  */
 const SYNC_FRAME_RESERVE_BYTES = 64 * 1024;
-/**
- * `Response` 构造函数拒绝带 body 的状态码（Fetch 规范的 null body status）。
- *
- * 103 也被规范列为 null-body，但 `Response` 构造函数的 status 只接受 200–599，
- * 能力通道不会出现；这里按浏览器/undici 的共同行为收口。
- */
-const NULL_BODY_STATUS: ReadonlySet<number> = new Set([101, 204, 205, 304]);
-const decoder = new TextDecoder();
 
 interface PendingFetch {
-  readonly resolve: (response: Response) => void;
+  readonly resolve: (reply: CapabilityReply) => void;
   readonly reject: (error: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   /** 发出时刻（诊断：异步 lane 的 p50/p95 从这里算）。 */
@@ -92,8 +85,12 @@ export interface DshCapabilitySyncOptions {
 }
 
 export interface DshCapabilityClient {
-  /** 异步 capability：二进制帧请求（op + JSON params + body），返回 Fetch 形状的响应。 */
-  request(op: string, params?: Record<string, unknown>, body?: Uint8Array): Promise<Response>;
+  /** 异步 capability：二进制帧请求（op + 标量 params + body），返回解码好的 `{value, body}`。 */
+  request(
+    op: string,
+    params?: Record<string, unknown>,
+    body?: Uint8Array,
+  ): Promise<CapabilityReply>;
   /**
    * 同步 capability（阻塞当前 Worker 线程）。
    *
@@ -198,22 +195,16 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
       entry.reject(new Error("capability response is missing its wire frame"));
       return;
     }
-    const view = decodeResponseFrame(message.frame);
-    const status = view.status;
-    // `Response` 构造函数的语义（Fetch 规范 / undici 一致）：**null-body status**
-    // 不允许带 body。capd 的空响应（`fd-close`/`mkdir`/`rm`/`chmod` …）是 204 ——
-    // 这里按规范把它置 null，而不是放宽构造函数的约束。
-    const body =
-      NULL_BODY_STATUS.has(status) || view.body.byteLength === 0
-        ? null
-        : (view.body as unknown as BodyInit);
-    entry.resolve(
-      new Response(body, {
-        status,
-        statusText: view.statusText,
-        headers: new Headers(view.headers),
-      }),
-    );
+    // 帧解析与错误抛出都在 `decodeResponseFrame`：capd 的 `{code,message,path?,syscall?}`
+    // 落成带 `code` 的 Error（errno 映射链不变），成功则是 `{value, body}`。
+    let reply: CapabilityReply;
+    try {
+      reply = decodeResponseFrame(message.frame);
+    } catch (error) {
+      entry.reject(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    entry.resolve(reply);
   };
 
   const attach = (nextPort: MessagePort): void => {
@@ -255,7 +246,7 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
       id,
       frame: frame.buffer as ArrayBuffer,
     };
-    const response = new Promise<Response>((resolve, reject) => {
+    const response = new Promise<CapabilityReply>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
         diagnostics.asyncTimeouts += 1;
@@ -341,30 +332,9 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
       Atomics.notify(control, 0);
       recordLatency(diagnostics.syncLatency, startedAt);
 
-      let view;
-      try {
-        view = decodeResponseFrame(responseFrame);
-      } catch (error) {
-        throw new Error(`capability sync response frame is invalid: ${String(error)}`);
-      }
-      if (view.error) {
-        let detail: { code?: string; message?: string; path?: string; syscall?: string } = {};
-        try {
-          detail = JSON.parse(decoder.decode(view.body)) as typeof detail;
-        } catch {
-          // 非 JSON 错误体：保留 status 信息。
-        }
-        throw Object.assign(new Error(detail.message ?? `${method} failed`), {
-          code: detail.code ?? "EIO",
-          ...(detail.path === undefined ? {} : { path: detail.path }),
-          ...(detail.syscall === undefined ? {} : { syscall: detail.syscall }),
-        });
-      }
-      const value =
-        view.kind === "json" && view.body.byteLength > 0
-          ? (JSON.parse(decoder.decode(view.body)) as unknown)
-          : null;
-      return { value, body: view.kind === "binary" ? view.body : new Uint8Array(0) };
+      // 与异步 lane 同一套解码：错误帧在这里抛（带 code），成功返回 `{value, body}`。
+      const reply = decodeResponseFrame(responseFrame);
+      return { value: reply.value, body: reply.body };
     }
   };
 
