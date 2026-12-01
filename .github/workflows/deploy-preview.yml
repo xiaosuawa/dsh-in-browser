@@ -138,11 +138,16 @@ jobs:
           fi
           if [ ! -d .ci/unkernel/.git ]; then
             version="$(node -p "require('unkernel/package.json').version")"
-            commit="${version##*-}"
-            echo "unkernel $version → $commit"
+            # unkernel 的发布 tag 就是 `v<npm version>`（`git describe --tags` = v0.3.0-…-3ef745b）。
+            # 不能按短 sha fetch：GitHub 的 allowed-reachable-sha 只认完整 40 位。
+            tag="v${version}"
+            echo "unkernel $version → tag $tag"
             git init -q .ci/unkernel
             git -C .ci/unkernel remote add origin "$UNKERNEL_REPO"
-            git -C .ci/unkernel fetch -q --depth 1 origin "$commit"
+            if ! git -C .ci/unkernel fetch -q --depth 1 origin "refs/tags/${tag}"; then
+              echo "cannot fetch $UNKERNEL_REPO tag $tag (does the release tag exist?)" >&2
+              exit 1
+            fi
             git -C .ci/unkernel checkout -q FETCH_HEAD
           fi
           export PATH="$PWD/.ci/zig:$PATH"
