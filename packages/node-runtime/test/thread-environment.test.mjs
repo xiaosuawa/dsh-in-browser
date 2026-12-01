@@ -8,7 +8,7 @@ import {
   ThreadExitSignal,
   createThreadProcess,
   serializeThreadEnvironment,
-} from "../src/thread-environment.ts";
+} from "../src/threads/environment.ts";
 
 const source = () => ({
   pid: 42,

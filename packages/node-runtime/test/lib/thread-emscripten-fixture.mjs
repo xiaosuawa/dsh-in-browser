@@ -8,9 +8,9 @@
  */
 import { parentPort } from "node:worker_threads";
 
-import { createThreadRuntime } from "../../src/thread-runtime.ts";
-import { ThreadExitSignal } from "../../src/thread-environment.ts";
-import { createNodeMessagePort, nodeMessagePortEndpoint } from "../../src/node-message-port.ts";
+import { createThreadRuntime } from "../../src/threads/runtime.ts";
+import { ThreadExitSignal } from "../../src/threads/environment.ts";
+import { createNodeMessagePort, nodeMessagePortEndpoint } from "../../src/threads/message-port.ts";
 
 if (parentPort === null) throw new Error("thread-emscripten-fixture must run inside a worker");
 

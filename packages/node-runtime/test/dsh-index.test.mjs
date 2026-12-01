@@ -10,11 +10,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { dshModuleHint, encodeDshIndex, parseDshIndex } from "../src/dsh-index.ts";
-import { createIndexFsHost } from "../src/fs-index.ts";
-import { createOverlayFsHost } from "../src/fs-overlay.ts";
-import { mountAncestors, normalizeAbsolute, relativeToMount } from "../src/fs-paths.ts";
-import { TRANSFORM_VERSION } from "../src/transform.ts";
+import { dshModuleHint, encodeDshIndex, parseDshIndex } from "../src/fs/dsh-index.ts";
+import { createIndexFsHost } from "../src/fs/index-host.ts";
+import { createOverlayFsHost } from "../src/fs/overlay-host.ts";
+import { mountAncestors, normalizeAbsolute, relativeToMount } from "../src/fs/paths.ts";
+import { TRANSFORM_VERSION } from "../src/loader/transform.ts";
 import { createIndexContent } from "./lib/index-content.mjs";
 import { createNodeRuntime } from "../src/index.ts";
 

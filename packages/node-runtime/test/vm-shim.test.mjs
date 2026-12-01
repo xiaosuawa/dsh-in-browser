@@ -1,11 +1,11 @@
 /**
  * `node:vm` 的浏览器实现：realm 近似、Script/compileFunction 的动态 import、以及
  * SourceTextModule/SyntheticModule 最小链接器（含 TLA、循环依赖、活绑定、re-exports）。
- * 直接 import `src/vm-shim.ts`，不经过完整 Node 运行时，所以与其它用例隔离。
+ * 直接 import `src/shims/vm.ts`，不经过完整 Node 运行时，所以与其它用例隔离。
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createVmShim } from "../src/vm-shim.ts";
+import { createVmShim } from "../src/shims/vm.ts";
 
 const vm = createVmShim();
 const hostHas = (key) => Object.hasOwn(globalThis, key);

@@ -12,7 +12,7 @@ import {
   createNodeMessageChannel,
   createNodeMessagePort,
   nodeMessagePortEndpoint,
-} from "../src/node-message-port.ts";
+} from "../src/threads/message-port.ts";
 
 /** 转移钩子：入站原生端口按同一种适配器包成 NodeMessagePort（递归）。 */
 const transfer = {

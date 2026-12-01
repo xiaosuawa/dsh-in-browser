@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createProcess } from "../src/process.ts";
+import { createProcess } from "../src/process/process.ts";
 
 const baseHost = { version: "24.22.3" };
 

@@ -10,13 +10,13 @@ import {
   Worker as NodeWorkerThread,
 } from "node:worker_threads";
 
-import { ThreadHost } from "../src/thread-host.ts";
-import { createWorkerThreadsModule } from "../src/worker-threads.ts";
+import { ThreadHost } from "../src/threads/host.ts";
+import { createWorkerThreadsModule } from "../src/threads/worker-threads.ts";
 import {
   createNodeMessageChannel,
   createNodeMessagePort,
   nodeMessagePortEndpoint,
-} from "../src/node-message-port.ts";
+} from "../src/threads/message-port.ts";
 
 const FIXTURE = new URL("./lib/thread-runtime-fixture.mjs", import.meta.url);
 const natives = [];

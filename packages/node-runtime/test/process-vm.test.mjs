@@ -8,8 +8,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createVmProcessHost } from "../src/process-vm.ts";
-import { execParams } from "../src/process-capd.ts";
+import { createVmProcessHost } from "../src/process/vm.ts";
+import { execParams } from "../src/process/capd.ts";
 
 const b64 = (text) => Buffer.from(text).toString("base64");
 

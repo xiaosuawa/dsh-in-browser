@@ -117,7 +117,7 @@ main.ts（页面主线程）
 - **二进制帧**（`capability/wire.ts` / `capd/src/wire.rs`）：24 字节头（magic/version 3/type/flags/id/`opcode u16`/reserved/realm/`paramLen`/`bodyLen`）+ 标量 params JSON + 二进制 body（大块数据与 `statv`/`readv` JSON 放 body）。op 是码位（表在 `capd/src/ops.rs`，TS 镜像在 `capability/ops.ts`，parity 测试比对）；**没有状态码与 content-type**：`FLAG_ERROR` 是唯一错误信号，`FLAG_JSON` 说明 body 是 JSON，错误体固定是 `{code,message,path?,syscall?}`。
 - **SAB 同步控制字**：word `0` state、`1` 请求帧字节数、`3` 响应帧字节数、`6` requestId；请求与响应帧均从偏移 `0` 连续存放。
 - **进程模型**：仅提供 `proc-spawn`（流式 `proc-poll`、同步短切片 `proc-wait`，无 `proc-run`），参数为 JSON（`{op, params, body}`，`args` 为数组、`env` 为对象）。
-  - `proc-spawn/poll/wait/stdin/kill` 由 VM Worker（`runtime/src/guest-process.ts`）直接服务，不进 capd；宿主适配在 `node-runtime/src/process-vm.ts`。
+  - `proc-spawn/poll/wait/stdin/kill` 由 VM Worker（`runtime/src/guest-process.ts`）直接服务，不进 capd；宿主适配在 `node-runtime/src/process/vm.ts`。
   - `30 s` 期限只属传输层；命令级 `timeout` 由客户端适配层到期发 `proc-kill`（`ETIMEDOUT`）。Broker 须在 `generation` 变化时放弃已超期请求，防止阻塞 lane。
 - **FS 与网络语义**：
   - capd 根为 `/`；符号链接只替换单个路径分量（`/a/link/b/c` → `target/b/c`）；`/access` 按 `libc::access` 校验 mode。
@@ -130,17 +130,37 @@ main.ts（页面主线程）
 
 **原则**：复用 vendored Node 24 `lib/**`，不实现第二套标准库，仅补 `internalBinding` 与宿主差异。
 
+### 目录
+
+```text
+src/
+  index.ts                 唯一公共入口（barrel）
+  bindings.ts              internalBinding 假面（唯一 binding 表）
+  bytes.ts errno.ts        Node 编码 / 错误码原语
+  activity.ts als.ts       事件循环存活计数 / ALS 帧槽
+  cli-options.generated.ts `tools/generate-cli-options.mjs` 的产物
+  fs/                      语义、路径流水线、双 lane 传输、宿主（capd / 索引 / overlay / proc）
+  loader/                  CJS 内建加载器、用户模块 loader、AST 与 transform、lib bundle
+  shims/                   平台假面与全局安装（crypto/tls/zlib/vm/pty/module/addon/v8/web/fetch）
+  process/                 ProcessShim、capd 与 vm 子进程宿主、通用启动原语
+  threads/                 ThreadHost、worker_threads、消息端口、远端线程
+  net/                     NetworkRouter、wisp、capd TCP/控制面、HTTP fetch 回退
+  codec/                   纯编解码：HTTP parser、WS 帧、zstd、brotli
+  runtime/                 runtime-host（帧协议 + 宿主）、装配、扩展点
+```
+
 ### 公共层
 
 - `src/bytes.ts`：对齐 Node 编码语义（`ascii` 编码等价 latin1、解码抹最高位；hex/base64 宽松解码；`concatBytes` 总是返回独立副本）。
 - `src/errno.ts`：唯一错误码表。`UV_*` 为负数 Linux errno（`UV_ENOENT = -2`，`EOF = -4095`，`UNKNOWN = -4094`）；fs 错误用负数 errno（兜底 `EIO = -5`，禁止用 `0`）；`os.constants.errno` 为正 POSIX 表；`uv.getErrorMap()` 同时登记两域（85 项）；`READV_ERRORS` 须与 `capd/src/fs.rs` 一致（`test/errno.test.mjs` 校验）。
-- `src/ast.ts`：共用 AST 工具（`walkAst`/`applyEdits`/`declaredNames`/`hashbangEdit`/`stripHashBang`）。
-- `src/dsh-index.ts`：`/opt/dsh` 索引唯一编解码。禁止手写“只判 `/opt/dsh` 前缀”分支，否则 `fs.promises` 会绕回 capd。
+- `src/loader/ast.ts`：共用 AST 工具（`walkAst`/`applyEdits`/`declaredNames`/`hashbangEdit`/`stripHashBang`）。
 - `src/fs/`：
   - `semantics.ts`：双 lane 共用的错误形状、载荷（`stat`/`statv`/`readv`/`PrefetchedFile`）与统计，改语义只改此处。
   - `path-resolve.ts`：路径流水线（normalize → cwd → `/proc/self` → tree aliases → backing）。异步 transport 直接调用；同步 lane 由组合层（`fs-cwd.ts` / `mapFsPaths` / `createOverlayFsHost` / `createIndexFsHost`）完成，禁止重复改写。
   - `sync-transport.ts` / `async-transport.ts`：仅负责传输调度（SAB 同步 / 批量 `statv`+`readv`、并发闸门、预取）。
   - `fd-table.ts`：每个运行时唯一一张 `FdTable`。
+  - `dsh-index.ts`：`/opt/dsh` 索引唯一编解码。禁止手写“只判 `/opt/dsh` 前缀”分支，否则 `fs.promises` 会绕回 capd。
+  - `binding.ts` / `host.ts` / `index-host.ts` / `overlay-host.ts` / `local-route.ts` / `capd.ts` / `procfs.ts` / `paths.ts`：fs binding 假面、宿主组合与路径工具。
 
 ### 关键契约
 
@@ -149,29 +169,29 @@ main.ts（页面主线程）
 - `internal/bootstrap/realm` 通过 `requireBuiltin(selfId)` 导出。
 - fs binding：同步无 `req`、异步末参 `FSReqCallback`、promise 模式 `kUsePromises`；stat 缓冲 18 字段（10 数值 + 4 对 `(sec, nsec)`）；`mkdir` 支持 `recursive`；`access` 真校验 mode；`FileHandleHandle(fd, ops)` 必传 `ops`。
 - `node:buffer` 运行时方法由 `binding-coverage` 门禁跟踪；全局定时器返回 Node 句柄（`unref`/`ref`/`hasRef`/`refresh`）。
-- `process.env` 是 Proxy（赋值转 `String()`、仅 `delete` 删除）。`process-shim.ts`（`combinedEnv`）与 `process-capd.ts`（`execParams`）须将 env 值转字符串；进入 `postMessage`/`structuredClone`（如线程 `environment.env`）前必须拷贝为普通对象。
+- `process.env` 是 Proxy（赋值转 `String()`、仅 `delete` 删除）。`shims/process.ts`（`combinedEnv`）与 `process/capd.ts`（`execParams`）须将 env 值转字符串；进入 `postMessage`/`structuredClone`（如线程 `environment.env`）前必须拷贝为普通对象。
 - `process.exit()`：
   - 线程内：`ProcessHost.exit` 抛 `ThreadExitSignal`（线程入口映射为 `thread-exit`，异步未处理拒绝由 `installThreadExitGuard(self, thread)` 消费），不动共享 guest `kwcmd` 进程。
   - 子进程内：先执行 `onProcessExit`（emit `exit` + 发 exit 帧）再抛 `ERR_PROCESS_EXIT` 中止当前同步栈（`self.close()` 不中止同步栈），退出码交回 `kwcmd`。
-- `module-loader.ts`：acorn 判 ESM；支持 `import.meta.*`、export getter、package `exports`；静态 import TLA 抛 `ERR_REQUIRE_ASYNC_MODULE`，动态 `import()` 支持 TLA（`loadAsync()` + `asyncCache`，环抛 `ERR_TLA_CYCLE`）；源码仅做区间编辑不重打印；纯 CJS `await` 也须包 `__als.aw`，ALS 走 `--async-context-frame`；`require.resolve.paths` 给 Node 搜索链；HMR 要求 `node-addon-require-builtin` 带 `loadCache`（`Map<url, {module: job}>`）与可枚举/删除的 `require.cache`（`cascaded.import` 遇逐出须调 `loader.invalidate()`）。
+- `loader/module-loader.ts`：acorn 判 ESM；支持 `import.meta.*`、export getter、package `exports`；静态 import TLA 抛 `ERR_REQUIRE_ASYNC_MODULE`，动态 `import()` 支持 TLA（`loadAsync()` + `asyncCache`，环抛 `ERR_TLA_CYCLE`）；源码仅做区间编辑不重打印；纯 CJS `await` 也须包 `__als.aw`，ALS 走 `--async-context-frame`；`require.resolve.paths` 给 Node 搜索链；HMR 要求 `node-addon-require-builtin` 带 `loadCache`（`Map<url, {module: job}>`）与可枚举/删除的 `require.cache`（`cascaded.import` 遇逐出须调 `loader.invalidate()`）。
 - `crypto`：hash/hmac 用 `@noble/hashes`（非对称/证书/TLS 服务端为桩）。
 - `zlib`：fflate（gzip/deflate）、fzstd（zstd 解码）、brotli 仅解压、zstd 编码输出 store 帧。
 - `http` / `node:vm`：子进程内 `http.listen` 经 capd 真 bind；`node:vm` 支持 `Script`/`compileFunction`/`SourceTextModule`/`SyntheticModule`，缺 `{type:'default'}`、`registerHooks`、`import.meta.resolve`。
 
 ### fetch 与无 wisp 回退
 
-- 全局 `fetch` 使用树内 undici（`internal/deps/undici/undici`）经 `node:net`/`node:tls` → `NetworkRouter` → wisp，装配在 `fetch-globals.ts`（勿执行 `internal/bootstrap/web/exposed-window-or-worker`）。
+- 全局 `fetch` 使用树内 undici（`internal/deps/undici/undici`）经 `node:net`/`node:tls` → `NetworkRouter` → wisp，装配在 `shims/fetch-globals.ts`（勿执行 `internal/bootstrap/web/exposed-window-or-worker`）。
 - 仅在 transport 不可用（`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`、wisp 握手超时、无可用 wisp/退避）时按 host 回退到 `fetch.bind(globalThis)`；目标拒绝（`wisp: connection refused`）必须原样抛出。
 - `fetch` 安装**必须在所有 `setOverride` 之后**：`installHttpFetchFallback` 会加载并缓存 `node:https` → `node:tls`。
 - `installNodeWebStreams` 须成套替换 Web Streams 全局（`ReadableStream`/`WritableStream`/`TransformStream`、QueuingStrategy、`TextDecoderStream`/`TextEncoderStream`、`CompressionStream`/`DecompressionStream`）。
-- 宿主响应须用 `hostResponse` 泵成 Node `Readable` + undici `Response`（`Response[Symbol.hasInstance]` 兼容 undici 实例）；`web-globals.ts` 的 `Response`/`Request` 垫片须用 `toNativeBody` 将 Node 流桥接为宿主流。
+- 宿主响应须用 `hostResponse` 泵成 Node `Readable` + undici `Response`（`Response[Symbol.hasInstance]` 兼容 undici 实例）；`shims/web-globals.ts` 的 `Response`/`Request` 垫片须用 `toNativeBody` 将 Node 流桥接为宿主流。
 - `tls.connect` 在 TCP connect 时立即启动握手；`TLSSocket._write` 按 `16 KiB` 分片并排队握手前写入，在 `secureConnect` 前放行（rustls 单次写入上限 `64 KiB`）。
 - `tcp-wrap` 须原样上抛外网路由的 `TransportError` 供回退逻辑识别。
 - 无 wisp 时 `http.request`/`https.request` 走 `net/http-fetch.ts`（HTTP/1.1 子集、无 upgrade/WS/h2、受 CORS 限制、loopback 仍走 guest，失败码 `ERR_FETCH_FALLBACK`）；guest 侧走 unkernel `fetchRoutes`（`network.routes`，仅 HTTP:80，`vm-worker.ts` `wantsNetwork` 有 routes 即装网卡）。
 
 ### 装配与 DSH 集成
 
-- `assembleRuntime()` 与 `createChildRuntime()` 共用同一套 fs 栈；异步 lane 走 `fs-local-route.ts`。显式传递 `asyncFs`（`createNodeRuntime({ asyncFs })` / `BindingHost.asyncFs`），勿在 `FsHost` 上挂隐藏属性。路径改写用 `mapFsPaths(base, mapPath, { mapTarget })`。
+- `assembleRuntime()` 与 `createChildRuntime()` 共用同一套 fs 栈；异步 lane 走 `fs/local-route.ts`。显式传递 `asyncFs`（`createNodeRuntime({ asyncFs })` / `BindingHost.asyncFs`），勿在 `FsHost` 上挂隐藏属性。路径改写用 `mapFsPaths(base, mapPath, { mapTarget })`。
 - `node-runtime` 不得包含 DSH 逻辑（`packages/node-runtime/src` 禁止出现 `@deepseek-ai`）。
 - `host-worker.ts` 与 `dsh-launcher.ts`：
   - 单一 `createRuntimeHost`（`channels: ["pty", "threads"]`）；supervisor 按 `exec.script` 查受管启动注册表，无 `name === "dsh"` 特判；DSH 与普通 guest `node` 走同一 `spawnChild()`（仅 DSH 额外带 `features.treeAliases`）。
@@ -182,7 +202,7 @@ main.ts（页面主线程）
   - 心跳：VM cmd 端口每 `5 s` 发 `ping`；`30 s` 沉默补发一针探测并给 `15 s` 宽限，失联才 cancel（SIGKILL）。页面 `visibilitychange` 发 `visibility(hidden)` 暂停心跳，恢复时重启并立即 ping。
   - 调度纪律：日志按 tick 合批（`createLogBatcher`，退出/出错显式 flush，溢出丢最旧并补摘要）；spawn/terminate 走容量 1 的 `createSerialQueue`；同步段用 `measureTask` 计时（`>5 ms` 进 `__dshwebHostStats().tasks.slow`，`>50 ms` 告警）；`/opt/dsh` 树只在各子运行时 boot 时从 SAB 解析，不在 `host-worker` 解析。
   - fd 虚拟化：capd `/fd-open` 从 3 起按 realm 发号；宿主每运行时一张 `FdTable`（`fd = (ownerTag << 24) | index`）；本地 backing（树/proc/stdio）的 `close` 须先由 backing 处理再删表项。
-  - 收尾与 cookie：从 stdout 提取 `http://127.0.0.1:<port>/?token=…`；由首跳 303 + `Set-Cookie` 建会话；禁止为修 forbidden headers（`Host`、`Set-Cookie`）给 DSH 打补丁，修复留在 `web-globals.ts`。
+  - 收尾与 cookie：从 stdout 提取 `http://127.0.0.1:<port>/?token=…`；由首跳 303 + `Set-Cookie` 建会话；禁止为修 forbidden headers（`Host`、`Set-Cookie`）给 DSH 打补丁，修复留在 `shims/web-globals.ts`。
   - `/usr/bin/node` 为 kwbox 包装器；`process.versions` 的 `nbytes`/`merve` 对齐 pinned Node `24.22.3`（刻意省略 `amaro`/`sqlite`）。
 
 ---
@@ -231,7 +251,7 @@ pnpm image:erofs   # .work/lowered → dist/dsh.erofs（mkfs.erofs -zzstd,15）
 4. 保留集合须覆盖官方插件管理器可列出的全部官方 bundle。
 5. 原生包按 `os`/`cpu`/`libc` 保留（`sharp`/`koffi`/`node-addon-system`）；wasm 替身（`sharp → @img/sharp-wasm32`）显式列于 `WASM_TWINS`，不要给 `supportedArchitectures` 加 `wasm32`。
 6. `auditDiff` 与 `verifyInstallation` 必须同时通过。
-7. 索引格式唯一定义在 `node-runtime/src/dsh-index.ts`（`encodeDshIndex`/`parseDshIndex`）；`dsh-index.ts` 只存元数据，`dist/image` 即 `/opt/dsh` 全量内容；禁止手改产物、`dsh.erofs` 或索引。
+7. 索引格式唯一定义在 `node-runtime/src/fs/dsh-index.ts`（`encodeDshIndex`/`parseDshIndex`）；索引只存元数据，`dist/image` 即 `/opt/dsh` 全量内容；禁止手改产物、`dsh.erofs` 或索引。
 8. 降级在 `image:lower` 落盘，`image:index` 写 `lv = TRANSFORM_VERSION`；索引与 erofs 须读同一份降级树以保持 `size` 一致。
 
 **分片与 Range**：`worker:assets` 将大于 `25 MiB` 的资产（`alpine.erofs`、`dsh.erofs`）按 `8 MiB` 切为 `<base>.<hash>.part-NN.bin`，对外只暴露逻辑 URL `<base>.<hash>.erofs`。SW 的 `serveSplitAsset`（`app/sw.ts` + `runtime/src/range-parts.ts`）将 `Range: bytes=a-b` 映射到对应分片并返回 **`206` + `Content-Range: bytes a-b/total`**（unkernel `HttpBase.open` 强校验此头）；两者均依赖 SW 已控制页面。VM Worker 以 spec `{ kind: "http", readOnly: true, chunkSize: 1 MiB }` 挂这块盘，unkernel 在内核 Worker 里用 `HttpBase.open(…, { strict: true })` + `BaseDisk`（无 overlay，写落到 EROFS）按 `1 MiB` 块懒读，打开时就做一次 Range 探测，SW 没接手会在 `createKernel` 之前报错，而不是让内核只回 EIO。

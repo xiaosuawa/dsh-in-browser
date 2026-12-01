@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 
-import { ThreadHost } from "../src/thread-host.ts";
-import { THREAD_PROTOCOL_VERSION, decodeThreadFrame } from "../src/thread-message-codec.ts";
+import { ThreadHost } from "../src/threads/host.ts";
+import { THREAD_PROTOCOL_VERSION, decodeThreadFrame } from "../src/threads/message-codec.ts";
 
 const ECHO = new URL("./lib/thread-echo-worker.mjs", import.meta.url);
 const CRASH = new URL("./lib/thread-crash-worker.mjs", import.meta.url);

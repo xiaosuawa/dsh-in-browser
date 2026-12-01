@@ -27,8 +27,6 @@
   },
   "exports": {
     ".": "./src/index.ts",
-    "./src/*": "./src/*.ts",
-    "./fs-tree": "./src/fs-tree.ts",
     "./net/capd-tcp": "./src/net/capd-tcp.ts",
     "./package.json": "./package.json"
   },

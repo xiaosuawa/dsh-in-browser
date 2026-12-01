@@ -4,7 +4,7 @@
  * 生产里内容是 capd（guest 的 erofs），测试里没必要起 VM：索引只负责元数据，内容宿主
  * 提供 `open`/`read`/`close`/`fstat`/`readv` 就够了。其它方法一律抛 —— 索引宿主不该调它们。
  */
-import { DIRENT_DIR, DIRENT_FILE, errnoOf } from "../../src/fs-host.ts";
+import { DIRENT_DIR, DIRENT_FILE, errnoOf } from "../../src/fs/host.ts";
 
 /**
  * @param files - `{ "/abs/path": content }`；content 是 string 或 bytes。

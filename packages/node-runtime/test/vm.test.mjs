@@ -1,7 +1,7 @@
 /**
  * `node:vm` 最小实现：沙箱作用域 + 补全值 + realm 语义 + 模块 API。
  *
- * 细节用例在 vm-shim.test.mjs（直接 import src/vm-shim.ts）；这里验证的是完整运行时接线：
+ * 细节用例在 vm-shim.test.mjs（直接 import src/shims/vm.ts）；这里验证的是完整运行时接线：
  * `node:vm` 覆盖模块真的把 createVmShim() 的 API 暴露出来了。
  */
 import assert from "node:assert/strict";

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createCapdTransport } from "../src/net/capd-transport.ts";
 import { createNetworkRouter, installNetworkRouter } from "../src/net/router.ts";
-import { createCapdFsHost } from "../src/fs-capd.ts";
+import { createCapdFsHost } from "../src/fs/capd.ts";
 import { createNodeRuntime } from "../src/index.ts";
 import { createHostTransport } from "./host-fs.mjs";
 import { createMockCapdBridge, onceEvent, waitUntil } from "./net-capd-mock.mjs";

@@ -6,8 +6,8 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createProcFsHost } from "../src/proc-fs.ts";
-import { DIRENT_DIR } from "../src/fs-host.ts";
+import { createProcFsHost } from "../src/fs/procfs.ts";
+import { DIRENT_DIR } from "../src/fs/host.ts";
 
 const STAT_101 =
   "101 (sh) S 1 101 101 34816 101 4194560 83 43 0 0 2 0 0 0 20 0 1 0 127 1826816 274 0 0 0";

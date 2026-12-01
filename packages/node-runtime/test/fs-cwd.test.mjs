@@ -1,10 +1,10 @@
 /**
  * `createCwdFsHost`：子进程 fs 的相对路径解析。
- * FsHost 是纯 JS 假面、`fs-binding.ts` 原样透传，子运行时必须自己按 `process.cwd()` 补这一层。
+ * FsHost 是纯 JS 假面、`fs/binding.ts` 原样透传，子运行时必须自己按 `process.cwd()` 补这一层。
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCwdFsHost } from "../src/fs-paths.ts";
+import { createCwdFsHost } from "../src/fs/paths.ts";
 
 const STAT = {
   dev: 0,

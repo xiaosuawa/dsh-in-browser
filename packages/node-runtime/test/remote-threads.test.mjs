@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { MessageChannel } from "node:worker_threads";
 
-import { createRemoteThreadHost, createRemoteWorkerClass } from "../src/remote-threads.ts";
-import { createNodeMessagePort, nodeMessagePortEndpoint } from "../src/node-message-port.ts";
+import { createRemoteThreadHost, createRemoteWorkerClass } from "../src/threads/remote.ts";
+import { createNodeMessagePort, nodeMessagePortEndpoint } from "../src/threads/message-port.ts";
 
 const wrapPort = (native) => createNodeMessagePort(nodeMessagePortEndpoint(native));
 
@@ -225,7 +225,7 @@ test("eval: true：源码原样进 thread-spawn 请求（宿主据此按 eval �
 });
 
 test("thread-spawn 的 environment.env 在传输边界复制（process.env 是 Proxy，不能克隆）", async () => {
-  // 装配方给的是 `process.env`，它是 Proxy（字符串表语义，见 process.ts）。Proxy 不能
+  // 装配方给的是 `process.env`，它是 Proxy（字符串表语义，见 process/process.ts）。Proxy 不能
   // 结构化克隆，真 postMessage 会抛 DataCloneError —— 边界必须复制成普通对象。
   const processEnv = new Proxy({ VIPS_CONCURRENCY: "1" }, {});
   const rig = createRig({

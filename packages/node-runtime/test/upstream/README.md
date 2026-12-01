@@ -157,7 +157,7 @@ task-37 后的 28 条 xfail 分布：
 - **http/net**：`http_parser` binding 已实现（task-32，复用树内 undici 的 llhttp wasm）；本批两个
   http 用例仍是 `unsupported`，但原因不同：`test-http-parser.js` 直接 `require('_http_common')`，
   而运行时用户代码 loader 只把**公开** builtin 名当内建模块，`_http_common` 这类下划线内部 lib 还没暴露
-  （`src/module-loader.ts`，补上后即可启用）；`test-http-parser-free.js` 走 `http.get()` 出站请求，
+  （`src/loader/module-loader.ts`，补上后即可启用）；`test-http-parser-free.js` 走 `http.get()` 出站请求，
   浏览器里 http 是页面桥的假 server，没有出站 socket。net 类用例还等出站连接能力。
 - **fs（后续批次）**：`fs.rmSync` binding 已在 task-37 补好，下一批可加 `test-fs-promises.js`、
   `test-fs-readdir*.js`、`test-fs-write*.js`、`test-fs-copyfile.js` 等（需要 fixtures 目录，预算内可加）；

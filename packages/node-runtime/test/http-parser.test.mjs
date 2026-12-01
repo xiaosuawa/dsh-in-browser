@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { createBindings, createCapdFsHost, createNodeRuntime } from "../src/index.ts";
-import { createHttpParserBinding } from "../src/http-parser.ts";
+import { createHttpParserBinding } from "../src/codec/http-parser.ts";
 import { createHostTransport } from "./host-fs.mjs";
 
 const HTTP_REQUEST = 1;

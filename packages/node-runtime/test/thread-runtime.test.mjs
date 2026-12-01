@@ -8,9 +8,9 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { Worker } from "node:worker_threads";
 
-import { ThreadHost } from "../src/thread-host.ts";
-import { installThreadExitGuard } from "../src/thread-runtime.ts";
-import { ThreadExitSignal } from "../src/thread-environment.ts";
+import { ThreadHost } from "../src/threads/host.ts";
+import { installThreadExitGuard } from "../src/threads/runtime.ts";
+import { ThreadExitSignal } from "../src/threads/environment.ts";
 
 const FIXTURE = new URL("./lib/thread-runtime-fixture.mjs", import.meta.url);
 const EMSCRIPTEN_FIXTURE = new URL("./lib/thread-emscripten-fixture.mjs", import.meta.url);

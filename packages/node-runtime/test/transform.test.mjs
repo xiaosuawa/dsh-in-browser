@@ -3,7 +3,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { lowerModule } from "../src/transform.ts";
+import { lowerModule } from "../src/loader/transform.ts";
 
 const WRAPPER_PARAMS = [
   "__dshweb_exports",

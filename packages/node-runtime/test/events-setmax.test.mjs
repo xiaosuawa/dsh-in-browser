@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { createCapdFsHost } from "../src/fs-capd.ts";
+import { createCapdFsHost } from "../src/fs/capd.ts";
 import { createNodeRuntime } from "../src/index.ts";
 import { createHostTransport } from "./host-fs.mjs";
 

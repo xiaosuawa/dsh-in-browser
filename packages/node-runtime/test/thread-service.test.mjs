@@ -6,10 +6,10 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { MessageChannel, Worker as NodeWorkerThread } from "node:worker_threads";
 
-import { ThreadHost } from "../src/thread-host.ts";
-import { createThreadService } from "../src/thread-service.ts";
-import { createRemoteWorkerClass } from "../src/remote-threads.ts";
-import { createNodeMessagePort, nodeMessagePortEndpoint } from "../src/node-message-port.ts";
+import { ThreadHost } from "../src/threads/host.ts";
+import { createThreadService } from "../src/threads/service.ts";
+import { createRemoteWorkerClass } from "../src/threads/remote.ts";
+import { createNodeMessagePort, nodeMessagePortEndpoint } from "../src/threads/message-port.ts";
 
 const FIXTURE = new URL("./lib/thread-runtime-fixture.mjs", import.meta.url);
 const channels = [];

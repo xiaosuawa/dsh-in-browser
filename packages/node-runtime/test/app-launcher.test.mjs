@@ -9,7 +9,7 @@ import {
   captureServerUrl,
   createLaunchedProcess,
   createServerUrlCapture,
-} from "../src/app-launcher.ts";
+} from "../src/process/launcher.ts";
 
 const encoder = new TextEncoder();
 const ESC = "\u001b";

@@ -11,10 +11,10 @@ import * as hostFs from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { createNodeAddonShim } from "../src/addon-shim.ts";
-import { createCapdFsHost } from "../src/fs-capd.ts";
+import { createNodeAddonShim } from "../src/shims/addon.ts";
+import { createCapdFsHost } from "../src/fs/capd.ts";
 import { createNodeRuntime } from "../src/index.ts";
-import { ModuleLoader, toFileUrl } from "../src/module-loader.ts";
+import { ModuleLoader, toFileUrl } from "../src/loader/module-loader.ts";
 import { createHostTransport } from "./host-fs.mjs";
 
 const vendor = join(import.meta.dirname, "..", "vendor");

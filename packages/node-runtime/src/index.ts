@@ -4,27 +4,27 @@
  */
 import { createBindings, type BindingRegistry } from "./bindings.ts";
 import { createActivityTracker, type ActivityTracker } from "./activity.ts";
-import { LibBundle, type LibParts } from "./bundle.ts";
-import { BuiltinLoader, loadPrimordials, type RequireFn } from "./loader.ts";
-import { createProcess, type ProcessHost, type ProcessShim } from "./process.ts";
-import type { FsHost } from "./fs-host.ts";
-import type { AsyncFsHost } from "./fs-capd.ts";
-import { createNativeOverrides } from "./native-shims.ts";
+import { LibBundle, type LibParts } from "./loader/bundle.ts";
+import { BuiltinLoader, loadPrimordials, type RequireFn } from "./loader/cjs.ts";
+import { createProcess, type ProcessHost, type ProcessShim } from "./process/process.ts";
+import type { FsHost } from "./fs/host.ts";
+import type { AsyncFsHost } from "./fs/capd.ts";
+import { createNativeOverrides } from "./shims/native.ts";
 import { createAmbientStore, type AmbientStore } from "./als.ts";
-import { createCryptoShim } from "./crypto-shim.ts";
-import { createModuleShim } from "./module-shim.ts";
-import { createNodeAddonShim } from "./addon-shim.ts";
-import { createV8Shim } from "./v8-shim.ts";
-import { createZlibShim } from "./zlib-shim.ts";
-import { createTlsShim } from "./tls-shim.ts";
-import { createVmShim } from "./vm-shim.ts";
-import { createProcessShim } from "./process-shim.ts";
-import { installNodeWebGlobals } from "./web-globals.ts";
-import { installNodeFetchGlobals, hostFetchOf } from "./fetch-globals.ts";
+import { createCryptoShim } from "./shims/crypto.ts";
+import { createModuleShim } from "./shims/module.ts";
+import { createNodeAddonShim } from "./shims/addon.ts";
+import { createV8Shim } from "./shims/v8.ts";
+import { createZlibShim } from "./shims/zlib.ts";
+import { createTlsShim } from "./shims/tls.ts";
+import { createVmShim } from "./shims/vm.ts";
+import { createProcessShim } from "./shims/process.ts";
+import { installNodeWebGlobals } from "./shims/web-globals.ts";
+import { installNodeFetchGlobals, hostFetchOf } from "./shims/fetch-globals.ts";
 import { installHttpFetchFallback } from "./net/http-fetch.ts";
-import type { ProcessHost as ChildProcessHost } from "./process-capd.ts";
-import type { ModuleLoader } from "./module-loader.ts";
-import { toFileUrl } from "./module-loader.ts";
+import type { ProcessHost as ChildProcessHost } from "./process/capd.ts";
+import type { ModuleLoader } from "./loader/module-loader.ts";
+import { toFileUrl } from "./loader/module-loader.ts";
 
 /**
  * 随 Node 24.22.3 一起 vendored 的 amaro 版本（`process.versions.amaro` 的真实值）。
@@ -88,16 +88,16 @@ function installTimerPhases(loader: BuiltinLoader, bindings: BindingRegistry): v
   (globalThis as { __dshwebTimerPhases?: unknown }).__dshwebTimerPhases = diagnostics;
 }
 
-export { LibBundle, type LibIndex, type LibParts } from "./bundle.ts";
+export { LibBundle, type LibIndex, type LibParts } from "./loader/bundle.ts";
 export { createBindings, type BindingRegistry } from "./bindings.ts";
-export { BuiltinLoader, loadPrimordials, type RequireFn } from "./loader.ts";
+export { BuiltinLoader, loadPrimordials, type RequireFn } from "./loader/cjs.ts";
 export {
   lowerModule,
   TRANSFORM_VERSION,
   type TransformOptions,
   type TransformResult,
-} from "./transform.ts";
-export { stripHashBang } from "./ast.ts";
+} from "./loader/transform.ts";
+export { stripHashBang } from "./loader/ast.ts";
 export {
   ThreadHost,
   browserWorkerThreadEndpoint,
@@ -110,25 +110,25 @@ export {
   type ThreadHostStats,
   type ThreadSpawnInit,
   type ThreadSpawner,
-} from "./thread-host.ts";
+} from "./threads/host.ts";
 export {
   createNodeWorkerClass,
   type CreateWorkerClassOptions,
   type NodeWorker,
   type NodeWorkerOptions,
   type WorkerThreadSpawner,
-} from "./node-worker.ts";
+} from "./threads/node-worker.ts";
 export {
   installRuntimeExtensions,
   type RuntimeExtension,
   type RuntimeExtensionContext,
-} from "./runtime-extension.ts";
+} from "./runtime/extension.ts";
 export {
   createThreadService,
   type ThreadService,
   type ThreadServiceOptions,
   type ThreadServicePortPair,
-} from "./thread-service.ts";
+} from "./threads/service.ts";
 export {
   createRemoteThreadHost,
   createRemoteWorkerClass,
@@ -142,12 +142,12 @@ export {
   type RemoteThreadSpawnRequest,
   type RemoteWorker,
   type RemoteWorkerClassOptions,
-} from "./remote-threads.ts";
+} from "./threads/remote.ts";
 export {
   createWorkerThreadsModule,
   type WorkerThreadsModule,
   type WorkerThreadsRuntime,
-} from "./worker-threads.ts";
+} from "./threads/worker-threads.ts";
 export {
   bootstrapThreadRuntime,
   parseThreadBootPayload,
@@ -158,7 +158,7 @@ export {
   type ThreadBootstrapOptions,
   type ThreadBytes,
   type ParsedThreadBootPayload,
-} from "./thread-bootstrap.ts";
+} from "./threads/bootstrap.ts";
 export {
   createThreadRuntime,
   browserThreadSelfEndpoint,
@@ -171,7 +171,7 @@ export {
   type ThreadRuntime,
   type ThreadScriptMain,
   type ThreadSelfEndpoint,
-} from "./thread-runtime.ts";
+} from "./threads/runtime.ts";
 export {
   ThreadExitSignal,
   createThreadProcess,
@@ -179,7 +179,7 @@ export {
   type ThreadProcess,
   type ThreadProcessOptions,
   type ThreadProcessSource,
-} from "./thread-environment.ts";
+} from "./threads/environment.ts";
 export {
   browserMessagePortEndpoint,
   type BrowserMessagePortLike,
@@ -191,7 +191,7 @@ export {
   type MessagePortTransfer,
   type NodeMessageChannel,
   type NodeMessagePort,
-} from "./node-message-port.ts";
+} from "./threads/message-port.ts";
 export {
   THREAD_PROTOCOL_VERSION,
   decodeThreadFrame,
@@ -205,7 +205,7 @@ export {
   type ThreadEnvironment,
   type ThreadFrame,
   type ThreadStdioFrame,
-} from "./thread-message-codec.ts";
+} from "./threads/message-codec.ts";
 export { createAmbientStore, createFrameSlot, type AmbientStore, type FrameAccess } from "./als.ts";
 export {
   ModuleLoader,
@@ -213,9 +213,9 @@ export {
   resolvePackageExports,
   toFileUrl,
   fromFileUrl,
-} from "./module-loader.ts";
+} from "./loader/module-loader.ts";
 
-export type { ModuleLoaderOptions, ModuleLoaderStats, PathModule } from "./module-loader.ts";
+export type { ModuleLoaderOptions, ModuleLoaderStats, PathModule } from "./loader/module-loader.ts";
 export type {
   ModuleHooks,
   ModuleHooksRegistration,
@@ -227,9 +227,9 @@ export type {
   ModuleResolveResult,
   NextLoad,
   NextResolve,
-} from "./module-loader.ts";
-export { createProcess, type ProcessHost, type ProcessShim } from "./process.ts";
-export { createFsBinding, FSReqCallback, K_USE_PROMISES } from "./fs-binding.ts";
+} from "./loader/module-loader.ts";
+export { createProcess, type ProcessHost, type ProcessShim } from "./process/process.ts";
+export { createFsBinding, FSReqCallback, K_USE_PROMISES } from "./fs/binding.ts";
 export {
   asyncFsStatsSnapshot,
   benchFsLane,
@@ -247,13 +247,13 @@ export {
   type FsLaneBenchFsModule,
   type FsLaneBenchOptions,
   type FsLaneBenchResult,
-} from "./fs-capd.ts";
+} from "./fs/capd.ts";
 export {
   createProcFsHost,
   type ProcFsHost,
   type ProcFsOptions,
   type ProcFsStats,
-} from "./proc-fs.ts";
+} from "./fs/procfs.ts";
 export {
   createNodePtyBackend,
   createNodePtyShim,
@@ -271,7 +271,7 @@ export {
   type NodePtyShimOptions,
   type NodePtySpawnOptions,
   type NodePtyTerminal,
-} from "./pty-shim.ts";
+} from "./shims/pty.ts";
 
 export {
   encodeDshIndex,
@@ -284,16 +284,16 @@ export {
   type DshIndexRecord,
   type DshModuleHint,
   type DshPackageGraph,
-} from "./dsh-index.ts";
-export { createIndexFsHost, fsError } from "./fs-index.ts";
-export { createOverlayFsHost, type FsAlias } from "./fs-overlay.ts";
+} from "./fs/dsh-index.ts";
+export { createIndexFsHost, fsError } from "./fs/index-host.ts";
+export { createOverlayFsHost, type FsAlias } from "./fs/overlay-host.ts";
 export {
   isUnderMount,
   mountAncestors,
   normalizeAbsolute,
   relativeToMount,
   createCwdFsHost,
-} from "./fs-paths.ts";
+} from "./fs/paths.ts";
 
 export {
   assembleRuntime,
@@ -303,22 +303,19 @@ export {
   type AssembledRuntime,
   type AssembleRuntimeOptions,
   type RuntimeSmoke,
-} from "./assemble.ts";
+} from "./runtime/assemble.ts";
 export {
   createRuntimeHost,
   decodeRuntimeFrame,
   encodeRuntimeFrame,
   RuntimeFrameError,
   RUNTIME_HOST_VERSION,
-  startRuntimeChild,
   type EncodedRuntimeFrame,
   type ChildSpawnOptions,
   type RuntimeBootFailFrame,
   type RuntimeBootFrame,
   type RuntimeChild,
   type RuntimeChildFrame,
-  type RuntimeChildOptions,
-  type RuntimeChildScope,
   type RuntimeChannelFactory,
   type RuntimeCreditFrame,
   type RuntimeExit,
@@ -344,7 +341,12 @@ export {
   type RuntimeStdinFrame,
   type RuntimeStdoutFrame,
   type RuntimeTerminateFrame,
-} from "./runtime-host.ts";
+} from "./runtime/host.ts";
+export {
+  startRuntimeChild,
+  type RuntimeChildOptions,
+  type RuntimeChildScope,
+} from "./runtime/child.ts";
 // 通用启动原语（无具体应用逻辑）：进程输出适配、启动 URL 捕获、cookie jar。
 // 浏览器壳的 launcher 与探针共用；不属于"某个应用"的实现。
 export {
@@ -365,15 +367,19 @@ export {
   type ServerUrl,
   type ServerUrlCapture,
   type ServerUrlCaptureOptions,
-} from "./app-launcher.ts";
-export { createNodeWebGlobals, installNodeWebGlobals, type NodeWebGlobals } from "./web-globals.ts";
+} from "./process/launcher.ts";
+export {
+  createNodeWebGlobals,
+  installNodeWebGlobals,
+  type NodeWebGlobals,
+} from "./shims/web-globals.ts";
 export {
   encodeWebSocketFrame,
   parseWebSocketFrames,
   WS_OPCODE,
   type WebSocketFrame,
-} from "./ws-codec.ts";
-export type { FsHost, FsStats, FsDirent } from "./fs-host.ts";
+} from "./codec/ws.ts";
+export type { FsHost, FsStats, FsDirent } from "./fs/host.ts";
 
 export interface NodeRuntimeOptions {
   readonly parts: LibParts;

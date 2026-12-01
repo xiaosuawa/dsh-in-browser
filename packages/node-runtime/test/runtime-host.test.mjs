@@ -15,7 +15,7 @@ import {
   encodeRuntimeFrame,
   startRuntimeChild,
 } from "../src/index.ts";
-import { encodeDshIndex } from "../src/dsh-index.ts";
+import { encodeDshIndex } from "../src/fs/dsh-index.ts";
 import { createHostTransport } from "./host-fs.mjs";
 
 const vendor = join(import.meta.dirname, "..", "vendor");

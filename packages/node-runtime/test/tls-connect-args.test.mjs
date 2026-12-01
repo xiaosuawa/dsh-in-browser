@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeConnectArgs } from "../src/tls-shim.ts";
+import { normalizeConnectArgs } from "../src/shims/tls.ts";
 
 test("tls.connect(options)：原样保留，servername 回退到 host", () => {
   const { options, callback } = normalizeConnectArgs([{ host: "example.com", port: 443 }]);

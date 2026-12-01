@@ -3,13 +3,13 @@
  * 只有"transport 根本不可用"时才回退宿主 fetch，并按 host 记住。
  *
  * 这里用假的 undici/browser fetch + 真 router，避免依赖浏览器全局（宿主 Node 的
- * `undici.globalDispatcher` 符号会污染真实 undici 的路由，见 fetch-globals.ts 注释）。
+ * `undici.globalDispatcher` 符号会污染真实 undici 的路由，见 shims/fetch-globals.ts 注释）。
  */
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import test from "node:test";
 
-import { installNodeFetchGlobals } from "../src/fetch-globals.ts";
+import { installNodeFetchGlobals } from "../src/shims/fetch-globals.ts";
 import {
   createNetworkRouter,
   installNetworkRouter,

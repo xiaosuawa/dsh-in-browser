@@ -1,5 +1,5 @@
 /**
- * `node-pty` 替身（pty-shim.ts / native-shims.ts 的 registerPtyShim）。
+ * `node-pty` 替身（shims/pty.ts / shims/native.ts 的 registerPtyShim）。
  * 第一次 require 与重试必须得到同一句可读的 `NodePtyUnavailableError`，不能留下半成品模块
  * 让重试报 `terminalCtor is not a constructor`。
  * 假 node-pty 照真实包（node-pty 1.2.0-beta.15）的加载顺序写：先赋 `exports.spawn`，再
@@ -10,10 +10,10 @@ import * as hostFs from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import test, { after } from "node:test";
-import { createCapdFsHost } from "../src/fs-capd.ts";
-import { ModuleLoader } from "../src/module-loader.ts";
-import { NodePtyUnavailableError, createNodePtyShim } from "../src/pty-shim.ts";
-import { registerPtyShim } from "../src/native-shims.ts";
+import { createCapdFsHost } from "../src/fs/capd.ts";
+import { ModuleLoader } from "../src/loader/module-loader.ts";
+import { NodePtyUnavailableError, createNodePtyShim } from "../src/shims/pty.ts";
+import { registerPtyShim } from "../src/shims/native.ts";
 import { createHostTransport } from "./host-fs.mjs";
 
 const fsHost = createCapdFsHost(createHostTransport());

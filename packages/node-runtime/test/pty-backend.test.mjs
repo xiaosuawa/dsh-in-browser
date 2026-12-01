@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createNodePtyBackend, NodePtyUnavailableError } from "../src/pty-shim.ts";
+import { createNodePtyBackend, NodePtyUnavailableError } from "../src/shims/pty.ts";
 
 /** 记录后端发出的帧；`open` 由用例替换（模拟同步回执）。 */
 function makeChannel(overrides = {}) {

@@ -6,7 +6,7 @@
  * `path-resolve.ts`。
  */
 
-import type { FsDirent, FsHost, FsStats } from "../fs-host.ts";
+import type { FsDirent, FsHost, FsStats } from "./host.ts";
 import { attachFdTable, FdTable, fdTableOf, type FdEntry } from "./fd-table.ts";
 import {
   createPathResolver,

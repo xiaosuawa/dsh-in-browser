@@ -12,8 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MessageChannel, parentPort, workerData } from "node:worker_threads";
 
-import { bootstrapThreadRuntime } from "../../src/thread-bootstrap.ts";
-import { createNodeMessagePort, nodeMessagePortEndpoint } from "../../src/node-message-port.ts";
+import { bootstrapThreadRuntime } from "../../src/threads/bootstrap.ts";
+import { createNodeMessagePort, nodeMessagePortEndpoint } from "../../src/threads/message-port.ts";
 import { createHostTransport } from "./host-transport.ts";
 
 const vendor = join(import.meta.dirname, "..", "..", "vendor");

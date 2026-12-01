@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createAsyncCapdFsHost, createCapdFsHost } from "../src/fs-capd.ts";
+import { createAsyncCapdFsHost, createCapdFsHost } from "../src/fs/capd.ts";
 import { FdTable } from "../src/fs/fd-table.ts";
 import { createHostTransport } from "./lib/host-transport.ts";
 

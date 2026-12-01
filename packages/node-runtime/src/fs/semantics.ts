@@ -7,7 +7,7 @@
  * 依赖方向是 transports → semantics（sync/async transport 都 import 本模块，反之不成立）。
  */
 
-import { DIRENT_DIR, DIRENT_FILE, DIRENT_LINK, type FsDirent, type FsStats } from "../fs-host.ts";
+import { DIRENT_DIR, DIRENT_FILE, DIRENT_LINK, type FsDirent, type FsStats } from "./host.ts";
 import { errnoFromCode, READV_ERRORS } from "../errno.ts";
 
 /** 批量原语的 JSON 体编解码（与异步 lane 共用一份）。 */

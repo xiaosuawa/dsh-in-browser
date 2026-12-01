@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { createHttpParserBinding } from "../src/http-parser.ts";
+import { createHttpParserBinding } from "../src/codec/http-parser.ts";
 import { CASES, runAll } from "./http-parser-trace-cases.mjs";
 
 const fixturePath = join(import.meta.dirname, "fixtures", "http-parser-node24-traces.json");

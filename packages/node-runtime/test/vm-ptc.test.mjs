@@ -1,6 +1,6 @@
 /**
  * 直接用 DSH 官方 `@deepseek-ai/dsh-ptc-runtime-node` 的求值器代码跑三种 PTC 模式，
- * 只把其中的 `node:vm` 换成我们的 shim（`src/vm-shim.ts`）。
+ * 只把其中的 `node:vm` 换成我们的 shim（`src/shims/vm.ts`）。
  * 做法：读 `lib/persistent-process.js`，把 `from "node:vm"` 重定向到包住 vm-shim 的 wrapper、
  * 删掉末尾启动子进程的调用，再用 data: URL 作为 ESM 导入。树没安装或 PTC 版本变了时整组 skip。
  */
@@ -23,7 +23,7 @@ const PTC_BUNDLE = join(
   "lib",
   "persistent-process.js",
 );
-const SHIM_URL = new URL("../src/vm-shim.ts", import.meta.url).href;
+const SHIM_URL = new URL("../src/shims/vm.ts", import.meta.url).href;
 const skip = existsSync(PTC_BUNDLE)
   ? false
   : "DSH 输入树（packages/image/dsh）未安装，跳过真实 PTC 求值器测试";

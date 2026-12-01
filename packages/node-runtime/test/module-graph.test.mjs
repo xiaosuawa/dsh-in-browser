@@ -6,12 +6,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { encodeDshIndex, parseDshIndex } from "../src/dsh-index.ts";
-import { createIndexFsHost } from "../src/fs-index.ts";
-import { createOverlayFsHost } from "../src/fs-overlay.ts";
+import { encodeDshIndex, parseDshIndex } from "../src/fs/dsh-index.ts";
+import { createIndexFsHost } from "../src/fs/index-host.ts";
+import { createOverlayFsHost } from "../src/fs/overlay-host.ts";
 import { createIndexContent } from "./lib/index-content.mjs";
 import { createNodeRuntime } from "../src/index.ts";
-import { ModuleLoader } from "../src/module-loader.ts";
+import { ModuleLoader } from "../src/loader/module-loader.ts";
 
 const vendor = join(import.meta.dirname, "..", "vendor");
 const index = JSON.parse(readFileSync(join(vendor, "index.json"), "utf8"));

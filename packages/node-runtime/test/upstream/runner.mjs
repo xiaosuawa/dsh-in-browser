@@ -44,7 +44,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { assembleRuntime } from "../../src/index.ts";
-import { normalizeAbsolute } from "../../src/fs-tree.ts";
+import { normalizeAbsolute } from "../../src/fs/paths.ts";
 import { createHostTransport } from "../host-fs.mjs";
 import { createNodeTestShim } from "./node-test-shim.mjs";
 

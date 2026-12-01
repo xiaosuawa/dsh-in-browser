@@ -8,9 +8,10 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import test from "node:test";
 
-import { createRuntimeHost, createStdioFsHost, startRuntimeChild } from "../src/runtime-host.ts";
-import { createCapdFsHost } from "../src/fs-capd.ts";
-import { encodeDshIndex } from "../src/dsh-index.ts";
+import { createRuntimeHost, createStdioFsHost } from "../src/runtime/host.ts";
+import { startRuntimeChild } from "../src/runtime/child.ts";
+import { createCapdFsHost } from "../src/fs/capd.ts";
+import { encodeDshIndex } from "../src/fs/dsh-index.ts";
 
 const vendor = join(import.meta.dirname, "..", "vendor");
 const index = JSON.parse(readFileSync(join(vendor, "index.json"), "utf8"));

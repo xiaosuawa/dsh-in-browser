@@ -13,7 +13,7 @@ node tmp-net-probe.mjs                                # 真 wisp + 真 TLS：exa
 
 ## 为什么是手写 ABI
 
-wasm 里没有系统调用：随机数、时间、socket 都必须由宿主（`src/tls-shim.ts`）驱动。这里只
+wasm 里没有系统调用：随机数、时间、socket 都必须由宿主（`src/shims/tls.ts`）驱动。这里只
 暴露一组扁平的 `probe_*` 函数（一个 `Instance` 服务一条连接），JS 侧用 `probe_alloc` 准备
 缓冲、循环 `probe_flush`/`probe_read` 收发字节。契约见 `src/lib.rs` 的文件头注释与
 `WasmExports` 类型。

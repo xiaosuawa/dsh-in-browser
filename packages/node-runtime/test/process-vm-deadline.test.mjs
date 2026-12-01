@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createVmProcessHost } from "../src/process-vm.ts";
+import { createVmProcessHost } from "../src/process/vm.ts";
 
 const b64 = (text) => Buffer.from(text).toString("base64");
 

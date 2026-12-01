@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parentPort } from "node:worker_threads";
 
-import { assembleThreadRuntime } from "../../src/assemble.ts";
+import { assembleThreadRuntime } from "../../src/runtime/assemble.ts";
 import { createHostTransport } from "./host-transport.ts";
 
 const vendor = join(import.meta.dirname, "..", "..", "vendor");

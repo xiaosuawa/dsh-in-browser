@@ -8,7 +8,7 @@ import * as hostFs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { createCapdFsHost } from "../src/fs-capd.ts";
+import { createCapdFsHost } from "../src/fs/capd.ts";
 import { createNodeRuntime } from "../src/index.ts";
 import { createHostTransport } from "./host-fs.mjs";
 

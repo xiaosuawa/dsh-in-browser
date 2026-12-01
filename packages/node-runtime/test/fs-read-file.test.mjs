@@ -7,8 +7,8 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFsBinding } from "../src/fs-binding.ts";
-import { readFileBytes } from "../src/fs-host.ts";
+import { createFsBinding } from "../src/fs/binding.ts";
+import { readFileBytes } from "../src/fs/host.ts";
 
 const encoder = new TextEncoder();
 

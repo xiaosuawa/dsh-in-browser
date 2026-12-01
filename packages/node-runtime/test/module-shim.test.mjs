@@ -10,9 +10,9 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test, { after } from "node:test";
-import { createCapdFsHost } from "../src/fs-capd.ts";
+import { createCapdFsHost } from "../src/fs/capd.ts";
 import { createNodeRuntime } from "../src/index.ts";
-import { ModuleLoader } from "../src/module-loader.ts";
+import { ModuleLoader } from "../src/loader/module-loader.ts";
 import { CASES } from "./strip-typescript-cases.mjs";
 import { createHostTransport } from "./host-fs.mjs";
 

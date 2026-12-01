@@ -8,13 +8,13 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { Worker as NodeWorkerThread } from "node:worker_threads";
 
-import { ThreadHost } from "../src/thread-host.ts";
-import { createNodeWorkerClass } from "../src/node-worker.ts";
+import { ThreadHost } from "../src/threads/host.ts";
+import { createNodeWorkerClass } from "../src/threads/node-worker.ts";
 import {
   createNodeMessageChannel,
   createNodeMessagePort,
   nodeMessagePortEndpoint,
-} from "../src/node-message-port.ts";
+} from "../src/threads/message-port.ts";
 
 const transfer = {
   wrap: (native) => createNodeMessagePort(nodeMessagePortEndpoint(native), transfer),

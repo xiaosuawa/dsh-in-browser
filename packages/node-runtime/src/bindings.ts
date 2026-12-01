@@ -3,11 +3,11 @@
  * （fs/net/process）接 capd 或注入的 host。宁可明确抛错，也不返回"看起来能用"的空对象，
  * 否则故障会在很远的地方才暴露。
  */
-import { createFsBinding, createFsDirBinding } from "./fs-binding.ts";
-import type { AsyncFsHost } from "./fs-capd.ts";
-import type { FsHost } from "./fs-host.ts";
+import { createFsBinding, createFsDirBinding } from "./fs/binding.ts";
+import type { AsyncFsHost } from "./fs/capd.ts";
+import type { FsHost } from "./fs/host.ts";
 import { NODE_CLI_OPTIONS } from "./cli-options.generated.ts";
-import { createHttpParserBinding } from "./http-parser.ts";
+import { createHttpParserBinding } from "./codec/http-parser.ts";
 import { createCaresGetAddrInfo } from "./net/cares-wrap.ts";
 import { EAI, POSIX_ERRNO, UV, uvErrorMap, uvErrname } from "./errno.ts";
 import {
@@ -2585,7 +2585,7 @@ export function createBindings(host: BindingHost): BindingRegistry {
       getgroups: () => [0],
       safeGetenv: () => undefined,
     }),
-    // HTTP/1 解析器：JS 假面 + 树内 undici 自带的 llhttp wasm（见 http-parser.ts 文件头）。
+    // HTTP/1 解析器：JS 假面 + 树内 undici 自带的 llhttp wasm（见 codec/http-parser.ts 文件头）。
     // `_http_common`（`node:http`/`node:https`/`node:http2` 的加载链）在模块求值期就要它。
     http_parser: () => createHttpParserBinding(),
     // `internal/wasm_web_api`：Node 用它把 `WebAssembly.compileStreaming(Response)` 接到 C++。

@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 
-import { parseThreadBootPayload } from "../src/thread-bootstrap.ts";
-import { neutralizeWorkerGlobals } from "../src/thread-runtime.ts";
+import { parseThreadBootPayload } from "../src/threads/bootstrap.ts";
+import { neutralizeWorkerGlobals } from "../src/threads/runtime.ts";
 
 const FIXTURE = new URL("./lib/thread-bootstrap-fixture.mjs", import.meta.url);
 

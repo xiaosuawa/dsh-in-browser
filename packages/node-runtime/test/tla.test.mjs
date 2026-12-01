@@ -11,13 +11,13 @@ import { tmpdir } from "node:os";
 import test, { after } from "node:test";
 import { gzipSync } from "node:zlib";
 import { createAmbientStore, createFrameSlot } from "../src/als.ts";
-import { createCapdFsHost } from "../src/fs-capd.ts";
-import { encodeDshIndex, parseDshIndex } from "../src/dsh-index.ts";
-import { createIndexFsHost } from "../src/fs-index.ts";
+import { createCapdFsHost } from "../src/fs/capd.ts";
+import { encodeDshIndex, parseDshIndex } from "../src/fs/dsh-index.ts";
+import { createIndexFsHost } from "../src/fs/index-host.ts";
 import { createIndexContent } from "./lib/index-content.mjs";
-import { TRANSFORM_VERSION } from "../src/transform.ts";
+import { TRANSFORM_VERSION } from "../src/loader/transform.ts";
 import { createNodeRuntime } from "../src/index.ts";
-import { ModuleLoader, toFileUrl } from "../src/module-loader.ts";
+import { ModuleLoader, toFileUrl } from "../src/loader/module-loader.ts";
 import { createHostTransport } from "./host-fs.mjs";
 
 const vendor = join(import.meta.dirname, "..", "vendor");

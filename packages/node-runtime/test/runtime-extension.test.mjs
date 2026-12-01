@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { installRuntimeExtensions } from "../src/runtime-extension.ts";
+import { installRuntimeExtensions } from "../src/runtime/extension.ts";
 
 const createContext = () => {
   const registered = [];

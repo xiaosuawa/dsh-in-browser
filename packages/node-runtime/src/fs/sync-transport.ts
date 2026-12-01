@@ -8,7 +8,7 @@
  * 组合层的 `createCwdFsHost`/`mapFsPaths`/`createOverlayFsHost` 在进入本宿主之前完成）。
  */
 
-import type { FsHost } from "../fs-host.ts";
+import type { FsHost } from "./host.ts";
 import { attachFdTable, FdTable, type FdEntry } from "./fd-table.ts";
 import {
   PATH_KEY_LIMIT,

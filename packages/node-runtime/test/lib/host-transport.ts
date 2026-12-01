@@ -3,7 +3,7 @@
  * `node:fs`，所以**不要在浏览器里引用它**（它 import 了 `node:fs`）。
  */
 import * as hostFs from "node:fs";
-import type { CapabilitySyncTransport } from "../../src/fs-capd.ts";
+import type { CapabilitySyncTransport } from "../../src/fs/capd.ts";
 import { READV_ERRORS } from "../../src/errno.ts";
 
 export const empty = new Uint8Array(0);

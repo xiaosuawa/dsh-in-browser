@@ -1,5 +1,5 @@
 /**
- * zstd 支持：`src/zstd-codec.ts`（帧编解码 + XXH64）与 `src/zlib-shim.ts` 的 `node:zlib` 接线。
+ * zstd 支持：`src/codec/zstd.ts`（帧编解码 + XXH64）与 `src/shims/zlib.ts` 的 `node:zlib` 接线。
  * 覆盖 DSH 会话持久化会用到的形态：`zstdCompress(..., { params: { [ZSTD_c_checksumFlag]: 1 } })`、
  * `zstdDecompressSync(单帧)`、`zstdDecompress(残缺帧, { finishFlush: ZSTD_e_flush })`、多帧拼接；
  * 宿主 Node 原生 zstd 可用时再做互操作校验，不可用时这两条 skip。
@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test from "node:test";
 import * as hostZlib from "node:zlib";
 import { createNodeRuntime } from "../src/index.ts";
-import { decodeZstdFrame, encodeZstdFrame, xxh64, xxh64Low32 } from "../src/zstd-codec.ts";
+import { decodeZstdFrame, encodeZstdFrame, xxh64, xxh64Low32 } from "../src/codec/zstd.ts";
 
 const vendor = join(import.meta.dirname, "..", "vendor");
 const index = JSON.parse(readFileSync(join(vendor, "index.json"), "utf8"));

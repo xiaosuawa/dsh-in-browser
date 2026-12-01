@@ -4,12 +4,12 @@
  *
  * 为什么单独一份：同步 lane 与异步 lane 必须用**同一套规则**，否则 `fs.promises` 读
  * `/opt/dsh` 或 profile 的 `node_modules/<scope>` 别名时会绕回 capd，比同步路径还慢。
- * 树别名/挂载链祖先的实现仍在 `../fs-local-route.ts`（生产装配把它作为 `local` 注入），
+ * 树别名/挂载链祖先的实现仍在 `local-route.ts`（生产装配把它作为 `local` 注入），
  * 本模块只负责流水线本身；cwd 与 guest pid 都可能变，所以按函数注入。
  */
 
-import type { FsHost } from "../fs-host.ts";
-import { normalizeAbsolute } from "../fs-paths.ts";
+import type { FsHost } from "./host.ts";
+import { normalizeAbsolute } from "./paths.ts";
 
 /** 命中本地只读树时异步宿主实际调用的宿主与路径（别名已经映射到树内）。 */
 export interface AsyncFsLocalRoute {

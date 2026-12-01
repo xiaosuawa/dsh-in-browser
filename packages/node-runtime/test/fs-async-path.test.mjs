@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAsyncCapdFsHost } from "../src/fs-capd.ts";
+import { createAsyncCapdFsHost } from "../src/fs/capd.ts";
 import { FdTable } from "../src/fs/fd-table.ts";
 
 const stats = (patch = {}) => ({

@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createNodeWebGlobals, installNodeWebGlobals } from "../src/web-globals.ts";
+import { createNodeWebGlobals, installNodeWebGlobals } from "../src/shims/web-globals.ts";
 
 const live = globalThis;
 
