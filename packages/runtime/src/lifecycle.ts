@@ -65,7 +65,7 @@ export async function resetPersistentData(): Promise<string[]> {
       .map((database) => database.name)
       .filter(
         (name): name is string =>
-          name !== undefined && (name === "dshweb-data" || name.startsWith("kwdisk:")),
+          name !== undefined && (name.startsWith("dshweb-") || name.startsWith("kwdisk:")),
       );
   } catch {
     // 浏览器不支持 databases() 时退化为只删标记库。

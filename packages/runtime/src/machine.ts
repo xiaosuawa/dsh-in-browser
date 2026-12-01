@@ -2,7 +2,15 @@
  * 页面侧的机器：启动 VM worker、上报进度、暴露 capability 端口与预览数据面。
  * unkernel 细节（kernel、vsock、数据盘）不出这个包。
  */
-import type { MainToWorker, PreviewFetchRequest, VmMetrics, WorkerToMain } from "./protocol.ts";
+import type {
+  MainToWorker,
+  NetworkConfig,
+  PreviewFetchRequest,
+  TailscaleEvent,
+  TailscaleSnapshot,
+  VmMetrics,
+  WorkerToMain,
+} from "./protocol.ts";
 import type { MachineState } from "./session.ts";
 
 /** 启动进度：`phase` 是运行时启动阶段名（直接显示给用户），`detail` 是可选细节。 */
@@ -18,6 +26,9 @@ export interface StartProgress {
  * 自旋并与延迟敏感的 VM Worker / DSH Worker 抢调度。需要更多时由调用方显式传 `cpus`。
  */
 export const DEFAULT_CPUS = 2;
+
+/** Tailscale 控制请求（status / set-exit-node / forget）的等待上限。 */
+const TAILSCALE_TIMEOUT_MS = 15_000;
 
 /** 建议的 CPU 数：宿主线程数的一半，最多 {@link DEFAULT_CPUS}，至少 1。 */
 export function suggestedCpus(hardwareConcurrency = navigator.hardwareConcurrency): number {
@@ -43,10 +54,7 @@ export interface MachineOptions {
   /** 数据盘大小（MiB）。 */
   readonly dataDiskSizeMiB?: number;
   /** 网络配置；缺省关闭。 */
-  readonly network?: {
-    readonly mode: "off" | "wisp";
-    readonly servers?: readonly string[];
-  };
+  readonly network?: NetworkConfig;
   /** 诊断日志（VM 内部在做什么）；默认关闭，调试代码可直接订阅。 */
   readonly onLog?: (message: string) => void;
   /** 进度回调。 */
@@ -66,6 +74,13 @@ export interface MachineOptions {
    * VM 侧 2 s 超时，命令以真实错误结束。DSH 没起来时也要回失败原因。
    */
   readonly onGuestOpenPath?: (request: GuestOpenPathRequest) => void;
+  /**
+   * Tailscale 的异步事件：交互登录 URL，或状态变化。
+   *
+   * 只在这里出现 —— `"state"`（节点的三把私钥）由 VM Worker 直接写 IndexedDB，
+   * 既不到页面也不进日志。
+   */
+  readonly onTailscaleEvent?: (event: TailscaleEvent) => void;
 }
 
 /** 能力进程退出的可展示现场。 */
@@ -297,6 +312,54 @@ export class WorkerMachine {
   }
 
   /**
+   * Tailscale 节点：读状态、换出口节点、忘掉本机身份。
+   *
+   * 节点跑在 VM Worker 那侧（unkernel 的 `worker: true` 也把它留在那里），三件事都只能
+   * 经一条 `tailscale` 消息问它。`forget` 只删本机身份（下次启动按新节点重新注册），
+   * 旧节点仍留在 tailnet 里，要在管理台自己删。
+   */
+  async tailscaleStatus(): Promise<TailscaleSnapshot | null> {
+    return await this.tailscaleRequest("status");
+  }
+
+  /** 换出口节点（设备名或 100.x 地址）；`null` = 不用出口节点。 */
+  async tailscaleSetExitNode(exitNode: string | null): Promise<TailscaleSnapshot | null> {
+    return await this.tailscaleRequest("set-exit-node", exitNode);
+  }
+
+  /** 删掉保存在本机的节点身份（登录信息、私钥）。 */
+  async tailscaleForget(): Promise<TailscaleSnapshot | null> {
+    return await this.tailscaleRequest("forget");
+  }
+
+  private tailscaleRequest(
+    op: "status" | "set-exit-node" | "forget",
+    exitNode?: string | null,
+  ): Promise<TailscaleSnapshot | null> {
+    const id = this.nextId++;
+    const result = deferred<TailscaleSnapshot | null>();
+    this.tailscaleRequests.set(id, result);
+    const message: MainToWorker = {
+      type: "tailscale",
+      id,
+      op,
+      ...(exitNode === undefined ? {} : { exitNode }),
+    };
+    this.worker.postMessage(message);
+    // control/DERP 不响应时不能把设置页挂住：超时按真实错误 reject。
+    const timer = setTimeout(() => {
+      if (this.tailscaleRequests.delete(id)) {
+        result.reject(
+          new Error(`tailscale ${op} timed out after ${TAILSCALE_TIMEOUT_MS / 1000} s`),
+        );
+      }
+    }, TAILSCALE_TIMEOUT_MS);
+    return result.promise.finally(() => {
+      clearTimeout(timer);
+    });
+  }
+
+  /**
    * 在 guest 里起 DSH（`/run/kw/bin/dsh` host command）。
    *
    * VM 用 guest 身份 spawn 真进程，DSH Worker supervisor 收到 start 帧后才 spawn
@@ -383,12 +446,20 @@ export class WorkerMachine {
   >();
   private readonly probes = new Map<number, (value: { ok: boolean; detail: string }) => void>();
   private readonly metricsRequests = new Map<number, ReturnType<typeof deferred<VmMetrics>>>();
+  private readonly tailscaleRequests = new Map<
+    number,
+    ReturnType<typeof deferred<TailscaleSnapshot | null>>
+  >();
 
   /** 关掉机器（释放内存）。 */
   stop(): void {
     const message: MainToWorker = { type: "stop" };
     this.worker.postMessage(message);
     this.rejectMetrics(new Error("machine stopped"));
+    for (const pending of this.tailscaleRequests.values()) {
+      pending.reject(new Error("machine stopped"));
+    }
+    this.tailscaleRequests.clear();
     this.state = "cold";
     this.started = null;
     this.capabilityPort = undefined;
@@ -446,6 +517,20 @@ export class WorkerMachine {
         resolve?.({ ok: message.ok, detail: message.detail });
         return;
       }
+      case "tailscale-result": {
+        const pending = this.tailscaleRequests.get(message.id);
+        this.tailscaleRequests.delete(message.id);
+        if (pending === undefined) return;
+        if (!message.ok) {
+          pending.reject(new Error(message.message ?? "tailscale request failed"));
+        } else {
+          pending.resolve(message.snapshot ?? null);
+        }
+        return;
+      }
+      case "tailscale-event":
+        this.options.onTailscaleEvent?.(message.event);
+        return;
       case "dsh-spawn-result":
         this.options.onDshSpawnResult?.(message);
         return;

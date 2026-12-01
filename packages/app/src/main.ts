@@ -18,6 +18,8 @@ import {
   type GuestOpenPathRequest,
   type PreviewFetchFrame,
   type StartProgress,
+  type TailscaleEvent,
+  type TailscaleSnapshot,
 } from "@dshweb/runtime";
 import { createPageCapability, type PageCapability } from "@dshweb/runtime/capability/page-client";
 import {
@@ -148,6 +150,29 @@ interface PageNetworkConfig {
    * 只对 HTTP:80 生效；与 wisp 并存时路由优先。空表 = 不启用。
    */
   routes: Record<string, string>;
+  /** 加入 tailnet（unkernel `NetSpec.tailscale`）；关掉时其余键保留但不生效。 */
+  tailscale: PageTailscaleConfig;
+}
+
+/**
+ * Tailscale 配置（全是启动参数）。
+ *
+ * `authKey` 是**凭据**：它存在 localStorage，和别的启动参数一起被读取；登录成功后节点身份
+ * （三把私钥）由 VM Worker 单独写 IndexedDB，不回页面。没有 authKey 时走交互登录，
+ * control 给的 URL 经 `status.network.tailscale.authURL` 暴露。
+ */
+interface PageTailscaleConfig {
+  enabled: boolean;
+  /** pre-auth key（`tskey-auth-…`）；留空 = 交互登录。 */
+  authKey: string;
+  /** 节点名（tailnet 里显示成 `<hostname>.<tailnet>.ts.net`）；空 = 由 unkernel 决定。 */
+  hostname: string;
+  /** 出口节点（设备名或 100.x 地址）；空 = 不用。 */
+  exitNode: string;
+  /** 同时接受 peer 通告的子网路由（tailscaled 的 `--accept-routes`）。 */
+  acceptRoutes: boolean;
+  /** headscale 的 control 地址；空 = Tailscale 官方 control。 */
+  controlURL: string;
 }
 
 interface PageConfig {
@@ -177,7 +202,29 @@ function defaultPageConfig(): PageConfig {
     dataDiskSizeMiB: DEFAULT_DATA_DISK_MIB,
     cpus: suggestedCpus(),
     memoryMiB: DEFAULT_MEMORY_MIB,
-    network: { mode: "off", servers: [], routes: {} },
+    network: { mode: "off", servers: [], routes: {}, tailscale: defaultTailscaleConfig() },
+  };
+}
+
+function defaultTailscaleConfig(): PageTailscaleConfig {
+  return {
+    enabled: false,
+    authKey: "",
+    hostname: "",
+    exitNode: "",
+    acceptRoutes: false,
+    controlURL: "",
+  };
+}
+
+function cloneTailscaleConfig(config: PageTailscaleConfig): PageTailscaleConfig {
+  return {
+    enabled: config.enabled,
+    authKey: config.authKey,
+    hostname: config.hostname,
+    exitNode: config.exitNode,
+    acceptRoutes: config.acceptRoutes,
+    controlURL: config.controlURL,
   };
 }
 
@@ -190,6 +237,7 @@ function clonePageConfig(config: PageConfig): PageConfig {
       mode: config.network.mode,
       servers: [...config.network.servers],
       routes: { ...config.network.routes },
+      tailscale: cloneTailscaleConfig(config.network.tailscale),
     },
   };
 }
@@ -300,7 +348,7 @@ function mergePageConfig(
     } else {
       const networkInput = network as Record<string, unknown>;
       for (const key of Object.keys(networkInput)) {
-        if (key !== "mode" && key !== "servers" && key !== "routes") {
+        if (key !== "mode" && key !== "servers" && key !== "routes" && key !== "tailscale") {
           warnings.push(`未知网络配置项 network.${key}，已忽略`);
         }
       }
@@ -355,14 +403,87 @@ function mergePageConfig(
           config.network.routes = parsed;
         }
       }
+      if (networkInput.tailscale !== undefined) {
+        mergeTailscaleConfig(config.network.tailscale, networkInput.tailscale, warnings);
+      }
     }
   }
 
   if (config.network.mode === "wisp" && config.network.servers.length === 0) {
     warnings.push("wisp 模式还没有服务器地址：网络不会生效（applied=false）");
   }
+  if (config.network.tailscale.enabled && config.network.tailscale.authKey === "") {
+    warnings.push("Tailscale 没有 authKey：第一次启动要交互登录（登录地址会出现在状态面板）");
+  }
 
   return { config, warnings };
+}
+
+/** `network.tailscale` 的逐键校验：非法值丢弃并说明，绝不因为一个坏键让整台机器起不来。 */
+function mergeTailscaleConfig(
+  target: PageTailscaleConfig,
+  input: unknown,
+  warnings: string[],
+): void {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    warnings.push("network.tailscale 必须是一个对象，已忽略");
+    return;
+  }
+  const record = input as Record<string, unknown>;
+  const known = ["enabled", "authKey", "hostname", "exitNode", "acceptRoutes", "controlURL"];
+  for (const key of Object.keys(record)) {
+    if (!known.includes(key)) warnings.push(`未知网络配置项 network.tailscale.${key}，已忽略`);
+  }
+  if (record.enabled !== undefined) {
+    if (typeof record.enabled === "boolean") target.enabled = record.enabled;
+    else warnings.push("network.tailscale.enabled 必须是布尔值，已忽略");
+  }
+  if (record.authKey !== undefined) {
+    const key = typeof record.authKey === "string" ? record.authKey.trim() : "";
+    if (typeof record.authKey !== "string") {
+      warnings.push("network.tailscale.authKey 必须是字符串，已忽略");
+    } else if (key !== "" && !key.startsWith("tskey-")) {
+      warnings.push("network.tailscale.authKey 不是 tskey- 开头的 pre-auth key，已忽略");
+    } else {
+      target.authKey = key;
+    }
+  }
+  if (record.hostname !== undefined) {
+    const hostname = typeof record.hostname === "string" ? record.hostname.trim() : "";
+    if (typeof record.hostname !== "string") {
+      warnings.push("network.tailscale.hostname 必须是字符串，已忽略");
+    } else if (hostname !== "" && !isHostname(hostname)) {
+      warnings.push(`network.tailscale.hostname ${hostname} 不是合法主机名，已忽略`);
+    } else {
+      target.hostname = hostname;
+    }
+  }
+  if (record.exitNode !== undefined) {
+    if (typeof record.exitNode !== "string") {
+      warnings.push("network.tailscale.exitNode 必须是字符串，已忽略");
+    } else {
+      target.exitNode = record.exitNode.trim();
+    }
+  }
+  if (record.acceptRoutes !== undefined) {
+    if (typeof record.acceptRoutes === "boolean") target.acceptRoutes = record.acceptRoutes;
+    else warnings.push("network.tailscale.acceptRoutes 必须是布尔值，已忽略");
+  }
+  if (record.controlURL !== undefined) {
+    const url = typeof record.controlURL === "string" ? record.controlURL.trim() : "";
+    if (typeof record.controlURL !== "string") {
+      warnings.push("network.tailscale.controlURL 必须是字符串，已忽略");
+    } else if (url !== "" && !isHttpUrl(url)) {
+      warnings.push("network.tailscale.controlURL 必须是 http(s) 地址，已忽略");
+    } else {
+      target.controlURL = url;
+    }
+  }
+}
+
+/** DNS 标签（tailnet 里的节点名，长度与字符集都按 label 校）。 */
+function isHostname(value: string): boolean {
+  return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(value);
 }
 
 /**
@@ -510,6 +631,9 @@ const CONTROL_OPS = [
   "config.set",
   "restart",
   "network.probe",
+  "tailscale.status",
+  "tailscale.exitNode",
+  "tailscale.forget",
   "fs.list",
   "fs.stat",
   "fs.read",
@@ -765,10 +889,20 @@ interface MachineStatus {
     servers: string[];
     /** 本次启动使用的明文 HTTP 路由表（host → baseURL）；空对象 = 未启用。 */
     routes: Record<string, string>;
-    /** 网卡是否真的接在正在运行的 VM 上（有 wisp 服务器或 HTTP 路由）。 */
+    /** 网卡是否真的接在正在运行的 VM 上（有 wisp 服务器、HTTP 路由或已启用的 tailnet）。 */
     applied: boolean;
     /** 配置来源：启动参数只来自保存的配置。 */
     source: "config" | "url";
+    /**
+     * 本次启动的 tailnet 情况。
+     *
+     * `enabled` 是配置里要不要加入；`status` 是 VM 里那个节点的真实快照（没配置 / 还没起来
+     * 时为 null）。节点身份（私钥）不在这里，也永远不会到页面。
+     */
+    tailscale: {
+      enabled: boolean;
+      status: TailscaleSnapshot | null;
+    };
   };
   /** 启动耗时分解；各值都是"从页面脚本开始"或"阶段自身耗时"的毫秒数。 */
   boot: {
@@ -1702,22 +1836,37 @@ async function main(): Promise<void> {
   const memoryMiB = config.memoryMiB;
   const dataDiskMiB = config.dataDiskSizeMiB;
 
-  // 网络配置只来自保存的配置。只有"wisp + 至少一个服务器"或"至少一条 HTTP 路由"
-  // 才真的给 VM 装网卡。
+  // 网络配置只来自保存的配置。只有"wisp + 至少一个服务器"、"至少一条 HTTP 路由"或
+  // "启用 tailnet" 才真的给 VM 装网卡。
   const bootNetwork: PageNetworkConfig = {
     mode: config.network.mode,
     servers: [...config.network.servers],
     routes: { ...config.network.routes },
+    tailscale: cloneTailscaleConfig(config.network.tailscale),
   };
   const networkSource = "config" as const;
   const hasRoutes = Object.keys(bootNetwork.routes).length > 0;
-  // VM 的网卡：有 wisp 服务器或有明文 HTTP 路由就装（只有路由时 guest 只出 HTTP:80）。
+  const tailscale = bootNetwork.tailscale;
+  const wantsTailscale = tailscale.enabled;
+  // VM 的网卡：有 wisp 服务器、有明文 HTTP 路由、或要加入 tailnet 就装（只有路由时 guest
+  // 只出 HTTP:80；只有 tailnet 时网卡存在但非 tailnet 流量如实失败）。
   const machineNetwork =
-    (bootNetwork.mode === "wisp" && bootNetwork.servers.length > 0) || hasRoutes
+    (bootNetwork.mode === "wisp" && bootNetwork.servers.length > 0) || hasRoutes || wantsTailscale
       ? {
           mode: bootNetwork.mode,
           servers: bootNetwork.servers,
           ...(hasRoutes ? { routes: bootNetwork.routes } : {}),
+          ...(wantsTailscale
+            ? {
+                tailscale: {
+                  ...(tailscale.authKey === "" ? {} : { authKey: tailscale.authKey }),
+                  ...(tailscale.hostname === "" ? {} : { hostname: tailscale.hostname }),
+                  ...(tailscale.exitNode === "" ? {} : { exitNode: tailscale.exitNode }),
+                  ...(tailscale.controlURL === "" ? {} : { controlURL: tailscale.controlURL }),
+                  ...(tailscale.acceptRoutes ? { acceptRoutes: true } : {}),
+                },
+              }
+            : {}),
         }
       : undefined;
   // 宿主 Node 的 wisp transport：只认服务器；只有 routes 时它没有可用的 external，保持不动。
@@ -1734,6 +1883,10 @@ async function main(): Promise<void> {
   // 控制面可变的那部分运行时状态：机器/持久盘在启动中段才有，所以先占位，
   // 控制面闭包读的就是这些变量（status 在机器还没起来时也能给完整快照）。
   let machine: WorkerMachine | null = null;
+  /** Tailscale 节点最后一次快照（事件推送；`tailscale.status` 也会刷新它）。 */
+  let tailscaleStatus: TailscaleSnapshot | null = null;
+  /** 交互登录地址（没有 authKey 时 control 给的）；登录完成后清空。 */
+  let tailscaleLoginUrl: string | null = null;
   let actualPersistent = false;
   // 抢救面板的终端：VM 起来之后才有命令通道。**判据是"内核还活着"**，不是"整机就绪"——
   // 挂盘/capd/DSH 阶段的失败不拆 VM（见 `vm-worker` 的 `failed.vmRunning`），那正是最需要
@@ -1801,7 +1954,8 @@ async function main(): Promise<void> {
     if (
       config.network.mode !== bootedConfig.network.mode ||
       config.network.servers.join("\u0000") !== bootedConfig.network.servers.join("\u0000") ||
-      routesKey(config.network.routes) !== routesKey(bootedConfig.network.routes)
+      routesKey(config.network.routes) !== routesKey(bootedConfig.network.routes) ||
+      JSON.stringify(config.network.tailscale) !== JSON.stringify(bootedConfig.network.tailscale)
     ) {
       keys.push("network");
     }
@@ -1860,6 +2014,16 @@ async function main(): Promise<void> {
       routes: { ...bootNetwork.routes },
       applied: machine?.state === "running" && machineNetwork !== undefined,
       source: networkSource,
+      tailscale: {
+        enabled: bootNetwork.tailscale.enabled,
+        status:
+          tailscaleStatus === null
+            ? null
+            : {
+                ...tailscaleStatus,
+                ...(tailscaleLoginUrl === null ? {} : { authURL: tailscaleLoginUrl }),
+              },
+      },
     },
     boot: {
       currentPhase: state.progress.at(-1)?.phase ?? null,
@@ -2345,6 +2509,39 @@ async function main(): Promise<void> {
         return { results: await Promise.all(servers.map((server) => probeWispServer(server))) };
       }
 
+      case "tailscale.status": {
+        // 节点在 VM 里，页面只有最后一条事件推送；主动问一次才是"现在"的状态。
+        if (machine === null || machine.state !== "running") {
+          return { enabled: bootNetwork.tailscale.enabled, status: tailscaleStatus };
+        }
+        tailscaleStatus = await machine.tailscaleStatus();
+        return { enabled: bootNetwork.tailscale.enabled, status: tailscaleStatus };
+      }
+
+      case "tailscale.exitNode": {
+        if (machine === null || machine.state !== "running") {
+          throw new Error("machine is not running yet: cannot change the exit node");
+        }
+        const requested = (payload as { exitNode?: unknown } | undefined)?.exitNode;
+        if (requested !== null && typeof requested !== "string") {
+          throw new Error("exitNode must be a device name, a 100.x address, or null");
+        }
+        tailscaleStatus = await machine.tailscaleSetExitNode(requested ?? null);
+        return { enabled: true, status: tailscaleStatus };
+      }
+
+      case "tailscale.forget": {
+        // 删的是"下次启动要用的身份"；正在跑的节点还登录着，所以要重启才生效。
+        if (machine === null) throw new Error("machine has not started yet: nothing to forget");
+        await machine.tailscaleForget();
+        tailscaleLoginUrl = null;
+        return {
+          enabled: bootNetwork.tailscale.enabled,
+          restartRequired: true,
+          status: tailscaleStatus,
+        };
+      }
+
       case "previewTargets": {
         // 页面壳能确定的 runtime 目标只有 DSH 自己的端口；guest 里的监听端口没有
         // 发现接口（需要 capd /proc 扫描），由用户手工输入，这里不猜、不伪造。
@@ -2717,8 +2914,22 @@ async function main(): Promise<void> {
     cpus,
     dataDiskMode: lease.mode,
     dataDiskSizeMiB: dataDiskMiB,
-    // 网络：只有 wisp + 至少一个服务器才装网卡。
+    // 网络：wisp 服务器、HTTP 路由或启用 tailnet 任一成立才装网卡。
     ...(machineNetwork === undefined ? {} : { network: machineNetwork }),
+    /**
+     * Tailscale 事件：状态变化记快照，交互登录地址留给面板显示。
+     *
+     * 节点身份（三把私钥）不会走到这里 —— 只有状态与登录 URL。
+     */
+    onTailscaleEvent: (event: TailscaleEvent) => {
+      if (event.kind === "authurl") {
+        tailscaleLoginUrl = event.url;
+        console.log("[tailscale] interactive login required");
+        return;
+      }
+      tailscaleStatus = event.snapshot;
+      tailscaleLoginUrl = event.snapshot.authURL ?? null;
+    },
     // VM 内部日志与 guest stdout（前缀 `[guest]`）都走这条出口；高频日志在源头收敛。
     onLog: (message) => {
       console.log(`[vm] ${message}`);

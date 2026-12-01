@@ -72,6 +72,15 @@ main.ts（页面主线程）
 | `/api/*`、SSE、`/plugins/events`              | SW `/proxy/<port>/` → 页面 relay → guest 真 listener                                   |
 | `ws://`                                       | `/proxy-ws.js` shim → `BroadcastChannel` → 页面 relay → guest 原始 TCP                 |
 
+### 网络与 tailnet
+
+- **来源**：只有保存的页面配置（`network`）能让 guest 装网卡；`wisp 服务器`、`routes`（明文 HTTP:80）与 `tailscale.enabled` 三者任一成立就装，都不成立时 `status.network.applied = false`。
+- **tailnet**：unkernel 的 Tailscale 节点跑在 **VM Worker** 这侧（即使 `worker: true`，`onTailscale` 与 `vm.tailscale` 都留在 owner 线程），经 DERP 中继 WireGuard，不需要 UDP。guest 拿到 100.x 地址与 `tailscale0`；tailnet 之外的流量仍走 `wisp` 后端，没有 wisp 服务器时那部分如实失败（`wisp server unavailable`），绝不静默回退。
+- **节点身份**（`ControlState`：machine/node/disco 三把私钥）只经 `"state"` 事件交给 VM Worker，由 `tailscale-state.ts` 写 IndexedDB `dshweb-tailscale`；**不回页面主线程、不进日志、不进 localStorage**。页面只拿裁剪后的 `TailscaleSnapshot`（state/name/addresses/exitNode/homeDERP/error/health），交互登录 URL 走 `authurl` 事件。
+- **控制面**：`tailscale.status` / `tailscale.exitNode`（设备名或 100.x，null = 不用）/ `tailscale.forget`（删下次启动要用的身份，正在跑的节点仍登录，需重启生效）。`setExitNode` 是同步的，状态由后续 `"status"` 事件刷新。
+- 出口节点不可用（离线/未批准/找不到）时非 tailnet 流量被内核拒绝，`snapshot.exitNode.usable = false` + `reason`；状态面板必须显示"不可用"而不是"已连接"。
+- **暴露面**：加入 tailnet 后，tailnet 里的设备能直连 guest 中监听 `0.0.0.0` 的服务（DSH webserver 只听 `127.0.0.1`，不经 tailnet 暴露）。这是这个选项本身带来的，不是 bug；配置页要写清。
+
 ### 启动失败页（抢救面板）
 
 - 实现在 `packages/app/src/rescue/`（懒加载分包，`main.ts` 的 `showRescue()` 用 `import()` 挂载到 `#rescue`）。
@@ -211,7 +220,7 @@ src/
 
 共用 `packages/plugin-kit`，经 rolldown 打成单文件 `lib/client.js`（经典脚本、CJS 包壳、classic JSX、仅 `require('react')`）。单独重建 `pnpm client:build`（`pnpm image:build` 亦会触发），校验 `pnpm client:check`。
 
-- **status**：设置页 `dshweb` section。`PageConfig` v2 均为启动参数，落盘 `localStorage`，UI 须标注“重启后生效”；数据盘下限 `4 GiB` 且只增不减；仅在 `wisp + ≥1 服务器` 或 `≥1 network.routes` 时装网卡；`metrics` 合并 `vm.stats()` 与单飞 `/proc` 采样（`1.5 s` 缓存，失败返回 `{ sampled: false, error }`，不伪造 `0`）。
+- **status**：设置页 `dshweb` section。`PageConfig` v2 均为启动参数，落盘 `localStorage`，UI 须标注“重启后生效”；数据盘下限 `4 GiB` 且只增不减；仅在 `wisp + ≥1 服务器`、`≥1 network.routes` 或 `network.tailscale.enabled` 时装网卡；`metrics` 合并 `vm.stats()` 与单飞 `/proc` 采样（`1.5 s` 缓存，失败返回 `{ sampled: false, error }`，不伪造 `0`）。
 - **preview**：右栏 `kind: 'preview'` tab。本机 URL 必须带端口并映射同源 `/proxy/<port><path>`，其余 `http(s)` 直连且 iframe 加 `credentialless`；地址栏/标题/错误文案不暴露 `/proxy`。后退/前进用插件自有栈切换 `src`，禁止调用 iframe `history`。
 - **files**：以 `priority: "extension"` 接管官方 `kind: 'files'` tab。单层目录 + 路径栏，写操作放右键菜单；`fs.*` 走页面控制面 → Broker `page` lane → capd。`fs.list` = `readdir` + 批量 `statv`；`fs.write` = 临时文件 + `/rename`（`expectedVersion` 冲突返回 `{status: "conflict"}`）；copy/move 在页面侧实现（`rename` 遇 `EXDEV` 再降级）。限制：可编辑 `≤ 2 MiB`、下载 `≤ 512 MiB`、二进制只下载不预览、符号链接按内容复制；`xdg-open` 为 host command（`vm.addCommand`），`2 s` 无回执返回退出码 `4`。
 
@@ -222,7 +231,8 @@ src/
 - **数据盘**：unkernel `CowDisk`（IndexedDB `kwdisk:dshweb-data-v1`）挂 `/data`，`$DSH_HOME = /data/dshhome`。
 - **单主标签**：`claimDataDisk()` 使用 Web Lock `dshweb-data-disk-owner`；未获锁走 follower（SharedWorker）；不支持 Web Locks/SharedWorker 时退回临时内存盘并提示。
 - **生命周期**：IDB `dshweb-data` 的 `kv/lifecycle` 标记；启动标 `unclean`，`pagehide` 先写 `clean` 再 `machine.sync()`；`reload` 导航不提示异常关闭。
-- **重置**：`control("clearData")` 写 `sessionStorage`，下次启动在创建 Worker 前由 `resetPersistentData()` 删除 `dshweb-data` 与全部 `kwdisk:*`。
+- **Tailscale 节点身份**：IndexedDB `dshweb-tailscale`（`kv/node`：machine/node/disco 三把私钥 + 注册信息）。只在 VM Worker 里读写，页面永远拿不到；节点身份丢了就等于换了一台设备（旧节点会留在 tailnet 里）。
+- **重置**：`control("clearData")` 写 `sessionStorage`，下次启动在创建 Worker 前由 `resetPersistentData()` 删除 `dshweb-*`（含 `dshweb-data`、`dshweb-tailscale`）与全部 `kwdisk:*`。
 
 ---
 

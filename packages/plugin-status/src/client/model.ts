@@ -10,6 +10,22 @@ export interface Phase {
   readonly atMs: number;
 }
 
+/** Tailscale 节点的可展示状态（`status.network.tailscale.status`，不含任何密钥）。 */
+export interface TailscaleStatusView {
+  readonly state?: string;
+  readonly name?: string;
+  readonly addresses?: readonly string[];
+  readonly exitNode?: {
+    readonly selected?: string;
+    readonly usable?: boolean;
+    readonly reason?: string;
+  } | null;
+  readonly homeDERP?: number;
+  readonly authURL?: string;
+  readonly error?: string;
+  readonly health?: readonly string[];
+}
+
 export interface MachineStatus {
   readonly phase?: string;
   readonly version?: string;
@@ -43,6 +59,11 @@ export interface MachineStatus {
     readonly routes?: Readonly<Record<string, string>>;
     readonly applied?: boolean;
     readonly source?: string;
+    /** tailnet：`enabled` 是配置，`status` 是 VM 里那个节点的真实快照（私钥不在其中）。 */
+    readonly tailscale?: {
+      readonly enabled?: boolean;
+      readonly status?: TailscaleStatusView | null;
+    };
   };
   readonly boot?: {
     readonly phases?: readonly Phase[];
@@ -234,6 +255,11 @@ export function describeStatus(status: MachineStatus | null): {
       tone: net.applied === true ? "ok" : net.mode === "wisp" ? "warn" : undefined,
     },
     {
+      label: "tailnet",
+      value: describeTailscale(net.tailscale),
+      ...(tailscaleTone(net.tailscale) === undefined ? {} : { tone: tailscaleTone(net.tailscale) }),
+    },
+    {
       label: "跨源隔离",
       value: page.crossOriginIsolated === true ? "已开启" : "未开启",
       tone: page.crossOriginIsolated === true ? "ok" : "bad",
@@ -350,4 +376,46 @@ export function isDraftDirty(draft: Draft | null, config: PageConfig | null): bo
     patch.network.mode !== config.network?.mode ||
     patch.network.servers.join("\n") !== savedServers.join("\n")
   );
+}
+
+/** `TailscaleState` 的中文说法（未知值原样显示，不猜）。 */
+const TAILSCALE_STATE_TEXT: Record<string, string> = {
+  idle: "未启动",
+  starting: "启动中",
+  "needs-login": "等待登录",
+  "needs-machine-auth": "等待设备授权",
+  connecting: "连接中",
+  running: "已连接",
+  stopped: "已停止",
+  "logged-out": "已登出",
+};
+
+type TailscaleView = NonNullable<MachineStatus["network"]>["tailscale"];
+
+/** 概览卡里 tailnet 那一行：关闭 / 已启用但还没起 / 状态 + 地址。 */
+function describeTailscale(value: TailscaleView): string {
+  if (value === undefined || value.enabled !== true) return "关闭";
+  const status = value.status;
+  if (status === null || status === undefined) return "已启用（VM 还没起来）";
+  const state = TAILSCALE_STATE_TEXT[status.state ?? ""] ?? pick(status.state, "未知");
+  const address = (status.addresses ?? [])[0];
+  const base = typeof address === "string" && address !== "" ? `${state} · ${address}` : state;
+  // 出口节点选了但不可用时，非 tailnet 流量会被拒绝：必须说出来，不能显示成"已连接"。
+  const exit = status.exitNode;
+  if (exit !== undefined && exit !== null && exit.usable === false) {
+    return `${base} · 出口节点不可用${exit.selected === undefined ? "" : `（${exit.selected}）`}`;
+  }
+  return base;
+}
+
+function tailscaleTone(value: TailscaleView): "ok" | "warn" | "bad" | undefined {
+  if (value === undefined || value.enabled !== true) return undefined;
+  const status = value.status;
+  if (status === null || status === undefined) return "warn";
+  if (status.state === "running") {
+    const exit = status.exitNode;
+    return exit !== undefined && exit !== null && exit.usable === false ? "warn" : "ok";
+  }
+  if (status.state === "stopped" || status.state === "logged-out") return "bad";
+  return "warn";
 }

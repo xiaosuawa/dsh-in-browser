@@ -7,6 +7,71 @@
  * 运行时资产（树容器 + Node 库）由页面 fetch 一次、放进 SAB 发给两个 Worker，形状在文件末尾。
  */
 import type { LibIndex } from "@dshweb/node-runtime";
+import type { TailscaleStatus } from "unkernel/web";
+
+/**
+ * 页面看到的 Tailscale 状态。
+ *
+ * 只保留设置页/状态面板需要的字段（节点名、tailnet 地址、出口节点、健康告警），
+ * **不含** `state`（三把私钥）：它只在 VM Worker 里进出 IndexedDB，永远不回主线程。
+ */
+export interface TailscaleSnapshot {
+  readonly state: TailscaleStatus["state"];
+  /** 本节点的 MagicDNS 名。 */
+  readonly name: string;
+  /** 本节点的 tailnet 地址（IPv4 在前，无前缀长度）。 */
+  readonly addresses: readonly string[];
+  /** 当前出口节点；`usable=false` 时非 tailnet 流量被拒绝，`reason` 说明原因。 */
+  readonly exitNode: {
+    readonly selected: string;
+    readonly usable: boolean;
+    readonly reason?: string;
+  } | null;
+  /** 可以作为出口节点的 peer。 */
+  readonly exitNodes: readonly {
+    readonly name: string;
+    readonly address: string;
+    readonly online: boolean | null;
+  }[];
+  /** 已连上的 home DERP 区域号；0 = 还没选。 */
+  readonly homeDERP: number;
+  /** 交互登录地址（没有 authKey 且还没登录时）；登录完成后消失。 */
+  readonly authURL?: string;
+  /** control/DERP 报的最后一个错误。 */
+  readonly error?: string;
+  /** control 对本节点报的问题（例如密钥快过期）。 */
+  readonly health: readonly string[];
+}
+
+/** Tailscale 的异步事件（`"state"` 被 VM Worker 吞掉，只落本地库）。 */
+export type TailscaleEvent =
+  | { readonly kind: "status"; readonly snapshot: TailscaleSnapshot }
+  /** 无 authKey 的交互登录：页面需要把 URL 给用户。 */
+  | { readonly kind: "authurl"; readonly url: string };
+
+/** guest 网络配置（页面配置 → VM Worker；`machine.ts` 的 `MachineOptions.network` 同型）。 */
+export interface NetworkConfig {
+  readonly mode: "off" | "wisp";
+  readonly servers?: readonly string[];
+  /** 没有 wisp 时的明文 HTTP 回退（host → baseURL，unkernel `fetchRoutes`）；只有 HTTP:80。 */
+  readonly routes?: Readonly<Record<string, string>>;
+  /**
+   * 加入 tailnet（unkernel `NetSpec.tailscale`）。
+   *
+   * 节点本身跑在 VM Worker 这侧，经 DERP 中继，不需要 UDP；tailnet 之外的流量
+   * 仍走 `backend`（没有 wisp 服务器时那部分如实失败）。`authKey` 缺省时走交互
+   * 登录，URL 经 `tailscale-event` 的 `authurl` 送到页面。
+   */
+  readonly tailscale?: {
+    readonly authKey?: string;
+    readonly hostname?: string;
+    readonly exitNode?: string;
+    readonly acceptRoutes?: boolean;
+    readonly controlURL?: string;
+    readonly ephemeral?: boolean;
+    readonly tags?: readonly string[];
+  };
+}
 
 /** 主线程 → VM worker。 */
 export type MainToWorker =
@@ -25,12 +90,7 @@ export type MainToWorker =
       /** 数据盘大小（MiB）。默认 512；只在新建或扩容时生效。 */
       readonly dataDiskSizeMiB?: number;
       /** 网络配置；缺省为关闭。只服务 guest 里的命令（curl/apk 等）。 */
-      readonly network?: {
-        readonly mode: "off" | "wisp";
-        readonly servers?: readonly string[];
-        /** 没有 wisp 时的明文 HTTP 回退（host → baseURL，unkernel `fetchRoutes`）；只有 HTTP:80。 */
-        readonly routes?: Readonly<Record<string, string>>;
-      };
+      readonly network?: NetworkConfig;
     }
   /** 在 guest 里跑一条 shell 命令（调试用；`session.ts` 的 `Machine.exec` 走这里）。 */
   | { readonly type: "exec"; readonly id: number; readonly command: string }
@@ -65,6 +125,21 @@ export type MainToWorker =
     }
   /** 试连一个 guest 端口，只看成不成（调试用）。 */
   | { readonly type: "connect-probe"; readonly id: number; readonly port: number }
+  /**
+   * Tailscale 节点控制。
+   *
+   * 节点在 VM Worker 这侧（unkernel 的 `worker: true` 也把它留在这里），页面只能问它：
+   * `status` 读最后一次快照，`set-exit-node` 换出口节点（设备名或 100.x 地址，null = 不用），
+   * `forget` 删掉本机身份 —— 下一次启动按新节点重新注册（旧节点会留在 tailnet 里，
+   * 需要在管理台自己删）。
+   */
+  | {
+      readonly type: "tailscale";
+      readonly id: number;
+      readonly op: "status" | "set-exit-node" | "forget";
+      /** `set-exit-node` 用；其余 op 忽略。 */
+      readonly exitNode?: string | null;
+    }
   /**
    * 预览路由（`/proxy/<port>`）的 guest 后端：向 guest 的 `127.0.0.1:<port>` 发一条
    * HTTP/1.1 请求，响应经 `channel` 流式回给页面。
@@ -205,6 +280,22 @@ export type WorkerToMain =
       readonly ok: boolean;
       readonly detail: string;
     }
+  /**
+   * `tailscale` 的回执：`ok` 时带最新快照（`forget` 之后没有任何节点，快照为 null）。
+   */
+  | {
+      readonly type: "tailscale-result";
+      readonly id: number;
+      readonly ok: boolean;
+      readonly message?: string;
+      readonly snapshot?: TailscaleSnapshot | null;
+    }
+  /**
+   * Tailscale 的异步事件：交互登录 URL，或状态变化。
+   *
+   * `"state"` 事件不在这里 —— 它带节点的三把私钥，由 VM Worker 直接写 IndexedDB。
+   */
+  | { readonly type: "tailscale-event"; readonly event: TailscaleEvent }
   /**
    * 机器就绪：guest 里的 capability server 已经在监听。
    *

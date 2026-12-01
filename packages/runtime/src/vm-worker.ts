@@ -11,6 +11,8 @@ import {
   type DiskSpec,
   type HostCommandContext,
   type HostCommandResult,
+  type TailscaleEvent as KernelTailscaleEvent,
+  type TailscaleStatus,
   type WorkerKernel,
 } from "unkernel/web";
 import type { Pty, PtyEnd } from "unkernel";
@@ -23,6 +25,7 @@ import {
   type GuestSocket,
 } from "./bridge.ts";
 import { capdConnect } from "./capd-connect.ts";
+import { clearTailscaleState, loadTailscaleState, saveTailscaleState } from "./tailscale-state.ts";
 import {
   createPageAssetsReceiver,
   completePtyOpenSync,
@@ -41,10 +44,12 @@ import {
   type MainToWorker,
   type NetDataFrame,
   type NetOpenRequest,
+  type NetworkConfig,
   type PreviewFetchFrame,
   type PreviewFetchReply,
   type PreviewSocketFrame,
   previewHeadTimeoutMs,
+  type TailscaleSnapshot,
   type TerminalInput,
   type TerminalOutput,
   type VmMetrics,
@@ -166,6 +171,7 @@ let networkConfig:
       mode: "off" | "wisp";
       servers: readonly string[];
       routes?: Readonly<Record<string, string>>;
+      tailscale?: NetworkConfig["tailscale"];
     }
   | undefined;
 /** guest 里 DSH 进程的 pid（页面/监控用）；没启动或已退出时为 null。 */
@@ -245,18 +251,49 @@ async function kernelOptions(memoryMiB: number, cpus: number): Promise<CreateKer
       chunkSize: 1 << 20,
     },
   ];
-  // 有 wisp 服务器，或配了明文 HTTP 的 fetch 路由，都算"要装网卡"；两者都没有时 guest
-  // 保持无网（不假装有网）。
+  // 有 wisp 服务器、配了明文 HTTP 的 fetch 路由、或要加入 tailnet，都算"要装网卡"；三者都
+  // 没有时 guest 保持无网（不假装有网）。
   const routes = networkConfig?.routes ?? {};
+  const tailscaleSpec = networkConfig?.tailscale;
   const wantsNetwork =
     networkConfig !== undefined &&
-    (networkConfig.mode === "wisp" || Object.keys(routes).length > 0);
+    (networkConfig.mode === "wisp" ||
+      Object.keys(routes).length > 0 ||
+      tailscaleSpec !== undefined);
+  // 节点身份（三把私钥）只从本地库读：上一次 `"state"` 事件存下的就是它。
+  const tailscaleState = tailscaleSpec === undefined ? undefined : await loadTailscaleState();
   const guestNetwork = (): CreateKernelOptions["net"] =>
     networkConfig === undefined
       ? undefined
       : createGuestNetworkSpec({
           servers: networkConfig.servers,
           ...(Object.keys(routes).length === 0 ? {} : { routes }),
+          ...(tailscaleSpec === undefined
+            ? {}
+            : {
+                tailscale: {
+                  ...(tailscaleSpec.authKey === undefined
+                    ? {}
+                    : { authKey: tailscaleSpec.authKey }),
+                  ...(tailscaleSpec.hostname === undefined
+                    ? {}
+                    : { hostname: tailscaleSpec.hostname }),
+                  ...(tailscaleSpec.exitNode === undefined
+                    ? {}
+                    : { exitNode: tailscaleSpec.exitNode }),
+                  ...(tailscaleSpec.acceptRoutes === undefined
+                    ? {}
+                    : { acceptRoutes: tailscaleSpec.acceptRoutes }),
+                  ...(tailscaleSpec.controlURL === undefined
+                    ? {}
+                    : { controlURL: tailscaleSpec.controlURL }),
+                  ...(tailscaleSpec.ephemeral === undefined
+                    ? {}
+                    : { ephemeral: tailscaleSpec.ephemeral }),
+                  ...(tailscaleSpec.tags === undefined ? {} : { tags: [...tailscaleSpec.tags] }),
+                  ...(tailscaleState === undefined ? {} : { state: tailscaleState }),
+                },
+              }),
         });
   return {
     // 发行版镜像按 HTTP Range 懒读：Pages 单文件上限 25 MiB，镜像被切成 `.part-NN.bin`，
@@ -278,7 +315,77 @@ async function kernelOptions(memoryMiB: number, cpus: number): Promise<CreateKer
     disks,
     ...(kernelModule === null ? {} : { kernel: kernelModule }),
     ...(wantsNetwork ? { net: guestNetwork() } : {}),
+    // 节点事件在两种内核模式下都在这条线程（unkernel 保证），所以直接在这里收。
+    ...(tailscaleSpec === undefined ? {} : { onTailscale: handleTailscaleEvent }),
   };
+}
+
+/** Tailscale 节点最后一次状态：`tailscale status` 的直接答案（状态变化另有推送）。 */
+let tailscaleStatus: TailscaleStatus | null = null;
+/**
+ * 交互登录 URL（没有 authKey 时 control 给一个）。
+ *
+ * 留着是因为页面可能晚到（设置页还没打开）；重新问一次也要能拿到同一个 URL。
+ */
+let tailscaleAuthUrl: string | null = null;
+
+/** 把 unkernel 的状态裁成页面要的那几个字段（三把私钥不在其中）。 */
+function tailscaleSnapshot(status: TailscaleStatus): TailscaleSnapshot {
+  return {
+    state: status.state,
+    name: status.name,
+    addresses: [...status.addresses],
+    exitNode:
+      status.exitNode === null
+        ? null
+        : {
+            selected: status.exitNode.selected,
+            usable: status.exitNode.usable,
+            ...(status.exitNode.reason === undefined ? {} : { reason: status.exitNode.reason }),
+          },
+    exitNodes: status.exitNodes.map((node) => ({
+      name: node.name,
+      address: node.address,
+      online: node.online,
+    })),
+    homeDERP: status.homeDERP,
+    ...(tailscaleAuthUrl === null ? {} : { authURL: tailscaleAuthUrl }),
+    ...(status.error === undefined ? {} : { error: status.error }),
+    health: [...(status.health ?? [])],
+  };
+}
+
+/**
+ * `onTailscale` 的唯一入口。
+ *
+ * - `"state"`：节点身份（三把私钥）→ IndexedDB。**只在这里出现**：不回页面、不进日志。
+ * - `"authurl"`：交互登录地址 → 页面（由页面决定怎么给用户看）。
+ * - `"status"`：裁剪后推给页面，并留一份给 `tailscale status`。
+ */
+function handleTailscaleEvent(event: KernelTailscaleEvent): void {
+  switch (event.type) {
+    case "state":
+      void saveTailscaleState(event.state).catch((error: unknown) => {
+        log(`[tailscale] cannot save node state: ${errorText(error)}`);
+      });
+      return;
+    case "authurl":
+      tailscaleAuthUrl = event.url;
+      log("[tailscale] interactive login required");
+      post({ type: "tailscale-event", event: { kind: "authurl", url: event.url } });
+      return;
+    case "status":
+      tailscaleStatus = event.status;
+      // 登录完成（或已登出）后旧的登录地址就过期了。
+      if (event.status.state !== "needs-login" && event.status.state !== "needs-machine-auth") {
+        tailscaleAuthUrl = null;
+      }
+      post({
+        type: "tailscale-event",
+        event: { kind: "status", snapshot: tailscaleSnapshot(event.status) },
+      });
+      return;
+  }
 }
 
 /** 数据盘在 IndexedDB 里的名字/格式版本。 */
@@ -3146,14 +3253,28 @@ async function start(message: Extract<MainToWorker, { type: "start" }>): Promise
       : 512;
   const networkRoutes = message.network?.routes ?? {};
   const hasRoutes = Object.keys(networkRoutes).length > 0;
+  const networkTailscale = message.network?.tailscale;
   networkConfig =
-    message.network?.mode === "wisp" || hasRoutes
+    message.network?.mode === "wisp" || hasRoutes || networkTailscale !== undefined
       ? {
           mode: message.network?.mode === "wisp" ? "wisp" : "off",
           servers: message.network?.servers ?? [],
           ...(hasRoutes ? { routes: { ...networkRoutes } } : {}),
+          ...(networkTailscale === undefined
+            ? {}
+            : {
+                tailscale: {
+                  ...networkTailscale,
+                  ...(networkTailscale.tags === undefined
+                    ? {}
+                    : { tags: [...networkTailscale.tags] }),
+                },
+              }),
         }
       : undefined;
+  // 上一轮节点的状态快照/登录地址不属于新机器。
+  tailscaleStatus = null;
+  tailscaleAuthUrl = null;
 
   // 内核 module 只编译一次：数据盘模板在 module 的 unkernel.datadisk section 里，盘 spec 与
   // `createKernel` 必须来自同一份（见 `kernelOptions`）。
@@ -3345,6 +3466,47 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
           ok: false,
           detail: errorText(error),
         });
+      }
+    })();
+    return;
+  }
+  // Tailscale 节点控制：节点在本线程，页面只能经这里问。私钥（state）不出本线程。
+  if (msg.type === "tailscale") {
+    const id = msg.id;
+    void (async () => {
+      try {
+        const node = vm?.tailscale;
+        if (msg.op === "forget") {
+          await clearTailscaleState();
+          // 正在跑的节点还登录着（清的是下次启动要用的身份）：快照照旧回，页面提示要重启。
+          post({
+            type: "tailscale-result",
+            id,
+            ok: true,
+            snapshot: tailscaleStatus === null ? null : tailscaleSnapshot(tailscaleStatus),
+          });
+          return;
+        }
+        if (node === undefined) {
+          throw new Error(
+            networkConfig?.tailscale === undefined
+              ? "this machine has no tailnet: enable Tailscale in the network settings and restart"
+              : "the tailnet node is not running yet",
+          );
+        }
+        if (msg.op === "set-exit-node") {
+          node.setExitNode(msg.exitNode ?? null);
+        }
+        // `setExitNode` 是同步的：状态由后续的 "status" 事件刷新；这里先把现有快照回给页面，
+        // 免得设置页要等下一次事件才更新。
+        post({
+          type: "tailscale-result",
+          id,
+          ok: true,
+          snapshot: tailscaleStatus === null ? null : tailscaleSnapshot(tailscaleStatus),
+        });
+      } catch (error) {
+        post({ type: "tailscale-result", id, ok: false, message: errorText(error) });
       }
     })();
     return;
