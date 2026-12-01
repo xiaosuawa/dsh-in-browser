@@ -1,5 +1,6 @@
 import { defineConfig } from "vite";
 import { dshFrontend } from "./build/dsh-frontend.mjs";
+import { pluginKitCssText } from "./build/css-text.ts";
 import { previewStaticAssets } from "./build/preview-static.mjs";
 import { runtimeAssets } from "./build/runtime-assets-plugin.ts";
 
@@ -32,6 +33,9 @@ export default defineConfig({
    * `/dsh-frontend.json` 的精确清单本地供给；`/plugins/**` 走 capability，其余回投端口。
    */
   plugins: [
+    // 抢救面板复用设置表单（@dshweb/page-config → @dshweb/plugin-kit）时，plugin-kit 的
+    // `base.css` 需要文本语义；页面自己的样式仍走 Vite 正常 CSS 管线。
+    pluginKitCssText(),
     // 把 worker:assets 生成的带 hash 运行时资产嵌进页面/Worker/SW。
     runtimeAssets(),
     // 把 `packages/image/dsh` 里的官方前端 dist 直出到站点根（dev 中间件 / build emit）
@@ -71,7 +75,7 @@ export default defineConfig({
    * 定位，Vite 的依赖预构建会把包挪进 `.vite/deps/`，相对 URL 失效后 dev server 回落
    * SPA fallback 返回 text/html，浏览器报 `expected magic word 00 61 73 6d`。
    */
-  optimizeDeps: { exclude: ["unkernel"] },
+  optimizeDeps: { exclude: ["unkernel", "@dshweb/plugin-kit", "@dshweb/page-config"] },
   // 生产构建时把 wasm 当静态资源产出，`new URL(...)` 才能被 rollup 重写成产物路径。
   assetsInclude: ["**/*.wasm"],
   build: {

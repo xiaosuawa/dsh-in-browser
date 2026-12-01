@@ -17,6 +17,8 @@ import { useEffect, useRef } from "react";
 
 import type { TerminalInput, TerminalOutput } from "@dshweb/runtime/protocol";
 
+import { t } from "../locale.ts";
+
 export interface TerminalViewProps {
   /** 打开一条终端；VM 不在跑时抛错（面板按阶段决定要不要渲染这个组件）。 */
   readonly open: (size: { cols: number; rows: number }) => MessagePort;
@@ -39,7 +41,7 @@ export function TerminalView({ open, active }: TerminalViewProps): React.JSX.Ele
   const hostRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
 
-  // 弹窗一打开就把焦点交给终端：点完「打开终端」直接能打字。
+  // 弹窗一打开就把焦点交给终端：点完「打开终端」（英文界面是 "Open terminal"）直接能打字。
   useEffect(() => {
     if (!active) return;
     const frame = requestAnimationFrame(() => terminalRef.current?.focus());
@@ -94,11 +96,12 @@ export function TerminalView({ open, active }: TerminalViewProps): React.JSX.Ele
         return;
       }
       if (frame.type === "exit") {
+        // 退出码/信号是真实值；外面那句"终端已退出"是界面文案（`locale.ts`）。
         const how =
           frame.code !== null
             ? `code ${String(frame.code)}`
             : `signal ${String(frame.signal ?? "?")}`;
-        terminal.write(`\r\n\x1b[2m[terminal exited: ${how}]\x1b[0m\r\n`);
+        terminal.write(`\r\n\x1b[2m${t("rescue.terminal.exited", { how })}\x1b[0m\r\n`);
         return;
       }
       if (frame.type === "error") {

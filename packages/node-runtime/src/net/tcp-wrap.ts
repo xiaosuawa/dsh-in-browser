@@ -29,7 +29,11 @@ export interface TcpWrapProvider {
   readonly streamState: StreamBaseState;
   /** 没有路由/路由没有监听能力时的可读错误（bindings 的 featureUnavailable 措辞）。 */
   unavailable(mode: "socket" | "server"): Error;
-  /** 活动句柄计数（事件循环存活语义）：已 listen 的 server 保持进程存活。 */
+  /**
+   * 活动句柄计数（事件循环存活语义）：已 listen 的 server、连接中/已连接的 socket 都要
+   * 保持进程存活（真 Node 里 libuv 默认 ref）。只算 server 的话，短命脚本发出请求后
+   * 事件循环立刻归零，runtime-host 会在响应回来之前就把进程退掉。
+   */
   readonly activity?: import("../activity.ts").ActivityTracker;
 }
 
@@ -123,8 +127,12 @@ export function createTcpWrap(provider: TcpWrapProvider): {
     #remotePort: number | undefined;
     #localAddress: string | undefined;
     #localPort: number | undefined;
-    /** 已 listen 的 server 持有的活动句柄 token（事件循环存活语义）。 */
+    /** 活动句柄 token（事件循环存活语义）：由 `#active` + `#refed` 共同决定。 */
     #activityRelease: (() => void) | null = null;
+    /** 句柄是否"活着"：已 listen 的 server、连接中/已连接的 socket。 */
+    #active = false;
+    /** libuv 的 ref 标志：`unref()` 之后即使仍活动也不撑住事件循环，`ref()` 再拿回来。 */
+    #refed = true;
 
     constructor(mode?: unknown, internal?: InternalInit) {
       this.#mode = mode === TCP_CONSTANTS.SERVER ? MODE_SERVER : MODE_SOCKET;
@@ -134,7 +142,10 @@ export function createTcpWrap(provider: TcpWrapProvider): {
         this.#router = internal.router;
         this.#remoteAddress = internal.remoteAddress;
         this.#remotePort = internal.remotePort;
+        // accept 出来的 socket 也是已连接的句柄：server 关掉后它仍要撑住事件循环。
+        this.#active = true;
         this.#attachStream(internal.stream);
+        this.#syncActivity();
         return;
       }
       const router = provider.getRouter();
@@ -166,20 +177,36 @@ export function createTcpWrap(provider: TcpWrapProvider): {
     }
 
     ref(): TCPHandle {
-      if (this.#activityRelease === null && this.#accepting) {
-        this.#activityRelease = provider.activity?.ref("tcp-server") ?? null;
-      }
+      this.#refed = true;
+      this.#syncActivity();
       return this;
     }
 
     unref(): TCPHandle {
-      this.#activityRelease?.();
-      this.#activityRelease = null;
+      this.#refed = false;
+      this.#syncActivity();
       return this;
     }
 
     hasRef(): boolean {
       return this.#activityRelease !== null;
+    }
+
+    /**
+     * 让活动计数与 `active && refed` 对齐（幂等）。
+     *
+     * 句柄进入"活动"状态（监听/连接）时必须占一个计数；关闭或 `unref()` 后释放。
+     * 少了这一步，`loadEntry()` 返回后 runtime-host 只看到 0 个句柄，就会在 connect/
+     * 响应还没回来时退出进程。
+     */
+    #syncActivity(): void {
+      if (this.#active && this.#refed) {
+        this.#activityRelease ??=
+          provider.activity?.ref(this.#mode === MODE_SERVER ? "tcp-server" : "tcp-socket") ?? null;
+        return;
+      }
+      this.#activityRelease?.();
+      this.#activityRelease = null;
     }
 
     asyncReset(): void {
@@ -270,8 +297,8 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       this.#closed = true;
       this.reading = false;
       this.#pendingReads = [];
-      this.#activityRelease?.();
-      this.#activityRelease = null;
+      this.#active = false;
+      this.#syncActivity();
       const stream = this.#stream;
       this.#stream = null;
       if (stream !== null) {
@@ -299,8 +326,8 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       this.#closed = true;
       this.reading = false;
       this.#pendingReads = [];
-      this.#activityRelease?.();
-      this.#activityRelease = null;
+      this.#active = false;
+      this.#syncActivity();
       const stream = this.#stream;
       this.#stream = null;
       if (stream !== null) {
@@ -329,6 +356,10 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       if (this.#mode !== MODE_SOCKET) return UV.EINVAL;
       const router = this.#router;
       if (router === null) return UV.ENODEV;
+      // 连接一开始就是活动句柄（真 libuv 的 socket 默认 ref）：DNS/握手/代理往返期间
+      // 事件循环必须被撑住，否则响应还没回来进程就退出了。
+      this.#active = true;
+      this.#syncActivity();
       const host = String(address);
       const portNumber = Number(port);
       /** 是否是外网（wisp）路由：决定 connect 阶段失败要不要原样上抛（见下面的错误分支）。 */
@@ -411,7 +442,8 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       if (this.#listener === null) return UV.EINVAL;
       this.#accepting = true;
       // 已 listen 的 server 是一个活动句柄：`loadEntry()` 返回后不能把进程退出掉。
-      this.#activityRelease ??= provider.activity?.ref("tcp-server") ?? null;
+      this.#active = true;
+      this.#syncActivity();
       void this.#acceptLoop(Number(backlog) || 511);
       return 0;
     }

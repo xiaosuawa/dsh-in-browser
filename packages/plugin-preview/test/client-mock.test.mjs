@@ -297,7 +297,7 @@ function loadClient() {
     document,
     URL: globalThis.URL,
     location: { origin: "http://localhost:5173", href: "http://localhost:5173/proxy/3000/" },
-    navigator: { hardwareConcurrency: 8 },
+    navigator: { hardwareConcurrency: 8, language: "zh-CN", languages: ["zh-CN"] },
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
     setInterval: globalThis.setInterval,
@@ -390,7 +390,9 @@ test("factory 无副作用；样式随组件挂载", async () => {
 });
 
 test("地址解析：本机走 /proxy，外部直连", () => {
-  const resolve = loadClient().plugin.__internals.resolvePreviewAddress;
+  const loaded = loadClient();
+  const resolve = loaded.plugin.__internals.resolvePreviewAddress;
+  const translate = loaded.plugin.__internals.t;
   const local = resolve("localhost:3000/a?x=1#h", "http://localhost:5173");
   assert.equal(local.ok, true);
   assert.equal(local.target.kind, "local");
@@ -407,7 +409,7 @@ test("地址解析：本机走 /proxy，外部直连", () => {
   assert.equal(external.target.kind, "external");
   assert.equal(external.target.src, "https://example.com/x");
 
-  const display = loadClient().plugin.__internals.displayUrlForLocal(
+  const display = loaded.plugin.__internals.displayUrlForLocal(
     { kind: "local", url: "http://localhost:3000/", src: "/proxy/3000/", port: 3000 },
     "/proxy/3000/a%20b",
     "?x=1",
@@ -429,7 +431,8 @@ test("地址解析：本机走 /proxy，外部直连", () => {
   ]) {
     const result = resolve(input, "http://localhost:5173");
     assert.equal(result.ok, false, `应拒绝 ${input}`);
-    assert.match(result.reason, pattern);
+    // 失败原因是文案键：渲染时才翻译，切语言后横幅跟着变。
+    assert.match(translate(result.failure.key, result.failure.params), pattern);
   }
 });
 
@@ -562,4 +565,96 @@ test("卸载移除 iframe 与样式", async () => {
     handle.find((element) => element.type === "style"),
     null,
   );
+});
+
+/** 最小 locale 服务：注册字典、按当前语言查表、可切语言（复刻 DSH `locale` 的查找语义）。 */
+function createLocaleService(active = "zh") {
+  const namespaces = new Map();
+  const listeners = new Set();
+  let snapshot = { active, revision: 0 };
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    register(namespace, locale, dictionary) {
+      const locales = namespaces.get(namespace) ?? new Map();
+      locales.set(locale, dictionary);
+      namespaces.set(namespace, locales);
+      return () => locales.delete(locale);
+    },
+    bind(namespace) {
+      return (key, params) => {
+        for (const locale of [snapshot.active, "en"]) {
+          const template = namespaces.get(namespace)?.get(locale)?.[key];
+          if (template !== undefined) {
+            if (params === undefined) return template;
+            return template.replace(/\{(\w+)\}/gu, (match, name) =>
+              name in params ? String(params[name]) : match,
+            );
+          }
+        }
+        return key;
+      };
+    },
+    setActive(locale) {
+      snapshot = { active: locale, revision: snapshot.revision + 1 };
+      for (const fn of listeners) fn();
+    },
+  };
+}
+
+test("字典：中英键集一致、占位一致、没有空文案", () => {
+  const { dictionaries } = loadClient().plugin.__internals;
+  const zhKeys = Object.keys(dictionaries.zh).sort();
+  const enKeys = Object.keys(dictionaries.en).sort();
+  assert.deepEqual(enKeys, zhKeys, "英文必须是中文键集的完整镜像");
+  for (const key of zhKeys) {
+    assert.notEqual(dictionaries.zh[key].trim(), "", `中文文案为空：${key}`);
+    assert.notEqual(dictionaries.en[key].trim(), "", `英文文案为空：${key}`);
+    const placeholders = (text) => [...text.matchAll(/\{(\w+)\}/gu)].map((m) => m[1]).sort();
+    assert.deepEqual(
+      placeholders(dictionaries.en[key]),
+      placeholders(dictionaries.zh[key]),
+      `占位符不一致：${key}`,
+    );
+  }
+});
+
+test("locale 服务：注册字典，切到英文后标题与文案跟着变", () => {
+  const loaded = loadClient();
+  const service = createLocaleService("zh");
+  const ctx = {
+    get: (name) => (name === "locale" ? service : undefined),
+    effect: (run) => run(),
+    slots: { inject: (key, run) => run(), register: () => ({}) },
+    sidebarRightTabs: { register: () => ({}) },
+  };
+  loaded.plugin.apply(ctx);
+  const { t } = loaded.plugin.__internals;
+  assert.equal(t("tab.title"), "预览");
+  assert.equal(t("address.portInvalid", { port: "99999" }), "端口无效：99999");
+  service.setActive("en");
+  assert.equal(t("tab.title"), "Preview");
+  assert.equal(t("toolbar.back"), "Back");
+  assert.equal(
+    t("address.portInvalid", { port: "99999" }),
+    "Invalid port: 99999",
+    "占位符必须按当前语言替换",
+  );
+});
+
+test("没有该语言的字典时回退英文，缺失的键原样返回", () => {
+  const loaded = loadClient();
+  const service = createLocaleService("ja");
+  loaded.plugin.apply({
+    get: (name) => (name === "locale" ? service : undefined),
+    effect: (run) => run(),
+    slots: { inject: (key, run) => run(), register: () => ({}) },
+    sidebarRightTabs: { register: () => ({}) },
+  });
+  const { t } = loaded.plugin.__internals;
+  assert.equal(t("tab.title"), "Preview", "ja 没有字典时落到英文");
+  assert.equal(t("no.such.key"), "no.such.key");
 });

@@ -292,6 +292,15 @@ let llmConfig: LlmConfig | undefined;
 let resolveLlm: (() => void) | undefined;
 /** 页面下发的 host 级外网配置（wisp servers）；所有 runtime-host 共用。 */
 let networkConfig: { readonly servers: readonly string[] } | undefined;
+/** 与页面/运行时同一套 wisp 地址规则：`^wss?://` 且能解析出 host。 */
+const isWispServerUrl = (value: string): boolean => {
+  if (!/^wss?:\/\//iu.test(value)) return false;
+  try {
+    return new URL(value).host !== "";
+  } catch {
+    return false;
+  }
+};
 const llmReady = new Promise<void>((resolve) => {
   resolveLlm = resolve;
 });
@@ -306,11 +315,16 @@ scope.addEventListener("message", (event) => {
     servers?: readonly string[];
   };
   if (data?.type === "dshweb-network" && Array.isArray(data.servers)) {
-    networkConfig = {
-      servers: data.servers.filter(
-        (server): server is string => typeof server === "string" && server !== "",
-      ),
-    };
+    const servers = data.servers.filter(
+      (server): server is string => typeof server === "string" && isWispServerUrl(server),
+    );
+    if (servers.length !== data.servers.length) {
+      console.warn(
+        `[host-worker] ignored ${String(data.servers.length - servers.length)} invalid wisp server URL(s); ` +
+          "expected absolute ws:// or wss:// URLs",
+      );
+    }
+    networkConfig = { servers };
   }
   if (data?.type === "dshweb-machine-ready") resolveMachineReady?.();
   // 页面 teardown 通知（可选协议点位）：dedicated Worker 收不到 `pagehide`，所以页面

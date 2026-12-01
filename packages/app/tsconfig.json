@@ -4,7 +4,11 @@
     "allowImportingTsExtensions": true,
     "jsx": "react-jsx",
     "lib": ["ES2023", "DOM", "DOM.Iterable", "DOM.AsyncIterable"],
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "@dshweb/plugin-kit": ["../plugin-kit/src/index.tsx"],
+      "@dshweb/page-config": ["../page-config/src/index.ts"]
+    }
   },
   "include": ["src/**/*.ts", "src/**/*.tsx", "build/**/*.ts", "sw.ts", "vite.config.ts"]
 }

@@ -105,6 +105,7 @@ export async function buildClientBundles(
       resolve: {
         alias: {
           "@dshweb/plugin-kit": join(REPO, "packages", "plugin-kit", "src", "index.tsx"),
+          "@dshweb/page-config": join(REPO, "packages", "page-config", "src", "index.ts"),
         },
       },
       moduleTypes: { ".css": "text" },

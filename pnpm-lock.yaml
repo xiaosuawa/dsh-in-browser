@@ -48,6 +48,12 @@ importers:
       '@dshweb/node-runtime':
         specifier: workspace:*
         version: link:../node-runtime
+      '@dshweb/page-config':
+        specifier: workspace:*
+        version: link:../page-config
+      '@dshweb/plugin-kit':
+        specifier: workspace:*
+        version: link:../plugin-kit
       '@dshweb/runtime':
         specifier: workspace:*
         version: link:../runtime
@@ -126,6 +132,15 @@ importers:
         specifier: ^0.28.2
         version: 0.28.2
 
+  packages/page-config:
+    dependencies:
+      '@dshweb/plugin-kit':
+        specifier: workspace:*
+        version: link:../plugin-kit
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
+
   packages/plugin-files:
     devDependencies:
       '@codemirror/commands':
@@ -162,11 +177,25 @@ importers:
         specifier: ^6.0.1
         version: 6.0.2
 
-  packages/plugin-kit: {}
+  packages/plugin-kit:
+    dependencies:
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
 
   packages/plugin-preview: {}
 
-  packages/plugin-status: {}
+  packages/plugin-status:
+    dependencies:
+      '@dshweb/page-config':
+        specifier: workspace:*
+        version: link:../page-config
+      '@dshweb/plugin-kit':
+        specifier: workspace:*
+        version: link:../plugin-kit
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
 
   packages/runtime:
     dependencies:

@@ -4,12 +4,9 @@ import {
   BASE_CSS,
   Button,
   Card,
-  ChoiceGroup,
-  Field,
   Meter,
   Row,
   Sparkline,
-  Switch,
   Tabs,
   formatBytes,
   formatClock,
@@ -19,16 +16,16 @@ import {
   formatUptime,
   pick,
 } from "@dshweb/plugin-kit";
+import { SETTINGS_CSS, SettingsPane } from "@dshweb/page-config";
 import { errorText, resolveControl, type Control } from "./api.ts";
 import {
-  PHASE_TEXT,
-  RESTART_LABELS,
-  TABS,
   describeStatus,
   draftFromConfig,
   draftToPatch,
-  isDraftDirty,
   parseServers,
+  phaseLabel,
+  restartLabel,
+  tabs,
   validateDraft,
   type ConfigState,
   type Draft,
@@ -38,29 +35,13 @@ import {
 } from "./model.ts";
 import statusCss from "./styles.css";
 import { AboutPane } from "./about.tsx";
+import { currentLocale, t } from "./i18n.ts";
 
 export const STYLE_ID = "@dshweb/status/SettingsSection.module.css";
 export const POLL_INTERVAL_MS = 2000;
 export const HISTORY_LIMIT = 60;
-export const CONTROL_MISSING =
-  "control plane unavailable: cannot read parent.__dshwebBridge.control. " +
-  "This plugin needs the DSHWeb page shell; a standalone DSH frontend has no such bridge.";
-
-/**
- * tailnet 状态的中文短标签（`status.network.tailscale.status.state`）。
- *
- * 未知值原样交给调用方兜底（`?? "已启用"`），不猜。
- */
-const TAILSCALE_ASIDE: Record<string, string> = {
-  idle: "未启动",
-  starting: "启动中",
-  "needs-login": "等待登录",
-  "needs-machine-auth": "等待设备授权",
-  connecting: "连接中",
-  running: "已连接",
-  stopped: "已停止",
-  "logged-out": "已登出",
-};
+/** 控制面缺席时的诊断文案键（`__internals.CONTROL_MISSING` 保留，值改为字典键）。 */
+export const CONTROL_MISSING = "control.missing";
 
 interface HistoryPoint {
   readonly t: number;
@@ -129,27 +110,29 @@ function OverviewPane(props: {
   const sampled = guest === null ? null : guest.sampled === true;
   const sampleNote =
     sampled === false
-      ? `未采样：${pick(guest?.error, "guest 没有响应")}`
+      ? t("overview.sample.failed", { error: pick(guest?.error, t("overview.sample.noGuest")) })
       : sampled === null
         ? props.metricsError !== null
-          ? `未采样：${props.metricsError}`
-          : "等待机器启动…"
+          ? t("overview.sample.failed", { error: props.metricsError })
+          : t("overview.sample.waiting")
         : null;
 
   const cpuCard = (
     <MetricCard
       metric="cpu"
-      title="CPU"
-      aside={status?.vm ? `${String(status.vm.cpus ?? "—")} vCPU` : undefined}
+      title={t("overview.cpu.title")}
+      aside={
+        status?.vm ? t("overview.cpu.cores", { count: String(status.vm.cpus ?? "—") }) : undefined
+      }
       value={cpuPct === null ? "—" : String(Math.round(cpuPct))}
       unit={cpuPct === null ? undefined : "%"}
-      foot={sampleNote ?? "guest 繁忙度 · 每 2 秒采样"}
+      foot={sampleNote ?? t("overview.cpu.foot")}
     >
       <Sparkline
         points={history}
         get={(point) => point.cpu}
-        label="CPU 使用率（最近 2 分钟）"
-        emptyText="还没有 CPU 样本"
+        label={t("overview.cpu.spark")}
+        emptyText={t("overview.cpu.empty")}
       />
     </MetricCard>
   );
@@ -157,23 +140,25 @@ function OverviewPane(props: {
   const memCard = (
     <MetricCard
       metric="memory"
-      title="内存"
-      aside={memTotal === null ? undefined : `${formatGiB(memTotal)} 总量`}
+      title={t("overview.memory.title")}
+      aside={
+        memTotal === null ? undefined : t("overview.memory.total", { size: formatGiB(memTotal) })
+      }
       value={memUsed === null ? "—" : formatGiB(memUsed)}
       unit={memTotal === null ? undefined : `/ ${formatGiB(memTotal)}`}
       foot={
         sampleNote ??
         (memUsed !== null && memTotal !== null
-          ? `可用 ${formatGiB(Math.max(0, memTotal - memUsed))}`
-          : "guest 可用内存")
+          ? t("overview.memory.free", { size: formatGiB(Math.max(0, memTotal - memUsed)) })
+          : t("overview.memory.foot"))
       }
     >
-      <Meter used={memUsed ?? 0} total={memTotal ?? 0} label="内存占用" />
+      <Meter used={memUsed ?? 0} total={memTotal ?? 0} label={t("overview.memory.meter")} />
       <Sparkline
         points={history}
         get={(point) => point.mem}
-        label="内存占用率（最近 2 分钟）"
-        emptyText="还没有内存样本"
+        label={t("overview.memory.spark")}
+        emptyText={t("overview.memory.empty")}
       />
     </MetricCard>
   );
@@ -181,21 +166,29 @@ function OverviewPane(props: {
   const diskCard = (
     <MetricCard
       metric="disk"
-      title="数据盘"
-      aside={diskMode === "persistent" ? "持久盘" : diskMode === "snapshot" ? "临时盘" : undefined}
+      title={t("overview.disk.title")}
+      aside={
+        diskMode === "persistent"
+          ? t("overview.disk.persistent")
+          : diskMode === "snapshot"
+            ? t("overview.disk.snapshot")
+            : undefined
+      }
       value={diskUsed === null ? "—" : formatGiB(diskUsed)}
       unit={diskTotal === null ? undefined : `/ ${formatGiB(diskTotal)}`}
       foot={
         sampleNote ??
-        (diskMode === "persistent" ? "只增不减；导出只含已提交块" : "临时盘：改动不会保留")
+        (diskMode === "persistent"
+          ? t("overview.disk.footPersistent")
+          : t("overview.disk.footSnapshot"))
       }
     >
-      <Meter used={diskUsed ?? 0} total={diskTotal ?? 0} label="数据盘占用" />
+      <Meter used={diskUsed ?? 0} total={diskTotal ?? 0} label={t("overview.disk.meter")} />
       <Sparkline
         points={history}
         get={(point) => point.disk}
-        label="数据盘占用率（最近 2 分钟）"
-        emptyText="还没有数据盘样本"
+        label={t("overview.disk.spark")}
+        emptyText={t("overview.disk.empty")}
       />
     </MetricCard>
   );
@@ -203,16 +196,19 @@ function OverviewPane(props: {
   const netCard = (
     <MetricCard
       metric="network"
-      title="网络"
-      aside={networkApplied ? "wisp" : "关闭"}
-      value={net === null ? "—" : `↓ ${formatBytes(net.rx)}`}
-      unit={net === null ? undefined : `↑ ${formatBytes(net.tx)}`}
+      title={t("overview.network.title")}
+      aside={networkApplied ? t("overview.network.applied") : t("overview.network.off")}
+      value={net === null ? "—" : t("overview.network.rx", { value: formatBytes(net.rx) })}
+      unit={net === null ? undefined : t("overview.network.tx", { value: formatBytes(net.tx) })}
       foot={
         net === null
           ? networkApplied
-            ? "wisp 已接线，但还没有流量计数"
-            : "未启用；可在「设置」里配置 wisp"
-          : `TCP ${String(net.tcpOpened)} · DNS ${String(net.dns)}`
+            ? t("overview.network.footNoTraffic")
+            : t("overview.network.footOff")
+          : t("overview.network.footCounters", {
+              tcp: String(net.tcpOpened),
+              dns: String(net.dns),
+            })
       }
     />
   );
@@ -220,18 +216,30 @@ function OverviewPane(props: {
   const extras: Array<{ label: string; value: string }> = [];
   if (metrics !== null) {
     extras.push({
-      label: "块 I/O",
-      value: `读 ${formatBytes(metrics.block.readBytes)} · 写 ${formatBytes(metrics.block.writeBytes)}`,
+      label: t("overview.extras.blockIo"),
+      value: t("overview.extras.blockIoValue", {
+        read: formatBytes(metrics.block.readBytes),
+        write: formatBytes(metrics.block.writeBytes),
+      }),
     });
     extras.push({
-      label: "块请求",
-      value: `${String(metrics.block.reads)} 读 / ${String(metrics.block.writes)} 写`,
+      label: t("overview.extras.requests"),
+      value: t("overview.extras.requestsValue", {
+        reads: String(metrics.block.reads),
+        writes: String(metrics.block.writes),
+      }),
     });
-    extras.push({ label: "内核任务切换", value: String(metrics.kernel.switches) });
+    extras.push({
+      label: t("overview.extras.switches"),
+      value: String(metrics.kernel.switches),
+    });
     if (metrics.vsock !== null) {
       extras.push({
-        label: "vsock",
-        value: `${String(metrics.vsock.open)} 个打开 / ${String(metrics.vsock.connected)} 次连接`,
+        label: t("overview.extras.vsock"),
+        value: t("overview.extras.vsockValue", {
+          open: String(metrics.vsock.open),
+          connected: String(metrics.vsock.connected),
+        }),
       });
     }
   }
@@ -247,15 +255,17 @@ function OverviewPane(props: {
 
       <Card
         dataGroup="运行状态"
-        title="运行状态"
+        title={t("overview.runtime.title")}
         aside={
           typeof status?.timestamp === "number"
-            ? `快照 ${formatClock(status.timestamp)}`
+            ? t("overview.runtime.snapshot", {
+                time: formatClock(status.timestamp, currentLocale()),
+              })
             : undefined
         }
       >
         {description.runtime.length === 0 ? (
-          <p className="dshweb-kit__hint">正在读取状态…</p>
+          <p className="dshweb-kit__hint">{t("overview.runtime.empty")}</p>
         ) : (
           <div className="dshweb-kit__rows">
             {description.runtime.map((row) => (
@@ -273,10 +283,10 @@ function OverviewPane(props: {
 
       <Card
         dataGroup="启动耗时"
-        title="启动耗时"
+        title={t("overview.boot.title")}
         aside={
           typeof status?.boot?.assetsMs === "number"
-            ? `资源 ${formatDuration(status.boot.assetsMs)}`
+            ? t("overview.boot.assets", { duration: formatDuration(status.boot.assetsMs, t) })
             : undefined
         }
       >
@@ -291,13 +301,13 @@ function OverviewPane(props: {
         {description.phases.length === 0 ? null : (
           <details className="dshweb-status__details">
             <summary className="dshweb-status__summary">
-              启动阶段（{description.phases.length}）
+              {t("overview.boot.phases", { count: description.phases.length })}
             </summary>
             <ul className="dshweb-status__phaseList">
               {description.phases.map((phase, index) => (
                 <li key={index}>
                   <span>{phase.phase + (phase.detail ? ` · ${phase.detail}` : "")}</span>
-                  <span>{formatDuration(phase.atMs)}</span>
+                  <span>{formatDuration(phase.atMs, t)}</span>
                 </li>
               ))}
             </ul>
@@ -305,7 +315,7 @@ function OverviewPane(props: {
         )}
         {extras.length === 0 ? null : (
           <details className="dshweb-status__details">
-            <summary className="dshweb-status__summary">更多指标（块 I/O / 内核计数）</summary>
+            <summary className="dshweb-status__summary">{t("overview.extras.summary")}</summary>
             <div className="dshweb-kit__rows" style={{ marginTop: 6 }}>
               {extras.map((row) => (
                 <Row key={row.label} label={row.label} value={row.value} mono />
@@ -314,464 +324,6 @@ function OverviewPane(props: {
           </details>
         )}
       </Card>
-    </div>
-  );
-}
-
-interface SettingsProps {
-  readonly draft: Draft | null;
-  readonly configState: ConfigState | null;
-  readonly configError: string | null;
-  readonly status: MachineStatus | null;
-  readonly busy: string | null;
-  readonly probes: readonly ProbeResult[] | null;
-  readonly onDraft: (draft: Draft) => void;
-  readonly onSave: (draft: Draft) => void;
-  readonly onReset: () => void;
-  readonly onProbe: () => void;
-}
-
-function SettingsPane(props: SettingsProps): ReactNode {
-  const { draft, configState, status } = props;
-  if (draft === null || configState === null) {
-    return (
-      <div className="dshweb-status__panel" role="tabpanel" data-dshweb-pane="settings">
-        <p className="dshweb-kit__hint">{props.configError ?? "正在读取页面配置…"}</p>
-      </div>
-    );
-  }
-  const issues = validateDraft(draft);
-  const issueOf = (field: string): string | undefined =>
-    issues.find((issue) => issue.field === field)?.message;
-  const update = (patch: Partial<Draft>): void => {
-    props.onDraft({ ...draft, ...patch });
-  };
-  const dirty = isDraftDirty(draft, configState.config);
-  const restartKeys = configState.restartRequired;
-  const suggested =
-    typeof navigator !== "undefined" && typeof navigator.hardwareConcurrency === "number"
-      ? Math.max(1, Math.min(4, Math.floor(navigator.hardwareConcurrency / 2)))
-      : null;
-
-  const cpuOptions = [1, 2, 4, 8].map((value) => ({ value, label: String(value) }));
-  if (!cpuOptions.some((option) => option.value === draft.cpus) && Number.isInteger(draft.cpus)) {
-    cpuOptions.push({ value: draft.cpus, label: String(draft.cpus) });
-  }
-  const memoryOptions = [1024, 2048, 4096, 8192].map((value) => ({
-    value,
-    label: `${value / 1024} GiB`,
-  }));
-  if (
-    !memoryOptions.some((option) => option.value === draft.memoryMiB) &&
-    Number.isInteger(draft.memoryMiB)
-  ) {
-    memoryOptions.push({ value: draft.memoryMiB, label: formatGiB(draft.memoryMiB) });
-  }
-
-  const actualCpus = status?.vm?.cpus ?? null;
-  const actualMemory = status?.vm?.memoryMiB ?? null;
-  const actualDisk = status?.dataDisk?.sizeMiB ?? null;
-  const actualNetwork = status?.network ?? null;
-  const routeCount = Object.keys(actualNetwork?.routes ?? {}).length;
-  let networkHint =
-    actualNetwork === null
-      ? "启动时应用；DSH 的 JS 本身在浏览器里跑，这只影响 guest 命令与宿主 Node 的出口。"
-      : actualNetwork.applied === true
-        ? (actualNetwork.servers?.length ?? 0) === 0 && routeCount > 0
-          ? `本次启动只启用了 HTTP 路由回退 · ${String(routeCount)} 条（仅 HTTP:80）`
-          : `本次启动已启用 wisp · ${String(actualNetwork.servers?.length ?? 0)} 个服务器` +
-            (routeCount > 0 ? ` + ${String(routeCount)} 条 HTTP 路由` : "")
-        : actualNetwork.mode === "wisp"
-          ? "本次启动没有真正装上 wisp 网卡（缺少服务器或重启后生效）"
-          : "本次启动关闭";
-  if (actualNetwork?.source === "url") {
-    networkHint += "；本次由 URL 覆盖，保存的配置未生效";
-  }
-
-  // tailnet：配置在页面、状态在 VM 里的节点上（页面只拿得到裁剪后的快照）。
-  const actualTailscale = actualNetwork?.tailscale ?? null;
-  const node = actualTailscale?.status ?? null;
-  const tailscaleState = node?.state ?? null;
-  let tailscaleHint =
-    actualTailscale === null || actualTailscale.enabled !== true
-      ? "关闭：guest 不加入 tailnet。配置为启动参数，保存后需重启。"
-      : node === null
-        ? "已启用，但 VM 还没起来（或本次启动没装上节点）。"
-        : `本次启动：${TAILSCALE_ASIDE[tailscaleState ?? ""] ?? "未知状态"}` +
-          ((node.addresses ?? []).length === 0 ? "" : ` · ${(node.addresses ?? []).join(", ")}`) +
-          (node.exitNode === null || node.exitNode === undefined
-            ? ""
-            : node.exitNode.usable === false
-              ? ` · 出口节点不可用（${node.exitNode.reason ?? "原因未知"}）`
-              : ` · 出口节点 ${node.exitNode.selected ?? ""}`) +
-          (node.error === undefined ? "" : ` · ${node.error}`);
-
-  const probeList =
-    props.probes !== null && props.probes.length > 0 ? (
-      <div className="dshweb-status__probeList">
-        {props.probes.map((result) => (
-          <div key={result.server} className="dshweb-status__probe">
-            <span className={result.ok ? "dshweb-status__probeOk" : "dshweb-status__probeBad"}>
-              {result.ok ? "可连接" : "失败"}
-            </span>
-            <span className="dshweb-kit__mono">{result.server}</span>
-            <span className="dshweb-kit__hint">
-              {result.ok ? formatDuration(result.ms) : pick(result.error, "未知错误")}
-            </span>
-          </div>
-        ))}
-      </div>
-    ) : null;
-
-  return (
-    <div className="dshweb-status__panel" role="tabpanel" data-dshweb-pane="settings">
-      {configState.warnings.length === 0 ? null : (
-        <div className="dshweb-status__bannerStack">
-          {configState.warnings.map((warning, index) => (
-            <Banner key={index} kind="warn">
-              {warning}
-            </Banner>
-          ))}
-        </div>
-      )}
-
-      <Card dataGroup="计算" title="计算">
-        <div className="dshweb-status__settingsGroup">
-          <div className="dshweb-status__settingRow">
-            <div className="dshweb-status__settingRowLabel">
-              <b>vCPU</b>
-              <span>
-                {actualCpus === null ? "本次启动：—" : `本次启动：${String(actualCpus)} 核`}
-              </span>
-            </div>
-            <Field
-              dataField="cpus"
-              label="分配核数"
-              value={`${String(draft.cpus)} 核`}
-              hint={`guest 只做文件与进程后端；${
-                suggested === null
-                  ? "建议不超过宿主线程数的一半。"
-                  : `建议 ${String(suggested)} 核（宿主 ${String(navigator.hardwareConcurrency)} 线程）。`
-              }`}
-              error={issueOf("cpus")}
-            >
-              <ChoiceGroup
-                label="vCPU"
-                field="cpus"
-                value={draft.cpus}
-                options={cpuOptions}
-                onChange={(value) => {
-                  update({ cpus: value });
-                }}
-              />
-            </Field>
-          </div>
-
-          <div className="dshweb-status__settingRow">
-            <div className="dshweb-status__settingRowLabel">
-              <b>内存</b>
-              <span>
-                {actualMemory === null ? "本次启动：—" : `本次启动：${formatGiB(actualMemory)}`}
-              </span>
-            </div>
-            <Field
-              dataField="memory"
-              label="guest 内存"
-              value={formatGiB(draft.memoryMiB)}
-              hint="分配失败时内核会回退到更小的内存；实际值以概览为准。"
-              error={issueOf("memory")}
-            >
-              <ChoiceGroup
-                label="内存"
-                field="memory"
-                value={draft.memoryMiB}
-                options={memoryOptions}
-                onChange={(value) => {
-                  update({ memoryMiB: value });
-                }}
-              />
-            </Field>
-          </div>
-        </div>
-      </Card>
-
-      <Card dataGroup="数据盘" title="数据盘">
-        <div className="dshweb-status__settingRow">
-          <div className="dshweb-status__settingRowLabel">
-            <b>容量</b>
-            <span>{actualDisk === null ? "当前：—" : `当前盘：${formatGiB(actualDisk)}`}</span>
-          </div>
-          <Field
-            dataField="disk"
-            label="数据盘大小"
-            hint="/data 持久化在本浏览器；盘只增不减，新盘是稀疏文件，占用按实际写入计算。"
-            error={issueOf("disk")}
-          >
-            <div className="dshweb-kit__actions">
-              <input
-                className="dshweb-kit__input"
-                style={{ maxWidth: 140 }}
-                type="number"
-                min={4}
-                max={64}
-                step={1}
-                value={draft.dataDiskGiB}
-                aria-label="数据盘大小（GiB）"
-                data-dshweb-input="disk-size"
-                onChange={(event) => {
-                  update({ dataDiskGiB: Number(event.target.value) });
-                }}
-              />
-              <span className="dshweb-kit__value">GiB</span>
-            </div>
-          </Field>
-        </div>
-      </Card>
-
-      <Card
-        dataGroup="网络"
-        title="网络"
-        aside={actualNetwork?.applied === true ? "wisp 已生效" : undefined}
-      >
-        <div className="dshweb-status__settingsGroup">
-          <div className="dshweb-status__settingRow">
-            <div className="dshweb-status__settingRowLabel">
-              <b>wisp 网络</b>
-              <span>{draft.networkMode === "wisp" ? "已启用" : "已关闭"}</span>
-            </div>
-            <div className="dshweb-kit__field">
-              <div className="dshweb-kit__actions">
-                <Switch
-                  checked={draft.networkMode === "wisp"}
-                  label="启用 wisp 网络"
-                  dataField="network"
-                  onChange={(checked) => {
-                    update({ networkMode: checked ? "wisp" : "off" });
-                  }}
-                />
-                <span className="dshweb-kit__hint">
-                  {draft.networkMode === "wisp"
-                    ? "经 wisp 服务器为 guest 与宿主 Node 提供出口"
-                    : "guest 不装网卡"}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {draft.networkMode === "wisp" ? (
-            <div className="dshweb-kit__field" data-dshweb-field="servers">
-              <span className="dshweb-kit__label">wisp 服务器</span>
-              <textarea
-                className="dshweb-kit__textarea"
-                value={draft.wispText}
-                placeholder="wss://wisp.example.com/"
-                spellCheck={false}
-                aria-label="wisp 服务器地址（每行一个）"
-                onChange={(event) => {
-                  update({ wispText: event.target.value });
-                }}
-              />
-              <p className="dshweb-kit__hint">多个地址每行一个；启动时竞速。最多 8 个。</p>
-              {issueOf("servers") === undefined ? null : (
-                <p className="dshweb-kit__error" role="alert">
-                  {issueOf("servers")}
-                </p>
-              )}
-            </div>
-          ) : null}
-
-          <p className="dshweb-kit__hint">{networkHint}</p>
-          {draft.networkMode === "wisp" ? (
-            <div className="dshweb-kit__actions">
-              <Button
-                variant="secondary"
-                size="small"
-                dataAction="probe"
-                disabled={props.busy !== null}
-                onClick={props.onProbe}
-              >
-                {props.busy === "probe" ? "测试中…" : "测试连接"}
-              </Button>
-              <span className="dshweb-kit__hint">
-                从页面发起 WebSocket 握手；能连上不等于内核一定能经它出网。
-              </span>
-            </div>
-          ) : null}
-          {probeList}
-        </div>
-      </Card>
-
-      <Card
-        dataGroup="tailnet"
-        title="Tailscale"
-        aside={
-          actualTailscale?.enabled === true
-            ? (TAILSCALE_ASIDE[tailscaleState ?? ""] ?? "已启用")
-            : undefined
-        }
-      >
-        <div className="dshweb-status__settingsGroup">
-          <div className="dshweb-status__settingRow">
-            <div className="dshweb-status__settingRowLabel">
-              <b>加入 tailnet</b>
-              <span>{draft.tailscaleEnabled ? "已启用" : "已关闭"}</span>
-            </div>
-            <div className="dshweb-kit__field">
-              <div className="dshweb-kit__actions">
-                <Switch
-                  checked={draft.tailscaleEnabled}
-                  label="加入 tailnet"
-                  dataField="tailscale"
-                  onChange={(checked) => {
-                    update({ tailscaleEnabled: checked });
-                  }}
-                />
-                <span className="dshweb-kit__hint">
-                  {draft.tailscaleEnabled
-                    ? "guest 加入 tailnet：拿到 100.x 地址，tailnet 里的设备可直连 guest 里监听 0.0.0.0 的服务"
-                    : "不加入 tailnet"}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {draft.tailscaleEnabled ? (
-            <>
-              <div className="dshweb-kit__field" data-dshweb-field="tailscaleAuthKey">
-                <span className="dshweb-kit__label">pre-auth key</span>
-                <input
-                  className="dshweb-kit__input"
-                  type="password"
-                  value={draft.tailscaleAuthKey}
-                  placeholder="tskey-auth-…（留空则首次启动交互登录）"
-                  spellCheck={false}
-                  aria-label="Tailscale pre-auth key"
-                  onChange={(event) => {
-                    update({ tailscaleAuthKey: event.target.value });
-                  }}
-                />
-                <p className="dshweb-kit__hint">
-                  凭据，存在本页 localStorage 里；登录成功后节点身份另存 IndexedDB（不会回到页面）。
-                </p>
-                {issueOf("tailscaleAuthKey") === undefined ? null : (
-                  <p className="dshweb-kit__error" role="alert">
-                    {issueOf("tailscaleAuthKey")}
-                  </p>
-                )}
-              </div>
-
-              <div className="dshweb-kit__field" data-dshweb-field="tailscaleHostname">
-                <span className="dshweb-kit__label">节点名</span>
-                <input
-                  className="dshweb-kit__input"
-                  type="text"
-                  value={draft.tailscaleHostname}
-                  placeholder="留空由 unkernel 决定"
-                  spellCheck={false}
-                  onChange={(event) => {
-                    update({ tailscaleHostname: event.target.value });
-                  }}
-                />
-                {issueOf("tailscaleHostname") === undefined ? null : (
-                  <p className="dshweb-kit__error" role="alert">
-                    {issueOf("tailscaleHostname")}
-                  </p>
-                )}
-              </div>
-
-              <div className="dshweb-kit__field" data-dshweb-field="tailscaleExitNode">
-                <span className="dshweb-kit__label">出口节点</span>
-                <input
-                  className="dshweb-kit__input"
-                  type="text"
-                  value={draft.tailscaleExitNode}
-                  placeholder="my-server 或 100.x.y.z（留空 = 不用）"
-                  spellCheck={false}
-                  onChange={(event) => {
-                    update({ tailscaleExitNode: event.target.value });
-                  }}
-                />
-                <p className="dshweb-kit__hint">
-                  选中后 guest 的非 tailnet 流量与 DNS 都走它；它不可用时这部分如实被拒。
-                </p>
-              </div>
-
-              <div className="dshweb-kit__field">
-                <div className="dshweb-kit__actions">
-                  <Switch
-                    checked={draft.tailscaleAcceptRoutes}
-                    label="接受子网路由"
-                    dataField="tailscaleAcceptRoutes"
-                    onChange={(checked) => {
-                      update({ tailscaleAcceptRoutes: checked });
-                    }}
-                  />
-                  <span className="dshweb-kit__hint">
-                    接受 peer 通告的子网路由（tailscaled 的 --accept-routes）
-                  </span>
-                </div>
-              </div>
-
-              <div className="dshweb-kit__field" data-dshweb-field="tailscaleControlURL">
-                <span className="dshweb-kit__label">control 地址</span>
-                <input
-                  className="dshweb-kit__input"
-                  type="text"
-                  value={draft.tailscaleControlURL}
-                  placeholder="留空用 Tailscale 官方；headscale 填它的 server_url"
-                  spellCheck={false}
-                  onChange={(event) => {
-                    update({ tailscaleControlURL: event.target.value });
-                  }}
-                />
-                {issueOf("tailscaleControlURL") === undefined ? null : (
-                  <p className="dshweb-kit__error" role="alert">
-                    {issueOf("tailscaleControlURL")}
-                  </p>
-                )}
-              </div>
-            </>
-          ) : null}
-
-          <p className="dshweb-kit__hint">{tailscaleHint}</p>
-          {node?.authURL === undefined ? null : (
-            <p className="dshweb-kit__hint">
-              需要登录：
-              <a href={node.authURL} target="_blank" rel="noreferrer">
-                打开 Tailscale 登录
-              </a>
-            </p>
-          )}
-        </div>
-      </Card>
-
-      <div className="dshweb-status__saveBar">
-        <span className="dshweb-status__saveStatus">
-          {dirty
-            ? "有未保存的修改"
-            : restartKeys.length > 0
-              ? "已保存，重启后生效"
-              : "设置已是最新"}
-        </span>
-        <Button
-          variant="secondary"
-          dataAction="reset"
-          disabled={props.busy !== null}
-          onClick={props.onReset}
-        >
-          恢复默认
-        </Button>
-        <Button
-          variant="primary"
-          dataAction="save"
-          disabled={props.busy !== null || !dirty || issues.length > 0}
-          onClick={() => {
-            props.onSave(draft);
-          }}
-        >
-          {props.busy === "save" ? "保存中…" : "保存设置"}
-        </Button>
-      </div>
     </div>
   );
 }
@@ -801,38 +353,38 @@ function DataPane(props: DataProps): ReactNode {
   }> = [];
   if (disk !== null) {
     facts.push({
-      label: "租约模式",
+      label: t("data.lease"),
       value:
         disk.mode === "persistent"
-          ? "持久盘（本页持有租约）"
+          ? t("data.lease.persistent")
           : disk.mode === "snapshot"
-            ? "临时盘（另一标签页持有持久盘）"
+            ? t("data.lease.snapshot")
             : "—",
       tone: disk.mode === "persistent" ? "ok" : disk.mode === "snapshot" ? "warn" : undefined,
     });
     facts.push({
-      label: "持久化",
-      value: disk.persistent === true ? "是" : "否（改动不会保留）",
+      label: t("data.persistedLabel"),
+      value: disk.persistent === true ? t("data.persistedYes") : t("data.persistedNo"),
       tone: disk.persistent === true ? "ok" : "warn",
     });
-    facts.push({ label: "实际容量", value: formatMiB(disk.sizeMiB) });
+    facts.push({ label: t("data.capacity"), value: formatMiB(disk.sizeMiB) });
     facts.push({
-      label: "已用",
+      label: t("data.used"),
       value: typeof guest?.diskUsedMiB === "number" ? formatMiB(guest.diskUsedMiB) : "—",
     });
-    facts.push({ label: "盘身份", value: pick(disk.identity, "—"), mono: true });
+    facts.push({ label: t("data.identity"), value: pick(disk.identity, "—"), mono: true });
     facts.push({
-      label: "存储配额",
+      label: t("data.quotaLabel"),
       value:
         disk.storagePersisted === null
-          ? "未申请（页面还没问 navigator.storage.persist）"
+          ? t("data.quotaUnknown")
           : disk.storagePersisted === true
-            ? "已持久化"
-            : "未持久化",
+            ? t("data.quotaPersisted")
+            : t("data.quotaNotPersisted"),
       tone: disk.storagePersisted === true ? "ok" : undefined,
     });
     if (typeof disk.notice === "string" && disk.notice !== "") {
-      facts.push({ label: "提示", value: disk.notice, tone: "warn" });
+      facts.push({ label: t("data.notice"), value: disk.notice, tone: "warn" });
     }
   }
 
@@ -855,9 +407,9 @@ function DataPane(props: DataProps): ReactNode {
 
   return (
     <div className="dshweb-status__panel" role="tabpanel" data-dshweb-pane="data">
-      <Card dataGroup="数据盘" title="数据盘">
+      <Card dataGroup="数据盘" title={t("data.cardDisk")}>
         {facts.length === 0 ? (
-          <p className="dshweb-kit__hint">正在读取数据盘状态…</p>
+          <p className="dshweb-kit__hint">{t("data.empty")}</p>
         ) : (
           <div className="dshweb-kit__rows">
             {facts.map((row) => (
@@ -873,7 +425,11 @@ function DataPane(props: DataProps): ReactNode {
         )}
       </Card>
 
-      <Card dataGroup="操作" title="操作" aside={props.busy === null ? undefined : "处理中…"}>
+      <Card
+        dataGroup="操作"
+        title={t("data.cardActions")}
+        aside={props.busy === null ? undefined : t("data.busy")}
+      >
         <div className="dshweb-kit__actions" data-dshweb-actions="">
           <Button
             variant="secondary"
@@ -881,7 +437,7 @@ function DataPane(props: DataProps): ReactNode {
             disabled={props.busy !== null}
             onClick={props.onRefresh}
           >
-            刷新
+            {t("data.action.refresh")}
           </Button>
           <Button
             variant="primary"
@@ -889,7 +445,7 @@ function DataPane(props: DataProps): ReactNode {
             disabled={props.busy !== null}
             onClick={props.onExport}
           >
-            {props.busy === "export" ? "导出中…" : "导出数据盘"}
+            {props.busy === "export" ? t("data.action.exportBusy") : t("data.action.export")}
           </Button>
           <Button
             variant="secondary"
@@ -899,7 +455,7 @@ function DataPane(props: DataProps): ReactNode {
               fileRef.current?.click();
             }}
           >
-            {props.busy === "import" ? "导入中…" : "导入数据盘"}
+            {props.busy === "import" ? t("data.action.importBusy") : t("data.action.import")}
           </Button>
           <Button
             variant="danger"
@@ -908,10 +464,10 @@ function DataPane(props: DataProps): ReactNode {
             onClick={clear}
           >
             {props.busy === "clear"
-              ? "清空中…"
+              ? t("data.action.clearBusy")
               : confirmClear
-                ? "确认清空（不可恢复）"
-                : "清空数据"}
+                ? t("data.action.clearConfirm")
+                : t("data.action.clear")}
           </Button>
           {confirmClear ? (
             <Button
@@ -919,7 +475,7 @@ function DataPane(props: DataProps): ReactNode {
               dataAction="clear-cancel"
               onClick={() => setConfirmClear(false)}
             >
-              取消
+              {t("data.action.cancel")}
             </Button>
           ) : null}
           <input
@@ -931,11 +487,7 @@ function DataPane(props: DataProps): ReactNode {
             onChange={onFileChange}
           />
         </div>
-        <p className="dshweb-kit__hint">
-          导出只包含已提交的块（运行中最新写入可能不在文件里）；导入会用 .kwsparse
-          覆盖持久盘并自动重启； 清空复用控制面的 clearData，删除发生在下一次页面启动、创建 Worker
-          之前。
-        </p>
+        <p className="dshweb-kit__hint">{t("data.hint")}</p>
       </Card>
     </div>
   );
@@ -987,7 +539,7 @@ export function StatusSection(): ReactNode {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const control = resolveControl();
     if (control === undefined) {
-      setLoadError(CONTROL_MISSING);
+      setLoadError(t(CONTROL_MISSING));
       return;
     }
     control("status").then(
@@ -1030,7 +582,7 @@ export function StatusSection(): ReactNode {
   useEffect(() => {
     const control = resolveControl();
     if (control === undefined) {
-      setConfigError(CONTROL_MISSING);
+      setConfigError(t(CONTROL_MISSING));
       return undefined;
     }
     let disposed = false;
@@ -1053,16 +605,20 @@ export function StatusSection(): ReactNode {
 
   const requireControl = (): Control | undefined => {
     const control = resolveControl();
-    if (control === undefined) setActionError(CONTROL_MISSING);
+    if (control === undefined) setActionError(t(CONTROL_MISSING));
     return control;
   };
+
+  /** 重启提示里的配置键：标签由共享包（page-config）按当前语言给出。 */
+  const restartLabels = (keys: readonly string[]): string =>
+    keys.map(restartLabel).join(t("list.separator"));
 
   const save = (nextDraft: Draft): void => {
     const control = requireControl();
     if (control === undefined) return;
     const issues = validateDraft(nextDraft);
     if (issues.length > 0) {
-      setActionError(issues[0]?.message ?? "设置不合法");
+      setActionError(issues[0]?.message ?? t("save.invalid"));
       return;
     }
     setBusy("save");
@@ -1076,22 +632,23 @@ export function StatusSection(): ReactNode {
         setDraft(draftFromConfig(result.config));
         const changed = result.changed ?? [];
         if (changed.length === 0) {
-          setNotice({ kind: "info", text: "设置没有变化，无需保存。" });
+          setNotice({ kind: "info", text: t("save.noChanges") });
           return;
         }
         const keys = result.restartRequired ?? [];
-        const suffix = keys.length
-          ? `其中 ${keys.map((key) => RESTART_LABELS[key] ?? key).join("、")} 需要重启页面后生效。`
-          : "已立即生效。";
+        const suffix =
+          keys.length > 0
+            ? t("save.restartSuffix", { keys: restartLabels(keys) })
+            : t("save.immediate");
         setNotice(
           result.persisted === false
-            ? { kind: "warn", text: "已保存，但浏览器拒绝写入 localStorage：只在本次页面存活。" }
-            : { kind: "ok", text: `设置已保存。${suffix}` },
+            ? { kind: "warn", text: t("save.notPersisted") }
+            : { kind: "ok", text: t("save.persisted", { suffix }) },
         );
       },
       (error: unknown) => {
         setBusy(null);
-        setActionError(`保存失败：${errorText(error)}`);
+        setActionError(t("save.failed", { error: errorText(error) }));
       },
     );
   };
@@ -1099,7 +656,7 @@ export function StatusSection(): ReactNode {
   const reset = (): void => {
     if (configState === null) return;
     setDraft(draftFromConfig(configState.defaults));
-    setNotice({ kind: "info", text: "已填入默认值；点「保存设置」后生效。" });
+    setNotice({ kind: "info", text: t("reset.done") });
   };
 
   const restart = (): void => {
@@ -1115,11 +672,11 @@ export function StatusSection(): ReactNode {
     control("restart").then(
       () => {
         setBusy(null);
-        setNotice({ kind: "info", text: "正在重启页面…" });
+        setNotice({ kind: "info", text: t("restart.done") });
       },
       (error: unknown) => {
         setBusy(null);
-        setActionError(`重启失败：${errorText(error)}`);
+        setActionError(t("restart.failed", { error: errorText(error) }));
       },
     );
   };
@@ -1130,7 +687,7 @@ export function StatusSection(): ReactNode {
     if (control === undefined) return;
     const servers = parseServers(draft.wispText);
     if (servers.length === 0) {
-      setActionError("先填写至少一个 wisp 服务器地址");
+      setActionError(t("probe.noServers"));
       return;
     }
     setBusy("probe");
@@ -1144,7 +701,7 @@ export function StatusSection(): ReactNode {
       },
       (error: unknown) => {
         setBusy(null);
-        setActionError(`测试失败：${errorText(error)}`);
+        setActionError(t("probe.failed", { error: errorText(error) }));
       },
     );
   };
@@ -1159,18 +716,18 @@ export function StatusSection(): ReactNode {
       (value) => {
         const result = value as { filename?: string; sizeBytes?: number };
         setBusy(null);
-        setNotice({
-          kind: "ok",
-          text:
-            "已导出数据盘" +
-            (typeof result.filename === "string" ? `：${result.filename}` : "") +
-            (typeof result.sizeBytes === "number" ? `（${formatBytes(result.sizeBytes)}）` : "") +
-            "；下载由页面触发，导出只包含已提交的块。",
-        });
+        const details =
+          (typeof result.filename === "string"
+            ? t("export.filename", { filename: result.filename })
+            : "") +
+          (typeof result.sizeBytes === "number"
+            ? t("export.size", { size: formatBytes(result.sizeBytes) })
+            : "");
+        setNotice({ kind: "ok", text: t("export.done", { details }) });
       },
       (error: unknown) => {
         setBusy(null);
-        setActionError(`导出失败：${errorText(error)}`);
+        setActionError(t("export.failed", { error: errorText(error) }));
       },
     );
   };
@@ -1185,19 +742,21 @@ export function StatusSection(): ReactNode {
       (value) => {
         const result = value as { blocks?: number; sizeBytes?: number };
         setBusy(null);
-        setNotice({
-          kind: "ok",
-          text:
-            "已导入数据盘" +
-            (typeof result.blocks === "number"
-              ? `（${String(result.blocks)} 块${typeof result.sizeBytes === "number" ? ` / ${formatBytes(result.sizeBytes)}` : ""}）`
-              : "") +
-            "；页面即将自动重启。",
-        });
+        const details =
+          typeof result.blocks === "number"
+            ? t("import.details", {
+                blocks: String(result.blocks),
+                size:
+                  typeof result.sizeBytes === "number"
+                    ? t("import.size", { size: formatBytes(result.sizeBytes) })
+                    : "",
+              })
+            : "";
+        setNotice({ kind: "ok", text: t("import.done", { details }) });
       },
       (error: unknown) => {
         setBusy(null);
-        setActionError(`导入失败：${errorText(error)}`);
+        setActionError(t("import.failed", { error: errorText(error) }));
       },
     );
   };
@@ -1214,14 +773,14 @@ export function StatusSection(): ReactNode {
         setBusy(null);
         setNotice({
           kind: "ok",
-          text:
-            "已安排清空：页面将重启并清理数据盘，删除发生在下一次启动、创建 Worker 之前。" +
-            (typeof result.url === "string" ? `（${result.url}）` : ""),
+          text: t("clear.done", {
+            url: typeof result.url === "string" ? t("clear.url", { url: result.url }) : "",
+          }),
         });
       },
       (error: unknown) => {
         setBusy(null);
-        setActionError(`清空失败：${errorText(error)}`);
+        setActionError(t("clear.failed", { error: errorText(error) }));
       },
     );
   };
@@ -1244,7 +803,11 @@ export function StatusSection(): ReactNode {
       disabled={busy !== null}
       onClick={restart}
     >
-      {busy === "restart" ? "重启中…" : confirmRestart ? "确认重启" : "立即重启"}
+      {busy === "restart"
+        ? t("restart.busy")
+        : confirmRestart
+          ? t("restart.confirm")
+          : t("restart.action")}
     </Button>
   );
 
@@ -1252,7 +815,7 @@ export function StatusSection(): ReactNode {
   if (failureText !== null) {
     banners.push(
       <Banner key="failure" kind="bad">
-        页面报告失败：{failureText}
+        {t("banner.failure", { failure: failureText })}
       </Banner>,
     );
   }
@@ -1266,15 +829,14 @@ export function StatusSection(): ReactNode {
   if (loadError !== null) {
     banners.push(
       <Banner key="load" kind="bad">
-        {(status === null ? "" : "状态读取失败（下面保留最后一次成功快照）：") + loadError}
+        {status === null ? loadError : t("banner.loadStale", { error: loadError })}
       </Banner>,
     );
   }
   if (pendingRestart.length > 0) {
     banners.push(
       <Banner key="restart" kind="warn" action={restartAction}>
-        已保存的设置需要重启页面后生效：
-        {pendingRestart.map((key) => RESTART_LABELS[key] ?? key).join("、")}
+        {t("banner.restart", { keys: restartLabels(pendingRestart) })}
       </Banner>,
     );
   }
@@ -1328,30 +890,37 @@ export function StatusSection(): ReactNode {
   }
 
   return (
-    <section className="dshweb-status" data-dshweb-status="" aria-label="DSH in Browser">
+    <section className="dshweb-status" data-dshweb-status="" aria-label={t("head.title")}>
       <style data-plugin-css={STYLE_ID}>{STYLE_TEXT}</style>
       <div className="dshweb-status__head">
-        <h2 className="dshweb-status__title">DSH in Browser</h2>
-        <p className="dshweb-status__intro">
-          浏览器里的 Linux 后端：为 DSH
-          提供文件、进程与网络能力。这里查看运行状态、调整资源与数据盘。
-        </p>
+        <h2 className="dshweb-status__title">{t("head.title")}</h2>
+        <p className="dshweb-status__intro">{t("head.intro")}</p>
         <div className="dshweb-status__meta">
           <span className="dshweb-status__state">
             <i className={`dshweb-status__dot dshweb-status__dot--${phaseTone}`} />
-            {PHASE_TEXT[phase ?? ""] ?? "读取中…"}
+            {phase === null || phase === undefined || phase === ""
+              ? t("head.phaseUnknown")
+              : phaseLabel(phase)}
           </span>
-          <span>运行 {status === null ? "—" : formatUptime(status.uptimeMs)}</span>
-          <span>v{status === null ? "—" : pick(status.version, "dev")}</span>
-          <span>数据盘 {status?.dataDisk ? formatGiB(status.dataDisk.sizeMiB) : "—"}</span>
+          <span>
+            {t("head.uptime", { uptime: status === null ? "—" : formatUptime(status.uptimeMs, t) })}
+          </span>
+          <span>
+            {t("head.version", { version: status === null ? "—" : pick(status.version, "dev") })}
+          </span>
+          <span>
+            {t("head.dataDisk", {
+              size: status?.dataDisk ? formatGiB(status.dataDisk.sizeMiB) : "—",
+            })}
+          </span>
         </div>
       </div>
       {banners.length === 0 ? null : <div className="dshweb-status__bannerStack">{banners}</div>}
-      <Tabs tabs={TABS} active={tab} onChange={setTab} label="DSH in Browser 面板" />
+      <Tabs tabs={tabs()} active={tab} onChange={setTab} label={t("tabs.aria")} />
       {content}
     </section>
   );
 }
 
-/** 导出给测试：样式必须同时包含共享控件与状态页布局。 */
-export const STYLE_TEXT = `${BASE_CSS}\n${statusCss}`;
+/** 导出给测试：样式必须同时包含共享控件、状态页布局与共享设置表单。 */
+export const STYLE_TEXT = `${BASE_CSS}\n${statusCss}\n${SETTINGS_CSS}`;

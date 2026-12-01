@@ -163,6 +163,67 @@ test("loopback 目标保持原生实现（guest 真路径）", async (t) => {
   assert.equal(fetchCalls, 0);
 });
 
+test("在途回退请求占活动计数：响应体读空后释放（短命 CLI 不能提前退出）", async (t) => {
+  t.after(() => uninstallNetworkRouter());
+  uninstallNetworkRouter();
+  const { httpsModule, requireFn } = makeModules();
+  let active = 0;
+  const activity = {
+    ref() {
+      active += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        active -= 1;
+      };
+    },
+  };
+  let deliver;
+  const pending = new Promise((resolve) => {
+    deliver = resolve;
+  });
+  installHttpFetchFallback({ require: requireFn, fetch: () => pending, activity });
+  const request = httpsModule.request({ hostname: "registry.example.test", path: "/pkg" });
+  request.end();
+  // `end()` 里同步进入 dispatch：请求在宿主 fetch 上还挂着，此时进程绝不能看起来"空闲"。
+  assert.equal(active, 1, "请求发出后必须占住事件循环");
+  const responsePromise = new Promise((resolve, reject) => {
+    request.on("response", resolve);
+    request.on("error", reject);
+  });
+  deliver(responseWith("hello"));
+  const response = await responsePromise;
+  // 响应头到了但 body 还没读：真 Node 的 socket 也没关，计数必须继续占着。
+  assert.equal(active, 1, "响应体未读完前仍要占住");
+  assert.equal(await collect(response), "hello");
+  assert.equal(active, 0, "响应体读空后释放");
+});
+
+test("回退请求 abort 立即释放活动计数（不把进程吊住）", async (t) => {
+  t.after(() => uninstallNetworkRouter());
+  uninstallNetworkRouter();
+  const { httpsModule, requireFn } = makeModules();
+  let active = 0;
+  const activity = {
+    ref() {
+      active += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        active -= 1;
+      };
+    },
+  };
+  installHttpFetchFallback({ require: requireFn, fetch: () => new Promise(() => {}), activity });
+  const request = httpsModule.request({ hostname: "hang.example.test", path: "/x" });
+  request.end();
+  assert.equal(active, 1);
+  request.destroy();
+  assert.equal(active, 0, "abort 后必须立即释放");
+});
+
 test("宿主 fetch 失败时抛出可区分的 ERR_FETCH_FALLBACK", async (t) => {
   t.after(() => uninstallNetworkRouter());
   uninstallNetworkRouter();

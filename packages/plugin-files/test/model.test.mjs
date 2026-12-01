@@ -2,8 +2,9 @@
  * `@dshweb/files` 的契约测试：用 Node `vm` 跑构建产物 `lib/client.js`（经典脚本）。
  *
  * 覆盖注册契约（`kind: "files"` + `priority: "extension"` 接管官方文件页，body/title 注册
- * 在我们的 id 下，父窗口的 `dshweb-open-path` 消息会打开文件页并派发路径）与纯函数
- * （路径/面包屑、排序、副本命名、时间/大小格式化、UTF-8 判定、行数）。
+ * 在我们的 id 下，父窗口的 `dshweb-open-path` 消息会打开文件页并派发路径）、纯函数
+ * （路径/面包屑、排序、副本命名、时间/大小格式化、UTF-8 判定、行数），以及 i18n
+ * （中英字典键集/占位一致、`locale` 服务注册与切语言、未知语言回退英文）。
  * 不渲染组件，DOM 只是让 CodeMirror 的模块初始化通过；真交互不在本仓库提交。
  */
 import assert from "node:assert/strict";
@@ -80,7 +81,7 @@ function loadBundle() {
       removeEventListener() {},
       querySelector: () => null,
     },
-    navigator: { userAgent: "node", platform: "linux" },
+    navigator: { userAgent: "node", platform: "linux", language: "zh-CN", languages: ["zh-CN"] },
     localStorage: { getItem: () => null, setItem() {} },
     requestAnimationFrame: (callback) => setTimeout(callback, 0),
     cancelAnimationFrame: clearTimeout,
@@ -102,10 +103,16 @@ const { module: files, parentWindow, windowListeners } = loadBundle();
 
 test("client bundle exposes the plugin surface", () => {
   assert.equal(typeof files.apply, "function");
+  // 只声明真实的静态依赖：`locale` 是可选服务，不能进 inject（否则没有它的组合直接不激活）。
   assert.deepEqual([...files.inject], ["slots", "sidebarRightTabs", "sidebarRight"]);
   assert.equal(files.__internals.PLUGIN_ID, "@dshweb/files");
   assert.equal(files.__internals.FILES_KIND, "files");
   assert.equal(typeof files.__internals.FilesPanel, "function");
+  // i18n 测试面：翻译入口、命名空间、语言桥与两份字典。
+  assert.equal(files.__internals.NS, "dshweb.files");
+  assert.equal(typeof files.__internals.t, "function");
+  assert.equal(typeof files.__internals.locale.attach, "function");
+  assert.deepEqual(Object.keys(files.__internals.dictionaries).sort(), ["en", "zh"]);
 });
 
 test("apply takes over the builtin files kind instead of adding a second tab", () => {
@@ -142,6 +149,10 @@ test("apply takes over the builtin files kind instead of adding a second tab", (
   assert.equal(definition.kind, "files", "必须接管官方 files kind");
   assert.equal(definition.priority, "extension", "extension band 才能遮蔽 builtin");
   assert.equal(definition.guide[0].commandId, "workspace.files");
+  // tab 标题与 guide 文案走字典：默认（浏览器 zh-CN）是中文。
+  assert.equal(definition.title(), "文件");
+  assert.equal(definition.guide[0].title(), "文件");
+  assert.equal(definition.guide[0].description(), "浏览与编辑 guest 里的文件");
   assert.ok(!("patterns" in definition), "页面类型按 kind 打开，不声明资源地址");
 
   assert.deepEqual(slotRegistrations.map((entry) => entry.name).sort(), [
@@ -302,4 +313,144 @@ test("entries sort directories first and keep the rest by name", () => {
   );
   assert.equal(m.formatBytes(1536), "1.5 KiB");
   assert.equal(m.formatBytes(null), "—");
+});
+
+/* i18n */
+
+/** 最小 locale 服务：注册字典、按当前语言查表、可切语言（复刻 DSH `locale` 的查找语义）。 */
+function createLocaleService(active = "zh") {
+  const namespaces = new Map();
+  const listeners = new Set();
+  let snapshot = { active, revision: 0 };
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    register(namespace, locale, dictionary) {
+      const locales = namespaces.get(namespace) ?? new Map();
+      locales.set(locale, dictionary);
+      namespaces.set(namespace, locales);
+      return () => locales.delete(locale);
+    },
+    bind(namespace) {
+      return (key, params) => {
+        for (const locale of [snapshot.active, "en"]) {
+          const template = namespaces.get(namespace)?.get(locale)?.[key];
+          if (template === undefined) continue;
+          if (params === undefined) return template;
+          return template.replace(/\{(\w+)\}/gu, (match, name) =>
+            name in params ? String(params[name]) : match,
+          );
+        }
+        return key;
+      };
+    },
+    setActive(locale) {
+      snapshot = { active: locale, revision: snapshot.revision + 1 };
+      for (const fn of listeners) fn();
+    },
+    namespaces,
+  };
+}
+
+/** 给 apply() 用的最小 ctx：locale 只经 `ctx.get("locale")` 注入，其它服务是空壳。 */
+function localeCtx(service) {
+  return {
+    get: (name) => (name === "locale" ? service : undefined),
+    effect: (run) => run(),
+    slots: { inject: (key, run) => run(), register: () => () => {} },
+    sidebarRightTabs: { register: () => () => {} },
+    sidebarRight: { openTab() {} },
+  };
+}
+
+test("字典：中英键集一致、占位一致、没有空文案", () => {
+  const { dictionaries } = files.__internals;
+  const zhKeys = Object.keys(dictionaries.zh).sort();
+  const enKeys = Object.keys(dictionaries.en).sort();
+  assert.deepEqual(enKeys, zhKeys, "英文必须是中文键集的完整镜像");
+  const placeholders = (text) => [...text.matchAll(/\{(\w+)\}/gu)].map((match) => match[1]).sort();
+  for (const key of zhKeys) {
+    assert.notEqual(dictionaries.zh[key].trim(), "", `中文文案为空：${key}`);
+    assert.notEqual(dictionaries.en[key].trim(), "", `英文文案为空：${key}`);
+    assert.deepEqual(
+      placeholders(dictionaries.en[key]),
+      placeholders(dictionaries.zh[key]),
+      `占位符不一致：${key}`,
+    );
+  }
+  // plugin-kit 控件的默认文案也并了进来（控件与插件共用一个翻译入口）。
+  assert.equal(dictionaries.zh["kit.tabs.panel"], "面板");
+  assert.equal(dictionaries.en["kit.tabs.panel"], "Panels");
+});
+
+test("locale 服务：ctx.inject 就绪后注册字典，切到英文后文案跟着变", () => {
+  const service = createLocaleService("zh");
+  const injected = [];
+  files.apply({
+    get() {
+      throw new Error("有 ctx.inject 时不应直接读 ctx.get");
+    },
+    effect: (run) => run(),
+    slots: { inject: (key, run) => run(), register: () => () => {} },
+    sidebarRightTabs: { register: () => () => {} },
+    inject(deps, run) {
+      injected.push([...deps]);
+      run({ get: (name) => (name === "locale" ? service : undefined), effect: (fn) => fn() });
+    },
+  });
+  assert.deepEqual(injected, [["locale"]], "locale 走 ctx.inject 的就绪回调");
+  const { t } = files.__internals;
+  assert.equal(files.__internals.locale.locale(), "zh");
+  assert.equal(t("tab.title"), "文件");
+  assert.equal(t("menu.pasteInto"), "粘贴到这里");
+  assert.equal(t("notice.pathMissing", { path: "/nope" }), "路径不存在：/nope");
+  assert.equal(service.namespaces.get(files.__internals.NS).size, 2, "中英两份都注册了");
+  service.setActive("en");
+  assert.equal(files.__internals.locale.locale(), "en");
+  assert.equal(t("tab.title"), "Files");
+  assert.equal(t("menu.pasteInto"), "Paste into this folder");
+  assert.equal(
+    t("status.dirClipboard", { count: 2, names: "a, b" }),
+    "2 items · Clipboard: a, b",
+    "占位符必须按当前语言替换",
+  );
+});
+
+test("locale 服务：没有 ctx.inject 时直接 attach（ctx.get）", () => {
+  const service = createLocaleService("zh");
+  files.apply(localeCtx(service));
+  const { t } = files.__internals;
+  assert.equal(t("path.save"), "保存");
+  service.setActive("en");
+  assert.equal(t("path.save"), "Save");
+});
+
+test("没有该语言的字典时回退英文，缺失的键原样返回", () => {
+  const service = createLocaleService("ja");
+  files.apply(localeCtx(service));
+  const { t } = files.__internals;
+  assert.equal(files.__internals.locale.locale(), "ja");
+  assert.equal(t("tab.title"), "Files", "ja 没有字典时落到英文");
+  assert.equal(t("no.such.key"), "no.such.key");
+});
+
+test("包元数据：locale/en.json 与 locale/zh.json 存在且 exports 能解析", () => {
+  const manifest = JSON.parse(readFileSync(join(PKG, "package.json"), "utf8"));
+  assert.equal(manifest.exports["./locale/*.json"], "./locale/*.json");
+  assert.ok(manifest.files.includes("locale"), "locale/ 必须随包发布");
+  // 插件清单直接展示 package.json 的 description，按仓库约定用英文。
+  assert.match(manifest.description, /^[ -~]+$/u, "description 必须是英文");
+  for (const language of ["en", "zh"]) {
+    const meta = JSON.parse(readFileSync(join(PKG, "locale", `${language}.json`), "utf8")).meta;
+    assert.deepEqual(Object.keys(meta).sort(), ["description", "title"]);
+    assert.notEqual(meta.title.trim(), "");
+    assert.notEqual(meta.description.trim(), "");
+  }
+  const en = JSON.parse(readFileSync(join(PKG, "locale", "en.json"), "utf8")).meta;
+  const zh = JSON.parse(readFileSync(join(PKG, "locale", "zh.json"), "utf8")).meta;
+  assert.equal(en.title, "Files");
+  assert.equal(zh.title, "文件");
 });

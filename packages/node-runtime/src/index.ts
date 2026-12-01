@@ -797,6 +797,7 @@ export function createNodeRuntime(options: NodeRuntimeOptions): NodeRuntime {
         require: (id: string) => loader.load(id),
         scope: globalThis,
         ...(hostFetch === null ? {} : { hostFetch }),
+        activity,
         log: (message: string) => console.log(message),
       });
     } catch {
@@ -805,7 +806,11 @@ export function createNodeRuntime(options: NodeRuntimeOptions): NodeRuntime {
     if (hostFetch !== null) {
       try {
         // `http.request`/`https.request` 的同一套回退：没有 wisp 时用宿主 fetch 合成响应。
-        installHttpFetchFallback({ require: (id: string) => loader.load(id), fetch: hostFetch });
+        installHttpFetchFallback({
+          require: (id: string) => loader.load(id),
+          fetch: hostFetch,
+          activity,
+        });
       } catch {
         // 回退装不上只影响"无 wisp 的 http 客户端"，不影响正常路径。
       }

@@ -137,6 +137,61 @@
   background: #101215;
 }
 
+/* 配置弹窗：设置表单自带浅色 token，弹窗用浅色底，避免深色页面把控件衬成一片黑。 */
+
+.boot__rescue-config-card {
+  display: flex;
+  width: min(900px, 96vw);
+  height: min(80vh, 780px);
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #f6f7f9;
+  color: #1f2329;
+  box-shadow: 0 24px 80px rgb(0 0 0 / 45%);
+}
+
+.boot__rescue-config-card .boot__rescue-modal-head {
+  color: #1f2329;
+  border-bottom-color: rgb(0 0 0 / 8%);
+}
+
+.boot__rescue-config-card .boot__rescue-modal-close:hover {
+  background: rgb(0 0 0 / 6%);
+}
+
+.boot__rescue-config-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 16px 8px;
+}
+
+.boot__rescue-config-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+  padding: 10px 14px;
+  border-top: 1px solid rgb(0 0 0 / 8%);
+}
+
+.boot__rescue-config-note {
+  margin-right: auto;
+  color: #646a73;
+  font: 12px/18px var(--boot-font);
+}
+
+.boot__rescue-config-card .boot__rescue-button {
+  border-color: rgb(0 0 0 / 14%);
+  color: #1f2329;
+}
+
+.boot__rescue-config-card .boot__rescue-button:hover:not(:disabled) {
+  background: rgb(0 0 0 / 5%);
+}
+
 .boot__rescue-terminal .xterm {
   height: 100%;
 }

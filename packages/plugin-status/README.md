@@ -43,13 +43,24 @@ DSH 前端跑在 iframe（`/proxy/<port>/`）里，拿不到页面的 IndexedDB 
 
 `PageConfig`（localStorage `dshweb-config:v2`；`v1` 读取时迁移一次）：
 
-| 键                | 默认                           | 范围         | 说明                                                                       |
-| ----------------- | ------------------------------ | ------------ | -------------------------------------------------------------------------- |
-| `cpus`            | 建议值（宿主线程一半，最多 4） | 1–8          | guest vCPU；SMP 不可用时内核会退回 1                                       |
-| `memoryMiB`       | 2048                           | 512–8192     | guest 内存；分配失败时内核按回退表换更小的，实际值看 `status.vm.memoryMiB` |
-| `dataDiskSizeMiB` | 4096                           | 4096–65536   | 内核数据盘模板本身就是 4 GiB（稀疏 kwsparse），**盘只增不减**              |
-| `network.mode`    | `off`                          | `off`/`wisp` | 只有 wisp + 至少一个服务器才真的装网卡                                     |
-| `network.servers` | `[]`                           | 最多 8 个    | `ws://` / `wss://`；启动时交给 unkernel 的 wisp 后端竞速                   |
+| 键                               | 默认                           | 范围         | 说明                                                                       |
+| -------------------------------- | ------------------------------ | ------------ | -------------------------------------------------------------------------- |
+| `cpus`                           | 建议值（宿主线程一半，最多 4） | 1–8          | guest vCPU；SMP 不可用时内核会退回 1                                       |
+| `memoryMiB`                      | 2048                           | 512–8192     | guest 内存；分配失败时内核按回退表换更小的，实际值看 `status.vm.memoryMiB` |
+| `dataDiskSizeMiB`                | 4096                           | 4096–65536   | 内核数据盘模板本身就是 4 GiB（稀疏 kwsparse），**盘只增不减**              |
+| `network.mode`                   | `off`                          | `off`/`wisp` | 只有 wisp + 至少一个服务器才真的装网卡                                     |
+| `network.servers`                | `[]`                           | 最多 8 个    | 必须是 `ws://` / `wss://` 绝对 URL；启动时交给 unkernel 的 wisp 后端竞速   |
+| `network.tailscale.enabled`      | `false`                        | 布尔         | 加入 tailnet；关掉时其余字段保留但不生效                                   |
+| `network.tailscale.authKey`      | `""`                           | `tskey-`     | pre-auth key（凭据，落 localStorage）；留空 = 首次启动交互登录             |
+| `network.tailscale.hostname`     | `""`                           | DNS 标签     | tailnet 里的节点名；留空由 unkernel 决定                                   |
+| `network.tailscale.exitNode`     | `""`                           | 设备名/100.x | 出口节点；不可用时非 tailnet 流量会被内核如实拒绝                          |
+| `network.tailscale.acceptRoutes` | `false`                        | 布尔         | 接受 peer 通告的子网路由（`--accept-routes`）                              |
+| `network.tailscale.controlURL`   | `""`                           | http(s) URL  | headscale 的 control 地址；留空用 Tailscale 官方                           |
+
+> `network.servers` 的校验跟运行时一致：`ws:/host` 这种少一条斜杠的写法**不会**被
+> `new URL()` 的自动修正掩盖（URL 解析器会把它补成 `ws://host/`，但运行时按
+> `^wss?://` 拒绝）。这种值一旦落盘，下次启动会直接让 DSH 子运行时起不来，所以保存
+> 与读盘时都会丢弃并给出 warning。
 
 保存后 `changed` 里的键都会出现在 `restartRequired`（页面启动参数在创建 VM 时固定），
 面板显示“已保存的设置需要重启页面后生效：vCPU、内存…”，点「立即重启」才应用。重启只重载
@@ -85,6 +96,20 @@ DSH 前端跑在 iframe（`/proxy/<port>/`）里，拿不到页面的 IndexedDB 
   「Agent 预设」(20) 之后。
 - 可访问性：tabs 用 `role=tablist/tab/tabpanel` + 方向键；开关用 `role=switch` +
   `aria-checked`；错误用 `role=alert`；不用原生 `confirm()`。
+
+## 文案与 i18n
+
+与 `@dshweb/preview` 同一套做法（详见 `packages/plugin-kit/src/i18n.ts` 与那份 README）：
+
+- `src/client/locales.ts` 是设置页自己的文案表（`zh` 键集来源、`en` 逐键镜像，`kit.*`
+  从 plugin-kit 展开）；`apply()` 里用 `ctx.inject(['locale'], (sub) => locale.attach(sub))`
+  把字典挂到 DSH 的 `locale` 服务上，静态 `inject` 不含 `locale`。
+- 设置表单与状态投影来自共享包 `@dshweb/page-config`，有**自己的命名空间**：`apply()`
+  同时调 `attachPageConfigLocale(sub)`，所以设置项、校验消息、概览行跟随同一个语言服务。
+- section 的 `label` 是 thunk（`() => t('nav.label')`），切语言时由 slot 投影重新读取；
+  文案表在渲染/调用时翻译，`describeStatus`/`validateDraft` 之类的纯函数也是调用时取值。
+- 包元数据是另一件事：`locale/en.json` / `locale/zh.json` 的 `meta.title`/`meta.description`
+  给插件管理器读，`package.json` 必须导出 `./locale/*.json`。
 
 ## e2e 选择器
 

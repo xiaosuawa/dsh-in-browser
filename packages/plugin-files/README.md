@@ -40,7 +40,7 @@ ctx.sidebarRightTabs.register({
   id: "@dshweb/files",
   kind: "files",
   priority: "extension",
-  title: () => "文件",
+  title: () => t("tab.title"),
   guide: [{ id: "workspace", commandId: "workspace.files", order: 10, … }],
 })
 ```
@@ -79,6 +79,18 @@ ctx.sidebarRightTabs.register({
 - 复制符号链接时按内容复制（capd 没有 readlink）；坏链接会以真实错误失败。
 - 没有跨文件搜索、没有 git 状态；每个会话标签各自持有一份状态，只持久化最后停留的目录
   （localStorage `dshweb-files:root`）。
+
+## 文案与 i18n
+
+与 `@dshweb/preview` 同一套做法（见 `packages/plugin-kit/src/i18n.ts`）：
+
+- `src/client/locales.ts`：`zh` 是键集来源、`en` 逐键镜像，`kit.*` 从 plugin-kit 展开；
+  tab 标题、右键菜单、确认弹窗、提示条、空态、占位符、忙碌文案全部走 `t()`。
+- 我们**自己拼的**提示以 `{ key, params }` 存状态、渲染时才翻译（切语言后已显示的提示也
+  会跟着变）；页面控制面/capd 返回的真实错误原样透传，只翻译它外面那句话。
+- `apply()` 用 `ctx.inject(['locale'], (sub) => locale.attach(sub))` 把字典挂到 DSH 的
+  `locale` 服务；静态 `inject` 不含 `locale`，没有该服务的组合按浏览器语言回退。
+- `locale/en.json` / `locale/zh.json` 是包元数据（插件管理器读），与界面字典是两件事。
 
 ## 启用接线
 

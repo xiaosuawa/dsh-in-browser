@@ -14,8 +14,10 @@ import {
   displayUrlForLocal,
   initialUrlFromParams,
   resolvePreviewAddress,
+  type PreviewFailure,
   type PreviewTarget,
 } from "./address.ts";
+import { t } from "./i18n.ts";
 import previewCss from "./styles.css";
 
 export const STYLE_TEXT = `${BASE_CSS}\n${previewCss}`;
@@ -44,7 +46,7 @@ export function PreviewBody(props: PreviewBodyProps): ReactNode {
   const [history, setHistory] = useState<readonly PreviewTarget[]>([]);
   const [index, setIndex] = useState(-1);
   const [draft, setDraft] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<PreviewFailure | null>(null);
   const [loading, setLoading] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [externalUnknown, setExternalUnknown] = useState(false);
@@ -55,10 +57,10 @@ export function PreviewBody(props: PreviewBodyProps): ReactNode {
   const navigate = (input: string): void => {
     const result = resolvePreviewAddress(input, window.location.origin);
     if (!result.ok) {
-      setError(result.reason);
+      setFailure(result.failure);
       return;
     }
-    setError(null);
+    setFailure(null);
     setExternalUnknown(false);
     setTarget(result.target);
     setDraft(result.target.url);
@@ -74,14 +76,14 @@ export function PreviewBody(props: PreviewBodyProps): ReactNode {
     setIndex(next);
     setTarget(entry);
     setDraft(entry.url);
-    setError(null);
+    setFailure(null);
     setExternalUnknown(false);
     setLoading(true);
   };
 
   const reload = (): void => {
     if (target === null) return;
-    setError(null);
+    setFailure(null);
     setLoading(true);
     setReloadKey((value) => value + 1);
   };
@@ -157,7 +159,7 @@ export function PreviewBody(props: PreviewBodyProps): ReactNode {
 
     const onError = (): void => {
       setLoading(false);
-      setError("页面加载失败；目标站点可能禁止被嵌入，或地址不可达。");
+      setFailure({ key: "error.load" });
     };
 
     frame.addEventListener("load", onLoad);
@@ -182,36 +184,51 @@ export function PreviewBody(props: PreviewBodyProps): ReactNode {
   const externalDisabled = target === null || target.kind === "local";
 
   return (
-    <section className="dshweb-preview" data-dshweb-preview="" aria-label="预览">
+    <section className="dshweb-preview" data-dshweb-preview="" aria-label={t("pane.aria")}>
       <style data-plugin-css="@dshweb/preview/PreviewPane.module.css">{STYLE_TEXT}</style>
       <form
         className="dshweb-preview__toolbar"
-        aria-label="浏览工具条"
+        aria-label={t("toolbar.aria")}
         onSubmit={(event) => {
           event.preventDefault();
           submit();
         }}
       >
-        <IconButton label="后退" dataAction="back" disabled={!canBack} onClick={() => go(-1)}>
+        <IconButton
+          label={t("toolbar.back")}
+          dataAction="back"
+          disabled={!canBack}
+          onClick={() => go(-1)}
+        >
           <IconChevronLeft />
         </IconButton>
-        <IconButton label="前进" dataAction="forward" disabled={!canForward} onClick={() => go(1)}>
+        <IconButton
+          label={t("toolbar.forward")}
+          dataAction="forward"
+          disabled={!canForward}
+          onClick={() => go(1)}
+        >
           <IconChevronRight />
         </IconButton>
-        <IconButton label="刷新" dataAction="reload" disabled={target === null} onClick={reload}>
+        <IconButton
+          label={t("toolbar.reload")}
+          dataAction="reload"
+          disabled={target === null}
+          onClick={reload}
+        >
           <IconRefresh />
         </IconButton>
         <AddressInput
           value={draft}
-          placeholder="输入网址，例如 https://example.com 或 localhost:3000"
-          ariaLabel="输入 HTTP(S) 地址"
-          goLabel="前往"
+          placeholder={t("toolbar.addressPlaceholder")}
+          ariaLabel={t("toolbar.addressAria")}
+          goLabel={t("toolbar.go")}
           dataField="address"
           onChange={setDraft}
           onSubmit={submit}
         />
         <IconButton
-          label={externalDisabled ? "本机地址只能在侧边栏内预览" : "在系统浏览器中打开"}
+          label={externalDisabled ? t("toolbar.externalLocal") : t("toolbar.external")}
           dataAction="external"
           disabled={externalDisabled}
           onClick={openExternal}
@@ -220,24 +237,24 @@ export function PreviewBody(props: PreviewBodyProps): ReactNode {
         </IconButton>
       </form>
 
-      {error === null ? null : <Banner kind="bad">{error}</Banner>}
+      {failure === null ? null : <Banner kind="bad">{t(failure.key, failure.params)}</Banner>}
 
       <div className="dshweb-preview__content" aria-busy={loading}>
-        <div ref={hostRef} className="dshweb-preview__host" aria-label="预览内容" />
+        <div ref={hostRef} className="dshweb-preview__host" aria-label={t("frame.contentAria")} />
         {target === null ? (
           <div className="dshweb-preview__placeholder" data-dshweb-preview-start="">
-            <p className="dshweb-preview__start">输入 HTTP(S) 地址开始浏览</p>
+            <p className="dshweb-preview__start">{t("empty.start")}</p>
           </div>
         ) : null}
         {target !== null && loading ? (
           <div className="dshweb-preview__placeholder" data-dshweb-preview-loading="">
-            <p className="dshweb-preview__start">正在打开…</p>
+            <p className="dshweb-preview__start">{t("empty.loading")}</p>
           </div>
         ) : null}
       </div>
 
       {target?.kind === "external" && !loading && externalUnknown ? (
-        <p className="dshweb-preview__limit">外部页面内的跳转不会同步到地址栏。</p>
+        <p className="dshweb-preview__limit">{t("limit.externalJump")}</p>
       ) : null}
     </section>
   );
@@ -248,7 +265,7 @@ export function PreviewTitle(): ReactNode {
   return (
     <span className="dshweb-preview__tabTitle" data-dshweb-preview-title="">
       <IconGlobe />
-      预览
+      {t("tab.title")}
     </span>
   );
 }

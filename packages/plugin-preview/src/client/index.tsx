@@ -6,6 +6,8 @@
  */
 import { PreviewBody, PreviewTitle, STYLE_TEXT } from "./app.tsx";
 import { displayUrlForLocal, initialUrlFromParams, resolvePreviewAddress } from "./address.ts";
+import { locale, t } from "./i18n.ts";
+import { en, NS, zh } from "./locales.ts";
 
 /** 只依赖右侧边栏服务与 slot 服务；不需要页面控制面。 */
 export const inject = ["slots", "sidebarRightTabs"] as const;
@@ -19,12 +21,21 @@ interface PluginContext {
     register(options: Record<string, unknown>): unknown;
   };
   effect(run: () => unknown, label?: string): unknown;
+  /** cordis 的"服务就绪后回调"（组合里没有 locale 服务时一直不回调）。 */
+  inject?(
+    deps: readonly string[],
+    run: (sub: { get?(name: string): unknown; effect?(fn: () => unknown): unknown }) => void,
+  ): unknown;
 }
 
 const PLUGIN_ID = "@dshweb/preview";
 const TAB_KIND = "preview";
 
 export function apply(ctx: PluginContext): void {
+  // 字典挂到 DSH 的 locale 服务上；服务缺席（裁剪组合/单测）时保留浏览器语言兜底。
+  if (typeof ctx.inject === "function") ctx.inject(["locale"], (sub) => locale.attach(sub));
+  else locale.attach(ctx);
+
   ctx.effect(
     () =>
       ctx.sidebarRightTabs.register({
@@ -32,13 +43,13 @@ export function apply(ctx: PluginContext): void {
         kind: TAB_KIND,
         multiple: true,
         priority: "builtin",
-        title: () => "预览",
+        title: () => t("tab.title"),
         guide: [
           {
             id: "new",
             order: 35,
-            title: () => "预览",
-            description: () => "在侧边栏打开网页或本机服务",
+            title: () => t("guide.title"),
+            description: () => t("guide.description"),
           },
         ],
       }),
@@ -58,6 +69,10 @@ export const __internals = {
   PreviewBody,
   PreviewTitle,
   STYLE_TEXT,
+  NS,
+  t,
+  locale,
+  dictionaries: { zh, en },
   resolvePreviewAddress,
   initialUrlFromParams,
   displayUrlForLocal,

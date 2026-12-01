@@ -44,6 +44,21 @@ test("lib/client.js：经典脚本 + __ModuleLoader__ 注册签名 + id 与包�
   assert.ok(!/^\s*(?:import|export)\s/mu.test(source));
 });
 
+test("locale 元数据：en/zh 都有 meta.title 与 meta.description，且 exports 能解析", () => {
+  // DSH 的插件清单按 `<包名>/locale/<语言>.json` 读展示文案（dsh-app-boot 的 package-meta），
+  // 所以 exports 必须导出 locale 目录，否则插件管理器只显示包名。
+  assert.equal(manifest.exports["./locale/*.json"], "./locale/*.json");
+  assert.ok(manifest.files.includes("locale"), "locale/ 必须随包发布");
+  for (const language of ["en", "zh"]) {
+    const file = join(PKG, "locale", `${language}.json`);
+    assert.ok(existsSync(file), `缺 locale/${language}.json`);
+    const meta = JSON.parse(readFileSync(file, "utf8")).meta;
+    assert.equal(meta.title, "DSH in Browser", "品牌名两种语言一致");
+    assert.equal(typeof meta.description, "string");
+    assert.notEqual(meta.description.trim(), "");
+  }
+});
+
 test("patch 文件：overlay 用绝对路径，bundle patch 用包名", () => {
   const overlay = readFileSync(join(PKG, "dshweb-status.patch.yml"), "utf8");
   assert.match(overlay, /^-\s*insert:/mu);

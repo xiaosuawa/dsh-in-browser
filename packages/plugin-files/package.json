@@ -2,12 +2,13 @@
   "name": "@dshweb/files",
   "version": "0.1.0",
   "private": true,
-  "description": "DSH 右侧边栏的「文件」页：任意路径的目录浏览 + CodeMirror 文本编辑（保存/冲突检测/新建/改名/删除/上传下载）。以 extension band 接管官方 files tab。",
+  "description": "Sidebar Files tab: browse any guest path and edit text files with CodeMirror (save with conflict detection, create, rename, delete, upload and download); takes over the official files tab in the extension band.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "dsh": {
@@ -20,6 +21,7 @@
   },
   "files": [
     "lib",
+    "locale",
     "cordis.patch.yml",
     "README.md"
   ],

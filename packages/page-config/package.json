@@ -1,0 +1,23 @@
+{
+  "name": "@dshweb/page-config",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "页面启动配置（草稿/校验/设置表单）的共享实现：DSH 设置页与启动失败页的「配置 VM」共用。",
+  "exports": {
+    ".": "./src/index.ts",
+    "./model": "./src/model.ts",
+    "./settings": "./src/settings.tsx",
+    "./styles": "./src/styles.ts",
+    "./package.json": "./package.json"
+  },
+  "types": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@dshweb/plugin-kit": "workspace:*",
+    "react": "18.3.1"
+  },
+  "license": "GPL-3.0-or-later"
+}

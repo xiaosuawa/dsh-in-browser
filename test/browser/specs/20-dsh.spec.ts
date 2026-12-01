@@ -22,7 +22,9 @@ test("mounts the DSH frontend in the preview iframe", async ({ session }) => {
   expect(mounted.root).toBeGreaterThan(0);
   expect(mounted.title).toMatch(/DeepSeek|Harness/u);
   // 侧栏真的渲染了（不是只有骨架）：至少要有这两块界面文案之一。
-  expect(mounted.text).toMatch(/New Session|Workspaces/u);
+  // 套件以 `locale: "zh-CN"` 跑（页面壳要断言中文文案），DSH 自己的前端也跟随浏览器语言，
+  // 所以这里按两种语言任取其一，别把 DSH 的语言固定成测试环境的语言。
+  expect(mounted.text).toMatch(/New Session|Workspaces|新会话|工作区/u);
 });
 
 test("serves the DSH frontend through the service-worker proxy", async ({ session }) => {

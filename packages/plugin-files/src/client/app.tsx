@@ -6,6 +6,7 @@
  */
 import React, { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Banner, Button, cx, BASE_CSS } from "@dshweb/plugin-kit";
+import { t } from "./i18n.ts";
 import filesCss from "./styles.css";
 import { CodeEditor } from "./editor.tsx";
 import {
@@ -48,11 +49,32 @@ const DOWNLOAD_MAX = 512 * 1024 * 1024;
 
 export const STYLE_TEXT = `${BASE_CSS}\n${filesCss}`;
 
+/**
+ * 界面文案：`key` 是字典键（渲染时才翻译，切语言后跟着重渲染刷新），`text` 是页面控制面 /
+ * capd 的真实错误（原样显示，不翻译）。
+ */
+type UiText =
+  { readonly key: string; readonly params?: Record<string, unknown> } | { readonly text: string };
+
+/** 我们自己的文案：只记键与占位，渲染站点再调 `t()`。 */
+function keyText(key: string, params?: Record<string, unknown>): UiText {
+  return { key, params };
+}
+
+/** 页面控制面 / capd 的原始错误：原样显示，不改写。 */
+function rawText(text: string): UiText {
+  return { text };
+}
+
+function textOf(value: UiText): string {
+  return "key" in value ? t(value.key, value.params) : value.text;
+}
+
 interface DirState {
   readonly path: string;
   readonly status: "loading" | "ready" | "error";
   readonly entries: readonly FsEntry[];
-  readonly error?: string;
+  readonly error?: UiText;
 }
 
 interface FileState {
@@ -63,7 +85,7 @@ interface FileState {
   readonly original: string;
   readonly bytes?: Uint8Array;
   readonly imageUrl?: string;
-  readonly error?: string;
+  readonly error?: UiText;
 }
 
 interface ClipboardState {
@@ -80,8 +102,10 @@ type MenuItem =
   | {
       readonly kind: "item";
       readonly id: string;
-      readonly label: string;
-      readonly hint: string;
+      /** 字典键：渲染菜单时才翻译，切语言后已打开的菜单也跟着变。 */
+      readonly labelKey: string;
+      /** 快捷键提示的字典键；没有提示时不填。 */
+      readonly hintKey?: string;
       readonly danger: boolean;
       readonly disabled: boolean;
       readonly run: () => void;
@@ -103,7 +127,7 @@ interface ConflictState {
   readonly current: FsStat | null;
 }
 
-type NoticeState = { readonly kind: "error" | "info"; readonly text: string } | null;
+type NoticeState = { readonly kind: "error" | "info"; readonly text: UiText } | null;
 
 function readStoredPath(): string {
   try {
@@ -286,7 +310,7 @@ function PathBar(props: PathBarProps): ReactNode {
             </React.Fragment>
           ))}
           <span className="df-path__spacer" />
-          {props.readOnly ? <span className="df-path__badge">只读</span> : null}
+          {props.readOnly ? <span className="df-path__badge">{t("path.readOnly")}</span> : null}
           {props.dirty ? (
             <button
               type="button"
@@ -296,7 +320,7 @@ function PathBar(props: PathBarProps): ReactNode {
                 props.onSave();
               }}
             >
-              保存
+              {t("path.save")}
             </button>
           ) : null}
         </>
@@ -364,8 +388,10 @@ function ContextMenu(props: ContextMenuProps): ReactNode {
               entry.run();
             }}
           >
-            <span>{entry.label}</span>
-            {entry.hint === "" ? null : <span className="df-menu__hint">{entry.hint}</span>}
+            <span>{t(entry.labelKey)}</span>
+            {entry.hintKey === undefined ? null : (
+              <span className="df-menu__hint">{t(entry.hintKey)}</span>
+            )}
           </button>
         ),
       )}
@@ -396,7 +422,7 @@ export function FilesPanel(): ReactNode {
   const [creating, setCreating] = useState<{ readonly kind: "file" | "dir" } | null>(null);
   const [renaming, setRenaming] = useState<{ readonly path: string } | null>(null);
   const [notice, setNotice] = useState<NoticeState>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState<UiText | null>(null);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const uploadRef = useRef<HTMLInputElement | null>(null);
@@ -440,7 +466,7 @@ export function FilesPanel(): ReactNode {
       setDir({ path, status: "ready", entries: sortEntries(result.entries) });
     } catch (error) {
       if (dirToken.current !== token) return;
-      setDir({ path, status: "error", entries: [], error: errorText(error) });
+      setDir({ path, status: "error", entries: [], error: rawText(errorText(error)) });
     }
   };
 
@@ -486,7 +512,7 @@ export function FilesPanel(): ReactNode {
         stat: null,
         text: "",
         original: "",
-        error: errorText(error),
+        error: rawText(errorText(error)),
       });
     }
   };
@@ -532,14 +558,14 @@ export function FilesPanel(): ReactNode {
     try {
       const stat = await api.stat(path);
       if (stat === null) {
-        setNotice({ kind: "error", text: `路径不存在：${path}` });
+        setNotice({ kind: "error", text: keyText("notice.pathMissing", { path }) });
         return false;
       }
       if (stat.kind === "directory") navigate(path);
       else openFile(path);
       return true;
     } catch (error) {
-      setNotice({ kind: "error", text: errorText(error) });
+      setNotice({ kind: "error", text: rawText(errorText(error)) });
       return false;
     }
   };
@@ -548,7 +574,10 @@ export function FilesPanel(): ReactNode {
     const current = fileRef.current;
     if (current === null || current.status !== "ready" || api === null) return;
     if (isReadOnlyPath(current.path)) {
-      setNotice({ kind: "error", text: `${current.path} 在只读镜像树里，不能保存` });
+      setNotice({
+        kind: "error",
+        text: keyText("notice.readOnlySave", { path: current.path }),
+      });
       return;
     }
     try {
@@ -568,7 +597,10 @@ export function FilesPanel(): ReactNode {
       );
       setNotice(null);
     } catch (error) {
-      setNotice({ kind: "error", text: `保存 ${current.path} 失败：${errorText(error)}` });
+      setNotice({
+        kind: "error",
+        text: keyText("notice.saveFailed", { path: current.path, error: errorText(error) }),
+      });
     }
   };
 
@@ -586,7 +618,7 @@ export function FilesPanel(): ReactNode {
     try {
       const result = await api.write(target.path, encodeUtf8(current.text), undefined);
       if (result.status !== "ok") {
-        setNotice({ kind: "error", text: "覆盖保存失败：文件仍被外部修改" });
+        setNotice({ kind: "error", text: keyText("notice.overwriteConflict") });
         return;
       }
       setFile((next) =>
@@ -596,18 +628,21 @@ export function FilesPanel(): ReactNode {
       );
       setConflict(null);
     } catch (error) {
-      setNotice({ kind: "error", text: `覆盖保存失败：${errorText(error)}` });
+      setNotice({
+        kind: "error",
+        text: keyText("notice.overwriteFailed", { error: errorText(error) }),
+      });
     }
   };
 
-  const withBusy = async (label: string, run: () => Promise<void>): Promise<void> => {
+  const withBusy = async (label: UiText, run: () => Promise<void>): Promise<void> => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(label);
     try {
       await run();
     } catch (error) {
-      setNotice({ kind: "error", text: errorText(error) });
+      setNotice({ kind: "error", text: rawText(errorText(error)) });
     } finally {
       busyRef.current = false;
       setBusy(null);
@@ -616,21 +651,21 @@ export function FilesPanel(): ReactNode {
 
   /** 粘贴目标名：原目录里同名就用 `a 副本.txt` / `a 副本 2.txt`（同 Finder 的直觉）。 */
   const uniqueTarget = async (targetDir: string, name: string): Promise<string> => {
-    if (api === null) throw new Error("file channel is not connected");
+    if (api === null) throw new Error(t("error.channel"));
     const direct = joinPath(targetDir, name);
     if ((await api.stat(direct)) === null) return direct;
     for (let index = 1; index <= 64; index += 1) {
       const candidate = joinPath(targetDir, copyName(name, index));
       if ((await api.stat(candidate)) === null) return candidate;
     }
-    throw new Error(`cannot find a free name for: ${name}`);
+    throw new Error(t("error.noFreeName", { name }));
   };
 
   const pasteInto = (targetDir: string): void => {
     const clip = clipboard;
     if (clip === null || api === null) return;
     setMenu(null);
-    void withBusy(clip.mode === "cut" ? "移动" : "粘贴", async () => {
+    void withBusy(keyText(clip.mode === "cut" ? "busy.move" : "busy.paste"), async () => {
       let done = 0;
       let skipped = 0;
       for (const source of clip.paths) {
@@ -648,12 +683,14 @@ export function FilesPanel(): ReactNode {
       if (done === 0) {
         setNotice({
           kind: "info",
-          text: skipped > 0 ? "源文件已经在这个目录里" : "没有可粘贴的内容",
+          text: keyText(skipped > 0 ? "notice.sourceInTarget" : "notice.nothingToPaste"),
         });
       } else {
         setNotice({
           kind: "info",
-          text: `已${clip.mode === "cut" ? "移动" : "粘贴"} ${String(done)} 项`,
+          text: keyText(clip.mode === "cut" ? "notice.moveDone" : "notice.pasteDone", {
+            count: done,
+          }),
         });
       }
       await loadDir(dirRef.current.path);
@@ -663,19 +700,25 @@ export function FilesPanel(): ReactNode {
   const copySelection = (entry: FsEntry, mode: "copy" | "cut"): void => {
     const path = joinPath(dirRef.current.path, entry.name);
     setClipboard({ mode, paths: [path] });
-    setNotice({ kind: "info", text: `${mode === "cut" ? "已剪切" : "已复制"} ${entry.name}` });
+    setNotice({
+      kind: "info",
+      text: keyText(mode === "cut" ? "notice.cut" : "notice.copy", { name: entry.name }),
+    });
   };
 
   const downloadPath = (path: string): void => {
     if (api === null) return;
     setMenu(null);
-    void withBusy(`下载 ${baseName(path)}`, async () => {
+    void withBusy(keyText("busy.download", { name: baseName(path) }), async () => {
       const stat = await api.stat(path);
-      if (stat === null) throw new Error(`ENOENT: file not found: ${path}`);
-      if (stat.kind !== "file") throw new Error(`EISDIR: only files can be downloaded: ${path}`);
+      if (stat === null) throw new Error(t("error.missing", { path }));
+      if (stat.kind !== "file") throw new Error(t("error.notFile", { path }));
       if (stat.size > DOWNLOAD_MAX) {
         throw new Error(
-          `EFBIG: ${formatBytes(stat.size)} exceeds the download limit of ${formatBytes(DOWNLOAD_MAX)}; use the terminal or export the data disk`,
+          t("error.tooLarge", {
+            size: formatBytes(stat.size),
+            limit: formatBytes(DOWNLOAD_MAX),
+          }),
         );
       }
       const parts: ArrayBuffer[] = [];
@@ -689,7 +732,13 @@ export function FilesPanel(): ReactNode {
       }
       if (parts.length === 0) parts.push(new ArrayBuffer(0));
       saveBlob(new Blob(parts, { type: mimeOf(path) }), baseName(path));
-      setNotice({ kind: "info", text: `已下载 ${baseName(path)}（${formatBytes(stat.size)}）` });
+      setNotice({
+        kind: "info",
+        text: keyText("notice.downloaded", {
+          name: baseName(path),
+          size: formatBytes(stat.size),
+        }),
+      });
     });
   };
 
@@ -697,7 +746,7 @@ export function FilesPanel(): ReactNode {
     if (api === null) return;
     const name = value.trim();
     if (name === "" || name.includes("/")) {
-      setNotice({ kind: "error", text: "名字不能为空，也不能包含 /" });
+      setNotice({ kind: "error", text: keyText("notice.invalidName") });
       return;
     }
     const target = joinPath(parentPath(path), name);
@@ -709,7 +758,10 @@ export function FilesPanel(): ReactNode {
       await api.rename(path, target);
       await loadDir(dirRef.current.path);
     } catch (error) {
-      setNotice({ kind: "error", text: `重命名失败：${errorText(error)}` });
+      setNotice({
+        kind: "error",
+        text: keyText("notice.renameFailed", { error: errorText(error) }),
+      });
     }
   };
 
@@ -717,7 +769,7 @@ export function FilesPanel(): ReactNode {
     if (api === null) return;
     const name = value.trim();
     if (name === "" || name.includes("/")) {
-      setNotice({ kind: "error", text: "名字不能为空，也不能包含 /" });
+      setNotice({ kind: "error", text: keyText("notice.invalidName") });
       return;
     }
     const path = joinPath(dirRef.current.path, name);
@@ -727,12 +779,15 @@ export function FilesPanel(): ReactNode {
         await loadDir(dirRef.current.path);
       } else {
         const result = await api.write(path, new Uint8Array(0), null);
-        if (result.status !== "ok") throw new Error(`EEXIST: already exists: ${path}`);
+        if (result.status !== "ok") throw new Error(t("error.exists", { path }));
         await loadDir(dirRef.current.path);
         openFile(path);
       }
     } catch (error) {
-      setNotice({ kind: "error", text: `新建失败：${errorText(error)}` });
+      setNotice({
+        kind: "error",
+        text: keyText("notice.createFailed", { error: errorText(error) }),
+      });
     }
   };
 
@@ -740,15 +795,15 @@ export function FilesPanel(): ReactNode {
     if (api === null || files === null || files.length === 0) return;
     const targetDir = dirRef.current.path;
     const items = Array.from(files);
-    await withBusy("上传", async () => {
+    await withBusy(keyText("busy.upload"), async () => {
       let count = 0;
       for (const item of items) {
         const dest = await uniqueTarget(targetDir, item.name);
         const result = await api.write(dest, new Uint8Array(await item.arrayBuffer()), null);
-        if (result.status !== "ok") throw new Error(`EEXIST: already exists: ${dest}`);
+        if (result.status !== "ok") throw new Error(t("error.exists", { path: dest }));
         count += 1;
       }
-      setNotice({ kind: "info", text: `已上传 ${String(count)} 个文件` });
+      setNotice({ kind: "info", text: keyText("notice.uploaded", { count }) });
       await loadDir(targetDir);
     });
     if (uploadRef.current !== null) uploadRef.current.value = "";
@@ -756,10 +811,13 @@ export function FilesPanel(): ReactNode {
 
   const removePath = (path: string): void => {
     if (api === null) return;
-    void withBusy("删除", async () => {
+    void withBusy(keyText("busy.delete"), async () => {
       await api.remove(path, true);
       await loadDir(dirRef.current.path);
-      setNotice({ kind: "info", text: `已删除 ${baseName(path)}` });
+      setNotice({
+        kind: "info",
+        text: keyText("notice.removed", { name: baseName(path) }),
+      });
     });
   };
 
@@ -784,15 +842,19 @@ export function FilesPanel(): ReactNode {
 
   const menuItem = (
     id: string,
-    label: string,
+    labelKey: string,
     run: () => void,
-    extra: { readonly hint?: string; readonly danger?: boolean; readonly disabled?: boolean } = {},
+    extra: {
+      readonly hintKey?: string;
+      readonly danger?: boolean;
+      readonly disabled?: boolean;
+    } = {},
   ): MenuItem => ({
     kind: "item",
     id,
-    label,
+    labelKey,
+    hintKey: extra.hintKey,
     run,
-    hint: extra.hint ?? "",
     danger: extra.danger === true,
     disabled: extra.disabled === true,
   });
@@ -810,7 +872,7 @@ export function FilesPanel(): ReactNode {
       items.push(
         menuItem(
           "new-file",
-          "新建文件",
+          "menu.newFile",
           () => {
             setMenu(null);
             setCreating({ kind: "file" });
@@ -819,7 +881,7 @@ export function FilesPanel(): ReactNode {
         ),
         menuItem(
           "new-dir",
-          "新建文件夹",
+          "menu.newDir",
           () => {
             setMenu(null);
             setCreating({ kind: "dir" });
@@ -828,7 +890,7 @@ export function FilesPanel(): ReactNode {
         ),
         menuItem(
           "upload",
-          "上传文件…",
+          "menu.upload",
           () => {
             setMenu(null);
             uploadRef.current?.click();
@@ -838,26 +900,26 @@ export function FilesPanel(): ReactNode {
       );
       separator();
       items.push(
-        menuItem("paste", "粘贴", () => pasteInto(dir.path), {
-          hint: "Ctrl+V",
+        menuItem("paste", "menu.paste", () => pasteInto(dir.path), {
+          hintKey: "hint.paste",
           disabled: readOnly || !hasClip,
         }),
       );
       separator();
-      items.push(menuItem("refresh", "刷新", () => void loadDir(dir.path)));
+      items.push(menuItem("refresh", "menu.refresh", () => void loadDir(dir.path)));
       return items;
     }
 
     const entry = target.entry;
     const isDir = entry.kind === "directory";
     const readOnly = isReadOnlyPath(dir.path);
-    items.push(menuItem("open", "打开", () => openEntry(entry), { hint: "Enter" }));
-    if (!isDir) items.push(menuItem("download", "下载", () => downloadPath(target.path)));
+    items.push(menuItem("open", "menu.open", () => openEntry(entry), { hintKey: "hint.open" }));
+    if (!isDir) items.push(menuItem("download", "menu.download", () => downloadPath(target.path)));
     separator();
     if (isDir) {
       items.push(
-        menuItem("paste-into", "粘贴到这里", () => pasteInto(target.path), {
-          hint: "Ctrl+V",
+        menuItem("paste-into", "menu.pasteInto", () => pasteInto(target.path), {
+          hintKey: "hint.paste",
           disabled: isReadOnlyPath(target.path) || !hasClip,
         }),
       );
@@ -866,57 +928,61 @@ export function FilesPanel(): ReactNode {
     items.push(
       menuItem(
         "copy",
-        "复制",
+        "menu.copy",
         () => {
           setMenu(null);
           copySelection(entry, "copy");
         },
-        { hint: "Ctrl+C" },
+        { hintKey: "hint.copy" },
       ),
       menuItem(
         "cut",
-        "剪切",
+        "menu.cut",
         () => {
           setMenu(null);
           copySelection(entry, "cut");
         },
-        { hint: "Ctrl+X" },
+        { hintKey: "hint.cut" },
       ),
     );
     separator();
     items.push(
       menuItem(
         "rename",
-        "重命名",
+        "menu.rename",
         () => {
           setMenu(null);
           setRenaming({ path: target.path });
         },
-        { hint: "F2", disabled: readOnly },
+        { hintKey: "hint.rename", disabled: readOnly },
       ),
       menuItem(
         "delete",
-        "删除",
+        "menu.delete",
         () => {
           setMenu(null);
           setConfirm({ kind: "delete", path: target.path, isDir });
         },
-        { hint: "Del", danger: true, disabled: readOnly },
+        { hintKey: "hint.delete", danger: true, disabled: readOnly },
       ),
     );
     separator();
     items.push(
-      menuItem("copy-path", "复制路径", () => {
+      menuItem("copy-path", "menu.copyPath", () => {
         setMenu(null);
         const clipboard = navigator.clipboard;
         const copied = clipboard?.writeText(target.path);
         if (copied === undefined) {
-          setNotice({ kind: "error", text: "这个页面没有剪贴板权限" });
+          setNotice({ kind: "error", text: keyText("notice.clipboardUnavailable") });
           return;
         }
         void copied.then(
-          () => setNotice({ kind: "info", text: `已复制路径 ${target.path}` }),
-          () => setNotice({ kind: "error", text: "浏览器拒绝写剪贴板" }),
+          () =>
+            setNotice({
+              kind: "info",
+              text: keyText("notice.copiedPath", { path: target.path }),
+            }),
+          () => setNotice({ kind: "error", text: keyText("notice.clipboardDenied") }),
         );
       }),
     );
@@ -1060,7 +1126,7 @@ export function FilesPanel(): ReactNode {
         path: DEFAULT_ROOT,
         status: "error",
         entries: [],
-        error: `打不开 ${DEFAULT_ROOT}、/data 和 /：文件通道可能还没接上`,
+        error: keyText("list.probeFailed", { root: DEFAULT_ROOT }),
       });
     };
     void probe();
@@ -1164,7 +1230,7 @@ export function FilesPanel(): ReactNode {
         <span className="df-row__icon">{iconFor(entry)}</span>
         <span className="df-row__name">{entry.name}</span>
         {entry.link ? (
-          <span className="df-row__link" title="符号链接">
+          <span className="df-row__link" title={t("row.symlink")}>
             <IconLink />
           </span>
         ) : null}
@@ -1175,17 +1241,17 @@ export function FilesPanel(): ReactNode {
   };
 
   const renderList = (): ReactNode => {
-    if (dir.status === "loading") return <div className="df-note">读取中…</div>;
+    if (dir.status === "loading") return <div className="df-note">{t("list.loading")}</div>;
     if (dir.status === "error") {
       return (
         <div className="df-note df-note--error">
-          <p>{dir.error ?? "目录打不开"}</p>
+          <p>{dir.error === undefined ? t("list.dirError") : textOf(dir.error)}</p>
           <div className="df-note__actions">
             <Button size="small" onClick={() => void loadDir(dir.path)}>
-              重试
+              {t("action.retry")}
             </Button>
             <Button size="small" onClick={() => navigate("/")}>
-              回到 /
+              {t("action.root")}
             </Button>
           </div>
         </div>
@@ -1209,7 +1275,9 @@ export function FilesPanel(): ReactNode {
             <InlineInput
               className="df-row__input"
               initialValue=""
-              placeholder={creating.kind === "dir" ? "新文件夹名字" : "新文件名字"}
+              placeholder={t(
+                creating.kind === "dir" ? "list.newDirPlaceholder" : "list.newFilePlaceholder",
+              )}
               onCommit={(value) => void commitCreate(creating.kind, value)}
               onCancel={() => setCreating(null)}
             />
@@ -1217,8 +1285,8 @@ export function FilesPanel(): ReactNode {
         ) : null}
         {dir.entries.length === 0 && creating === null ? (
           <div className="df-note">
-            <p>空目录</p>
-            <p>右键新建文件或文件夹</p>
+            <p>{t("list.empty")}</p>
+            <p>{t("list.emptyHint")}</p>
           </div>
         ) : null}
         {dir.entries.map((entry) => renderRow(entry))}
@@ -1227,17 +1295,17 @@ export function FilesPanel(): ReactNode {
   };
 
   const renderFile = (current: FileState): ReactNode => {
-    if (current.status === "loading") return <div className="df-note">读取中…</div>;
+    if (current.status === "loading") return <div className="df-note">{t("list.loading")}</div>;
     if (current.status === "error") {
       return (
         <div className="df-note df-note--error">
-          <p>{current.error ?? "打开失败"}</p>
+          <p>{current.error === undefined ? t("file.openError") : textOf(current.error)}</p>
           <div className="df-note__actions">
             <Button size="small" onClick={() => void loadFile(current.path)}>
-              重试
+              {t("action.retry")}
             </Button>
             <Button size="small" onClick={() => downloadPath(current.path)}>
-              下载
+              {t("action.download")}
             </Button>
           </div>
         </div>
@@ -1253,11 +1321,11 @@ export function FilesPanel(): ReactNode {
     if (current.status === "binary") {
       return (
         <div className="df-note">
-          <p>二进制文件（{formatBytes(current.stat?.size ?? null)}）</p>
-          <p>不能在编辑器里打开</p>
+          <p>{t("file.binary", { size: formatBytes(current.stat?.size ?? null) })}</p>
+          <p>{t("file.binaryHint")}</p>
           <div className="df-note__actions">
             <Button size="small" onClick={() => downloadPath(current.path)}>
-              下载
+              {t("action.download")}
             </Button>
           </div>
         </div>
@@ -1282,23 +1350,31 @@ export function FilesPanel(): ReactNode {
   const readOnly = isReadOnlyPath(file === null ? dir.path : file.path);
   const footText =
     busy !== null
-      ? `正在${busy}…`
+      ? t("status.busy", { action: textOf(busy) })
       : notice !== null
-        ? notice.text
+        ? textOf(notice.text)
         : file !== null && file.status === "ready"
-          ? `${formatBytes(file.stat?.size ?? null)} · ${String(countLines(file.text))} 行${dirty ? " · 未保存" : ""}`
+          ? t(dirty ? "status.fileDirty" : "status.file", {
+              size: formatBytes(file.stat?.size ?? null),
+              lines: countLines(file.text),
+            })
           : file === null && dir.status === "ready"
-            ? `${String(dir.entries.length)} 项${clipboard === null ? "" : ` · 剪贴板：${clipboard.paths.map((path) => baseName(path)).join("、")}`}`
+            ? t(clipboard === null ? "status.dir" : "status.dirClipboard", {
+                count: dir.entries.length,
+                names:
+                  clipboard === null
+                    ? ""
+                    : clipboard.paths
+                        .map((path) => baseName(path))
+                        .join(t("status.clipboardSeparator")),
+              })
             : "";
 
   if (api === null) {
     return (
       <div className="df-root df-root--nobridge">
         <style data-plugin-css="@dshweb/files">{STYLE_TEXT}</style>
-        <Banner kind="bad">
-          文件面板需要页面控制面（`parent.__dshwebBridge.control`），当前页面没有。 请从 DSHWeb
-          页面打开 DSH，而不是直接访问预览地址。
-        </Banner>
+        <Banner kind="bad">{t("banner.noBridge")}</Banner>
       </div>
     );
   }
@@ -1318,7 +1394,7 @@ export function FilesPanel(): ReactNode {
       <div className={cx("df-foot", notice !== null && "is-clickable")}>
         <span
           className={cx("df-foot__text", notice?.kind === "error" && "is-error")}
-          title={notice === null ? undefined : "点击关闭"}
+          title={notice === null ? undefined : t("notice.dismiss")}
           onClick={() => {
             if (notice !== null) setNotice(null);
           }}
@@ -1334,15 +1410,16 @@ export function FilesPanel(): ReactNode {
           <div className="df-modal__card" onClick={(event) => event.stopPropagation()}>
             {confirm.kind === "delete" ? (
               <>
-                <h3 className="df-modal__title">删除{confirm.isDir ? "文件夹" : "文件"}</h3>
+                <h3 className="df-modal__title">
+                  {t(confirm.isDir ? "dialog.deleteDirTitle" : "dialog.deleteFileTitle")}
+                </h3>
                 <p className="df-modal__text">
-                  <code>{confirm.path}</code>
-                  {confirm.isDir ? " 会和里面的所有内容一起删除。" : " 将被删除。"}
-                  此操作不可撤销。
+                  <code>{confirm.path}</code>{" "}
+                  {t(confirm.isDir ? "dialog.deleteDirBody" : "dialog.deleteFileBody")}
                 </p>
                 <div className="df-modal__actions">
                   <Button size="small" onClick={() => setConfirm(null)}>
-                    取消
+                    {t("action.cancel")}
                   </Button>
                   <Button
                     size="small"
@@ -1353,17 +1430,17 @@ export function FilesPanel(): ReactNode {
                       removePath(path);
                     }}
                   >
-                    删除
+                    {t("action.delete")}
                   </Button>
                 </div>
               </>
             ) : (
               <>
-                <h3 className="df-modal__title">未保存的修改</h3>
-                <p className="df-modal__text">当前文件有未保存的修改，继续会丢失它们。</p>
+                <h3 className="df-modal__title">{t("dialog.discardTitle")}</h3>
+                <p className="df-modal__text">{t("dialog.discardBody")}</p>
                 <div className="df-modal__actions">
                   <Button size="small" onClick={() => setConfirm(null)}>
-                    取消
+                    {t("action.cancel")}
                   </Button>
                   <Button
                     size="small"
@@ -1374,7 +1451,7 @@ export function FilesPanel(): ReactNode {
                       run();
                     }}
                   >
-                    放弃修改
+                    {t("action.discard")}
                   </Button>
                 </div>
               </>
@@ -1385,20 +1462,20 @@ export function FilesPanel(): ReactNode {
       {conflict !== null ? (
         <div className="df-modal" role="dialog" aria-modal="true" onClick={() => setConflict(null)}>
           <div className="df-modal__card" onClick={(event) => event.stopPropagation()}>
-            <h3 className="df-modal__title">文件已被外部修改</h3>
+            <h3 className="df-modal__title">{t("dialog.conflictTitle")}</h3>
             <p className="df-modal__text">
-              <code>{conflict.path}</code> 在你编辑期间被别的进程改动过
-              {conflict.current === null ? "（现在已被删除）" : ""}。
+              <code>{conflict.path}</code>{" "}
+              {t(conflict.current === null ? "dialog.conflictBodyDeleted" : "dialog.conflictBody")}
             </p>
             <div className="df-modal__actions">
               <Button size="small" onClick={() => setConflict(null)}>
-                取消
+                {t("action.cancel")}
               </Button>
               <Button size="small" onClick={() => void reloadFile()}>
-                重新加载
+                {t("action.reload")}
               </Button>
               <Button size="small" variant="danger" onClick={() => void overwriteFile()}>
-                覆盖保存
+                {t("action.overwrite")}
               </Button>
             </div>
           </div>

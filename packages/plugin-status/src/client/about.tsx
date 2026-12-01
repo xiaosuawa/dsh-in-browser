@@ -1,5 +1,6 @@
 import React, { type ReactNode } from "react";
 import { Card, Row } from "@dshweb/plugin-kit";
+import { t } from "./i18n.ts";
 
 /**
  * 关于页：项目入口 + GPL 源码入口。
@@ -26,30 +27,28 @@ export function AboutPane(props: { readonly version: string }): ReactNode {
   return (
     <div className="dshweb-status__about">
       <Card title={PROJECT_NAME} aside={`v${props.version}`}>
-        <p className="dshweb-status__aboutLead">
-          把 DeepSeek Harness 原样跑在浏览器标签页里：unkernel Wasm aarch64 VM + Worker 内的 Node
-          运行时，不需要远端 DSH 后端。
-        </p>
+        <p className="dshweb-status__aboutLead">{t("about.lead")}</p>
         <Row
-          label="源码"
+          label={t("about.source")}
           value={
             <ExternalLink href={PROJECT_URL}>
               {PROJECT_URL.replace(/^https:\/\//u, "")}
             </ExternalLink>
           }
         />
-        <Row label="许可证" value={<ExternalLink href={LICENSE_URL}>{LICENSE_ID}</ExternalLink>} />
         <Row
-          label="第三方组件"
-          value={<ExternalLink href={THIRD_PARTY_URL}>DSH（MIT）/ unkernel / Alpine</ExternalLink>}
+          label={t("about.license")}
+          value={<ExternalLink href={LICENSE_URL}>{LICENSE_ID}</ExternalLink>}
         />
         <Row
-          label="问题反馈"
-          value={<ExternalLink href={ISSUES_URL}>GitHub Issues</ExternalLink>}
+          label={t("about.thirdParty")}
+          value={<ExternalLink href={THIRD_PARTY_URL}>{t("about.thirdPartyValue")}</ExternalLink>}
         />
-        <p className="dshweb-status__aboutNote">
-          非官方项目，与 DeepSeek 无隶属关系。DeepSeek Harness 本身以 MIT 发布。
-        </p>
+        <Row
+          label={t("about.issues")}
+          value={<ExternalLink href={ISSUES_URL}>{t("about.issuesLink")}</ExternalLink>}
+        />
+        <p className="dshweb-status__aboutNote">{t("about.note")}</p>
       </Card>
     </div>
   );

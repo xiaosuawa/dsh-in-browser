@@ -2,12 +2,13 @@
   "name": "@dshweb/preview",
   "version": "0.1.0",
   "private": true,
-  "description": "DSH 右侧边栏的「预览」tab：输入 URL，本机地址经 /proxy 打开 guest 服务，外部 URL 用 iframe 直连；交互对齐官方 sidebar-browser。",
+  "description": "Sidebar preview tab: open a URL, map local addresses through /proxy to guest services, and embed external URLs in an iframe; behavior mirrors the official sidebar-browser.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "dsh": {
@@ -20,6 +21,7 @@
   },
   "files": [
     "lib",
+    "locale",
     "cordis.patch.yml",
     "README.md"
   ],

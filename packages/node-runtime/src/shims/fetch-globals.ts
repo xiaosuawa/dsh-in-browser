@@ -23,6 +23,11 @@ export interface FetchGlobalsOptions {
   readonly hostFetch?: HostFetch | null;
   /** 没有 wisp 时是否允许回退到宿主 fetch；默认 true。 */
   readonly fallback?: boolean;
+  /**
+   * 活动句柄计数：宿主 fetch 的请求/响应体没有 TCP 句柄可挂，必须自己占一个，
+   * 否则 runtime-host 会在响应（或响应体）回来之前把短命脚本退出。
+   */
+  readonly activity?: import("../activity.ts").ActivityTracker;
   /** 诊断日志（首次回退、undici 加载失败时各一条）。 */
   readonly log?: (message: string) => void;
 }
@@ -120,9 +125,28 @@ export function installNodeFetchGlobals(options: FetchGlobalsOptions): boolean {
    * （body 走异步迭代器交给 undici，状态/头原样搬过来）。
    */
   const hostResponse = async (input: unknown, init?: unknown): Promise<unknown> => {
-    const response = await hostFetch(input, init);
+    // 宿主 fetch 的请求在 runtime-host 眼里没有任何句柄：从发起请求到响应体交付完
+    // （读空/出错/销毁）都要占住活动计数。
+    const release = options.activity?.ref("host-fetch") ?? null;
+    let released = false;
+    const settle = (): void => {
+      if (released) return;
+      released = true;
+      release?.();
+    };
+    let response: unknown;
+    try {
+      response = await hostFetch(input, init);
+    } catch (error) {
+      settle();
+      throw error;
+    }
     const module = loadUndici();
-    if (module === null || typeof module.Response !== "function") return response;
+    if (module === null || typeof module.Response !== "function") {
+      // 没有 undici 时只能把浏览器 Response 原样交出去：body 的消费无法观测，不冒险吊住进程。
+      settle();
+      return response;
+    }
     const candidate = response as {
       body?: unknown;
       status?: number;
@@ -137,10 +161,21 @@ export function installNodeFetchGlobals(options: FetchGlobalsOptions): boolean {
       ...(headers === undefined ? {} : { headers }),
     };
     const body = candidate.body;
-    if (body === null || body === undefined) return new module.Response(null, describe);
-    if (typeof (body as { getReader?: unknown }).getReader !== "function") return response;
-    const readable = toNodeReadable(options.require, body as ForeignBodyStream);
-    return readable === null ? response : new module.Response(readable, describe);
+    if (body === null || body === undefined) {
+      settle();
+      return new module.Response(null, describe);
+    }
+    if (typeof (body as { getReader?: unknown }).getReader !== "function") {
+      settle();
+      return response;
+    }
+    // 响应体收完（EOF/出错）或调用方提前销毁时释放；`settle` 幂等，重复通知无害。
+    const readable = toNodeReadable(options.require, body as ForeignBodyStream, settle);
+    if (readable === null) {
+      settle();
+      return response;
+    }
+    return new module.Response(readable, describe);
   };
 
   /**
@@ -229,10 +264,14 @@ export function installNodeFetchGlobals(options: FetchGlobalsOptions): boolean {
  * 把浏览器 `ReadableStream` 读成一个 Node `Readable`（供 undici 的 `Response` 当 body）。
  *
  * 跨 realm 的浏览器流不能 `instanceof`、也不能交给 `Readable.fromWeb`（brand-check 会拒），
- * 所以只按结构取 `getReader()` 自己泵。`_read` 用 pending 去重：Node 可能在其他分片到达前
- * 重复调用 `_read`。
+ * 所以只按结构取 `getReader()` **主动**泵进 Node `Readable`：不等调用方 `_read`，否则
+ * "body 没人读"时收不到 EOF，活动计数就永远放不掉。`onReceived` 在 EOF/出错/销毁时通知一次。
  */
-function toNodeReadable(require: (id: string) => unknown, body: ForeignBodyStream): unknown | null {
+function toNodeReadable(
+  require: (id: string) => unknown,
+  body: ForeignBodyStream,
+  onReceived?: () => void,
+): unknown | null {
   let Readable: (new (options: Record<string, unknown>) => unknown) | undefined;
   try {
     Readable = (require("node:stream") as { Readable?: typeof Readable }).Readable;
@@ -241,28 +280,41 @@ function toNodeReadable(require: (id: string) => unknown, body: ForeignBodyStrea
   }
   if (typeof Readable !== "function") return null;
   const reader = body.getReader();
-  let pending = false;
-  return new Readable({
-    read(this: { push(chunk: unknown): unknown; destroy(error?: Error): void }): void {
-      if (pending) return;
-      pending = true;
-      void reader.read().then(
-        ({ done, value }) => {
-          pending = false;
-          if (done) this.push(null);
-          else this.push(value);
-        },
-        (error: Error) => {
-          pending = false;
-          this.destroy(error);
-        },
-      );
-    },
+  /** 响应体交付完（EOF/出错）或调用方销毁，只通知一次。 */
+  let notified = false;
+  const notify = (): void => {
+    if (notified) return;
+    notified = true;
+    onReceived?.();
+  };
+  const readable = new Readable({
+    // 主动泵：数据到齐与否不能取决于调用方什么时候读。真 Node 里响应体收完 socket
+    // 就关了；这里也要能在"body 一直没人读"时释放活动计数（否则进程退不出去）。
+    read(): void {},
     destroy(_error: Error | null, callback: (error?: Error | null) => void): void {
       void reader.cancel?.().catch(() => {});
+      notify();
       callback(null);
     },
-  });
+  }) as unknown as {
+    push(chunk: unknown): unknown;
+    destroy(error?: Error): void;
+  };
+  void (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        readable.push(value);
+      }
+      readable.push(null);
+    } catch (error) {
+      readable.destroy(error instanceof Error ? error : new Error(String(error)));
+    } finally {
+      notify();
+    }
+  })();
+  return readable;
 }
 
 function installNodeWebStreams(options: {

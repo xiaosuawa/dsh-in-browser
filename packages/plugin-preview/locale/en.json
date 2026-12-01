@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Preview",
+    "description": "Open a web page or a local guest service in the sidebar; local ports are proxied through the page shell."
+  }
+}

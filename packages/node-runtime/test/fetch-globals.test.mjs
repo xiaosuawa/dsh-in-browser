@@ -57,6 +57,79 @@ test("没有 wisp（router 只有 guest）时直接用宿主 fetch", async (t) =
   assert.equal(calls.length, 1);
 });
 
+test("宿主 fetch 回退：请求/响应体在途时占活动计数（否则短命脚本会提前退出）", async (t) => {
+  t.after(() => uninstallNetworkRouter());
+  withRouter(undefined);
+  let active = 0;
+  const activity = {
+    ref() {
+      active += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        active -= 1;
+      };
+    },
+  };
+  const encoder = new TextEncoder();
+  let finishBody;
+  const bodyFinished = new Promise((resolve) => {
+    finishBody = resolve;
+  });
+  const browserFetch = async () => ({
+    status: 200,
+    statusText: "OK",
+    headers: [],
+    body: {
+      getReader() {
+        let sent = false;
+        return {
+          async read() {
+            if (!sent) {
+              sent = true;
+              return { done: false, value: encoder.encode("hi") };
+            }
+            // 模拟慢响应：body 还没收完。
+            await bodyFinished;
+            return { done: true };
+          },
+        };
+      },
+    },
+  });
+  class FakeResponse {
+    constructor(body, init) {
+      this.body = body;
+      this.status = init.status;
+      this.headers = new Map(init.headers ?? []);
+    }
+  }
+  const scope = makeScope(browserFetch);
+  installNodeFetchGlobals({
+    scope,
+    activity,
+    require: (id) =>
+      id === "node:stream"
+        ? { Readable }
+        : {
+            fetch: async () => {
+              throw new Error("undici is not used when there is no external transport");
+            },
+            Response: FakeResponse,
+          },
+  });
+  const response = await scope.fetch("https://api.example.test/x");
+  assert.equal(active, 1, "响应体还没收完时必须占住事件循环");
+  // 不读 body 也要在收到 EOF 后释放：短命脚本 `fetch(url)` 不读响应体同样要能退出。
+  finishBody();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(active, 0, "响应体收完后释放");
+  let text = "";
+  for await (const chunk of response.body) text += Buffer.from(chunk).toString();
+  assert.equal(text, "hi", "先到的分片留在 Readable 缓冲里，之后仍能读");
+});
+
 test("有 wisp（external transport）时走 undici，并把 Request 形输入降级成 (url, init)", async (t) => {
   t.after(() => uninstallNetworkRouter());
   withRouter(transport);

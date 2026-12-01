@@ -70,13 +70,22 @@ function installGuestNetwork(
   const transport = createCapdTransport({ control, openData });
   let external: ReturnType<typeof createWispTransport> | undefined;
   if (network !== undefined && network.servers.length > 0) {
-    // 只有假 IP 解析：Wisp 的 CONNECT 把主机名交给服务端，客户端只需要一个地址让 dns/net
-    // 两边对得上（详见 `net/wisp-transport.ts`）。
-    external = createWispTransport({
-      servers: network.servers,
-      Duplex: stream.Duplex as unknown as Parameters<typeof createWispTransport>[0]["Duplex"],
-      resolver: createFakeIpResolver(),
-    });
+    // 网络配置是**启动参数**：一个坏 URL 不能让整个 DSH 子运行时起不来。页面侧已经在
+    // 保存/读盘时逐项校验；这里再兜一层，失败只记日志并退回"没有外网出口"，host 侧随后
+    // 的 connect 会如实报 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。
+    try {
+      // 只有假 IP 解析：Wisp 的 CONNECT 把主机名交给服务端，客户端只需要一个地址让 dns/net
+      // 两边对得上（详见 `net/wisp-transport.ts`）。
+      external = createWispTransport({
+        servers: network.servers,
+        Duplex: stream.Duplex as unknown as Parameters<typeof createWispTransport>[0]["Duplex"],
+        resolver: createFakeIpResolver(),
+      });
+    } catch (error) {
+      console.warn(
+        `[net] wisp transport is unavailable; external connections will fail honestly: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
   installNetworkRouter(
     createNetworkRouter({ guest: transport, ...(external === undefined ? {} : { external }) }),

@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { createActivityTracker } from "../src/activity.ts";
 import { createCapdTransport } from "../src/net/capd-transport.ts";
 import { createNetworkRouter, installNetworkRouter } from "../src/net/router.ts";
 import { transportError } from "../src/net/transport.ts";
@@ -71,6 +72,36 @@ test("tcp 句柄的 getAsyncId 稳定：net.Socket 的 async id 是句柄属性�
   const closed = onceEvent(socket, "close");
   socket.destroy();
   await closed;
+});
+
+test("tcp 句柄活动计数：连接中/已连接占住，close/unref 释放（短命脚本不能提前退出）", async (t) => {
+  const activity = createActivityTracker();
+  const tracked = createNodeRuntime({
+    parts: { index, bytes },
+    process: { version: index.version, platform: process.platform },
+    fs: createCapdFsHost(createHostTransport()),
+    activity,
+  });
+  const trackedNet = tracked.require("node:net");
+  const sockets = () => activity.snapshot().byKind["tcp-socket"] ?? 0;
+  const { transport } = withNetwork(t);
+  const listener = transport.listen({ host: "127.0.0.1", port: 0 });
+  const socket = trackedNet.connect({ host: "127.0.0.1", port: listener.port });
+  socket.on("error", () => {});
+  // 真 libuv 的 socket 默认 ref：connect 还没回来时事件循环也不能归零。
+  // （`net.connect` 先查 dns 再拿句柄，所以这里等它真正进入 connect。）
+  const connected = onceEvent(socket, "connect");
+  await waitUntil(() => sockets() === 1, 2000, "连接中的 socket 占住事件循环");
+  await connected;
+  assert.equal(sockets(), 1, "已连接的 socket 也要占住");
+  socket.unref();
+  assert.equal(sockets(), 0, "unref 必须释放");
+  socket.ref();
+  assert.equal(sockets(), 1, "ref 必须重新占住");
+  const closed = onceEvent(socket, "close");
+  socket.destroy();
+  await closed;
+  assert.equal(sockets(), 0, "close 必须释放");
 });
 
 test("net.connect：双向数据 + 半关闭（Node end → guest EOF，反向仍可写）", async (t) => {

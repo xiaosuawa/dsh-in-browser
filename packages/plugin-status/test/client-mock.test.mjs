@@ -271,7 +271,7 @@ function loadClient(options = {}) {
     console: { log() {}, warn() {}, error() {}, info() {} },
     document,
     URL: globalThis.URL,
-    navigator: { hardwareConcurrency: 8 },
+    navigator: { hardwareConcurrency: 8, language: "zh-CN", languages: ["zh-CN"] },
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
     setInterval(fn, ms) {
@@ -516,7 +516,9 @@ test("apply(ctx)：在 settings.section 注册 DSH in Browser 行（内部 id �
   assert.equal(options.name, "settings.section");
   assert.equal(options.id, "dshweb");
   assert.equal(options.order, 25);
-  assert.equal(options.label, "DSH in Browser");
+  // 品牌名两种语言一致；label 必须是 thunk，切语言时投影会重新读取。
+  assert.equal(typeof options.label, "function");
+  assert.equal(options.label(), "DSH in Browser");
   assert.equal(registered[0].component, loaded.plugin.__internals.StatusSection);
 });
 
@@ -614,6 +616,7 @@ test("设置：改 vCPU/服务器并保存，restartRequired 显示为重启提�
       return standardControl()(op, payload);
     },
   });
+  const tr = loaded.plugin.__internals.t;
   const handle = loaded.mount(loaded.plugin.__internals.StatusSection);
   handle.render();
   await settle();
@@ -645,7 +648,7 @@ test("设置：改 vCPU/服务器并保存，restartRequired 显示为重启提�
   assert.deepEqual([...call.payload.network.servers], ["wss://a.example/", "wss://b.example/"]);
   assert.equal("doh" in call.payload.network, false, "DoH 已删除，保存的 patch 里不应再出现");
 
-  assert.match(handle.text(), /设置已保存/u);
+  assert.ok(handle.text().includes(tr("save.persisted", { suffix: "" })), "保存成功要提示");
   assert.match(handle.text(), /vCPU/u, "重启提示要列出键的中文名");
   assert.ok(handle.find((element) => element.props["data-dshweb-banner"] === "warn") !== null);
 
@@ -657,7 +660,7 @@ test("设置：改 vCPU/服务器并保存，restartRequired 显示为重启提�
     loaded.calls.some((entry) => entry.op === "restart"),
     false,
   );
-  assert.match(handle.text(), /确认重启/u);
+  assert.ok(handle.text().includes(tr("restart.confirm")), "确认重启文案要走字典");
   findAction(handle, "restart").props.onClick();
   await settle();
   assert.ok(
@@ -749,8 +752,10 @@ test("设置：测试 wisp 连接（network.probe）显示每个服务器的结�
   const call = loaded.calls.find((entry) => entry.op === "network.probe");
   assert.ok(call !== undefined);
   assert.deepEqual([...call.payload.servers], ["wss://wisp.example.com/"]);
+  const tr = loaded.plugin.__internals.t;
   assert.match(handle.text(), /可连接/u);
-  assert.match(handle.text(), /120 ms/u);
+  // 设置表单自己不带翻译入口，plugin-kit 按浏览器语言（沙箱是 zh-CN）格式化成中文单位。
+  assert.ok(handle.text().includes(tr("kit.duration.milliseconds", { value: 120 })));
 });
 
 test("数据盘：导出成功显示文件名/大小，下载由页面触发", async () => {
@@ -766,12 +771,18 @@ test("数据盘：导出成功显示文件名/大小，下载由页面触发", a
   const handle = loaded.mount(loaded.plugin.__internals.StatusSection);
   handle.render();
   await settle();
+  const tr = loaded.plugin.__internals.t;
   findTab(handle, "data").props.onClick();
   await settle();
   findAction(handle, "export").props.onClick();
   await settle();
-  assert.match(handle.text(), /已导出数据盘/u);
-  assert.match(handle.text(), /dshweb-data\.2026-11-26\.kwsparse/u);
+  const details =
+    tr("export.filename", { filename: "dshweb-data.2026-11-26.kwsparse" }) +
+    tr("export.size", { size: "256.0 MiB" });
+  assert.ok(
+    handle.text().includes(tr("export.done", { details })),
+    "导出成功文案要用当前语言：" + handle.text(),
+  );
   assert.match(handle.text(), /256\.0 MiB/u);
   const call = loaded.calls.find((entry) => entry.op === "exportDataDisk");
   assert.equal(call.payload.download, true);
@@ -791,8 +802,11 @@ test("数据盘：导出失败原样显示真实 message（跨 realm 的 Error �
   await settle();
   findAction(handle, "export").props.onClick();
   await settle();
-  assert.match(handle.text(), /导出失败/u);
-  assert.ok(handle.text().includes(reason));
+  const tr = loaded.plugin.__internals.t;
+  assert.ok(
+    handle.text().includes(tr("export.failed", { error: reason })),
+    "真实错误必须原样出现在失败横幅里",
+  );
 });
 
 test('数据盘：导入把 File 原样交给 control("importDataDisk")', async () => {
@@ -821,7 +835,12 @@ test('数据盘：导入把 File 原样交给 control("importDataDisk")', async 
   const call = loaded.calls.find((entry) => entry.op === "importDataDisk");
   assert.ok(call !== undefined);
   assert.equal(call.payload, file);
-  assert.match(handle.text(), /已导入数据盘/u);
+  const tr = loaded.plugin.__internals.t;
+  const details = tr("import.details", {
+    blocks: "65536",
+    size: tr("import.size", { size: "256.0 MiB" }),
+  });
+  assert.ok(handle.text().includes(tr("import.done", { details })));
 });
 
 test("数据盘：清空两段式确认，第二次才发 clearData", async () => {
@@ -842,13 +861,17 @@ test("数据盘：清空两段式确认，第二次才发 clearData", async () =
     loaded.calls.some((entry) => entry.op === "clearData"),
     false,
   );
-  assert.match(handle.text(), /确认清空（不可恢复）/u);
+  const tr = loaded.plugin.__internals.t;
+  assert.ok(handle.text().includes(tr("data.action.clearConfirm")));
 
   findAction(handle, "clear-confirm").props.onClick();
   await settle();
   assert.ok(loaded.calls.some((entry) => entry.op === "clearData"));
-  assert.match(handle.text(), /已安排清空/u);
-  assert.match(handle.text(), /\?fresh/u);
+  const url = "http://127.0.0.1:53100/?fresh=";
+  assert.ok(
+    handle.text().includes(tr("clear.done", { url: tr("clear.url", { url }) })),
+    "清空成功文案要用当前语言",
+  );
 });
 
 test("没有控制面（独立 DSH 前端 / 桥未装）：显示 CONTROL_MISSING", async () => {
@@ -856,12 +879,13 @@ test("没有控制面（独立 DSH 前端 / 桥未装）：显示 CONTROL_MISSIN
   const handle = loaded.mount(loaded.plugin.__internals.StatusSection);
   handle.render();
   await settle();
-  assert.ok(handle.text().includes("control plane unavailable"), "实际文本：" + handle.text());
+  const tr = loaded.plugin.__internals.t;
+  assert.ok(handle.text().includes(tr("control.missing")), "实际文本：" + handle.text());
   findTab(handle, "data").props.onClick();
   await settle();
   findAction(handle, "export").props.onClick();
   await settle();
-  assert.match(handle.text(), /control plane unavailable/u);
+  assert.ok(handle.text().includes(tr("control.missing")));
 });
 
 test("卸载时清理轮询 timer（设置页关掉后停止轮询）", async () => {
@@ -878,10 +902,10 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
   const internals = loadClient().plugin.__internals;
   assert.equal(internals.formatUptime(372345), "6 分 12 秒");
   assert.equal(internals.formatUptime(45_000), "45 秒");
-  assert.equal(internals.formatUptime(3_723_000), "1 小时 2 分");
-  assert.equal(internals.formatUptime(null), "—");
-  assert.equal(internals.formatDuration(1234), "1.2 s");
-  assert.equal(internals.formatDuration(480), "480 ms");
+  assert.equal(internals.formatUptime(3_723_000, internals.t), "1 小时 2 分");
+  assert.equal(internals.formatUptime(null, internals.t), "—");
+  assert.equal(internals.formatDuration(1234, internals.t), "1.2 秒");
+  assert.equal(internals.formatDuration(480, internals.t), "480 毫秒");
   assert.equal(internals.formatBytes(268435456), "256.0 MiB");
   assert.equal(internals.formatBytes(1536), "1.5 KiB");
   assert.equal(internals.formatGiB(4096), "4 GiB");
@@ -910,12 +934,57 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
   assert.equal(patch.dataDiskSizeMiB, 4096);
   assert.deepEqual([...patch.network.servers], ["wss://wisp.example.com/"]);
 
+  // 设置页保存的是整份草稿，Tailscale 字段必须一起进 patch；否则只改 Tailscale 时
+  // 页面收不到任何 tailscale 变更（这正是"保存后又变回去"的另一半原因）。
+  const tailscalePatch = internals.draftToPatch({
+    ...draft,
+    tailscaleEnabled: true,
+    tailscaleAuthKey: "tskey-auth-example",
+    tailscaleHostname: "dshweb-node",
+    tailscaleExitNode: "exit-node",
+    tailscaleAcceptRoutes: true,
+    tailscaleControlURL: "https://headscale.example.com",
+  });
+  assert.deepEqual(
+    { ...tailscalePatch.network.tailscale },
+    {
+      enabled: true,
+      authKey: "tskey-auth-example",
+      hostname: "dshweb-node",
+      exitNode: "exit-node",
+      acceptRoutes: true,
+      controlURL: "https://headscale.example.com",
+    },
+  );
+
   assert.deepEqual(
     [...internals.parseServers(" wss://a \nwss://b, wss://a\n")],
     ["wss://a", "wss://b"],
   );
   assert.equal(internals.isDraftDirty(draft, STATUS.config), false);
   assert.equal(internals.isDraftDirty({ ...draft, cpus: 4 }, STATUS.config), true);
+  assert.equal(
+    internals.isDraftDirty({ ...draft, tailscaleEnabled: true }, STATUS.config),
+    true,
+    "只改 Tailscale 也算有改动（否则保存按钮不会亮）",
+  );
+
+  // wisp 地址按运行时的规则校验：`ws:/host`（少一条斜杠）会被 URL 解析器"修正"，
+  // 但运行时按 `^wss?://` 拒绝；这种值一旦保存，下次启动就会让 DSH 起不来。
+  assert.equal(internals.isWispUrl("ws://127.0.0.1:6001"), true);
+  assert.equal(internals.isWispUrl("wss://wisp.example.com/"), true);
+  assert.equal(internals.isWispUrl("ws:/127.0.0.1:6001"), false);
+  assert.equal(internals.isWispUrl("wss:example.com"), false);
+  assert.equal(internals.isWispUrl("https://wisp.example.com/"), false);
+  assert.equal(internals.isWispUrl("ws://"), false);
+  assert.deepEqual(
+    [
+      ...internals
+        .validateDraft({ ...draft, networkMode: "wisp", wispText: "ws:/127.0.0.1:6001" })
+        .map((issue) => issue.field),
+    ],
+    ["servers"],
+  );
 
   assert.deepEqual([...internals.validateDraft(draft)], []);
   const bad = internals.validateDraft({
@@ -971,4 +1040,145 @@ test("控制面：沿同源父链探测（最多 8 层），同步抛出归一�
   assert.equal(typeof aliasControl, "function");
   const value = await aliasControl("status");
   assert.equal(value.phase, "live");
+});
+
+/** 最小 locale 服务：注册字典、按当前语言查表、可切语言（复刻 DSH `locale` 的查找语义）。 */
+function createLocaleService(active = "zh") {
+  const namespaces = new Map();
+  let snapshot = { active, revision: 0 };
+  return {
+    getSnapshot: () => snapshot,
+    register(namespace, locale, dictionary) {
+      const locales = namespaces.get(namespace) ?? new Map();
+      locales.set(locale, dictionary);
+      namespaces.set(namespace, locales);
+      return () => locales.delete(locale);
+    },
+    bind(namespace) {
+      return (key, params) => {
+        for (const locale of [snapshot.active, "en"]) {
+          const template = namespaces.get(namespace)?.get(locale)?.[key];
+          if (template !== undefined) {
+            if (params === undefined) return template;
+            return template.replace(/\{(\w+)\}/gu, (match, name) =>
+              name in params ? String(params[name]) : match,
+            );
+          }
+        }
+        return key;
+      };
+    },
+    setActive(locale) {
+      snapshot = { active: locale, revision: snapshot.revision + 1 };
+    },
+    registered: () => namespaces,
+  };
+}
+
+test("字典：中英键集一致、占位一致、没有空文案", () => {
+  const { dictionaries, NS } = loadClient().plugin.__internals;
+  assert.equal(NS, "dshweb.status");
+  const zhKeys = Object.keys(dictionaries.zh).sort();
+  const enKeys = Object.keys(dictionaries.en).sort();
+  assert.ok(zhKeys.length > 0);
+  assert.deepEqual(enKeys, zhKeys, "英文必须是中文键集的完整镜像");
+  for (const key of zhKeys) {
+    assert.notEqual(dictionaries.zh[key].trim(), "", `中文文案为空：${key}`);
+    assert.notEqual(dictionaries.en[key].trim(), "", `英文文案为空：${key}`);
+    const placeholders = (text) => [...text.matchAll(/\{(\w+)\}/gu)].map((m) => m[1]).sort();
+    assert.deepEqual(
+      placeholders(dictionaries.en[key]),
+      placeholders(dictionaries.zh[key]),
+      `占位符不一致：${key}`,
+    );
+  }
+});
+
+test("locale 服务：注册字典，切到英文后文案跟着变", () => {
+  const loaded = loadClient();
+  const service = createLocaleService("zh");
+  const ctx = {
+    get: (name) => (name === "locale" ? service : undefined),
+    effect: (run) => run(),
+    slots: { inject: (key, run) => run(), register: () => ({}) },
+  };
+  loaded.plugin.apply(ctx);
+  const { t, NS, locale, dictionaries } = loaded.plugin.__internals;
+  assert.equal(typeof locale.attach, "function");
+  assert.equal(typeof t, "function");
+  // 设置表单来自 `@dshweb/page-config`，它有自己的命名空间；apply 时一并注册。
+  const namespaces = [...service.registered().keys()];
+  assert.ok(namespaces.includes(NS), `missing ${NS}: ${namespaces.join(", ")}`);
+  assert.ok(
+    namespaces.includes("dshweb.pageConfig"),
+    `missing dshweb.pageConfig: ${namespaces.join(", ")}`,
+  );
+  assert.deepEqual([...service.registered().get(NS).keys()].sort(), ["en", "zh"]);
+  assert.equal(service.registered().get(NS).get("zh"), dictionaries.zh);
+
+  assert.equal(t("data.action.refresh"), "刷新");
+  assert.equal(t("overview.runtime.snapshot", { time: "12:00" }), "快照 12:00");
+  service.setActive("en");
+  assert.equal(t("data.action.refresh"), "Refresh");
+  assert.equal(t("overview.runtime.snapshot", { time: "12:00" }), "Snapshot 12:00");
+  assert.equal(t("data.action.cancel"), "Cancel");
+});
+
+test("没有该语言的字典时回退英文，缺失的键原样返回", () => {
+  const loaded = loadClient();
+  const service = createLocaleService("ja");
+  loaded.plugin.apply({
+    get: (name) => (name === "locale" ? service : undefined),
+    effect: (run) => run(),
+    slots: { inject: (key, run) => run(), register: () => ({}) },
+  });
+  const { t } = loaded.plugin.__internals;
+  assert.equal(t("data.action.refresh"), "Refresh", "ja 没有字典时落到英文");
+  assert.equal(t("no.such.key"), "no.such.key");
+});
+
+test("设置表单：共享包 page-config 的文案跟着 locale 服务切语言", () => {
+  const loaded = loadClient();
+  const service = createLocaleService("zh");
+  loaded.plugin.apply({
+    get: (name) => (name === "locale" ? service : undefined),
+    effect: (run) => run(),
+    slots: { inject: (key, run) => run(), register: () => ({}) },
+  });
+  const { SettingsPane, draftFromConfig } = loaded.plugin.__internals;
+  const config = {
+    cpus: 2,
+    memoryMiB: 2048,
+    dataDiskSizeMiB: 4096,
+    network: { mode: "off", servers: [] },
+  };
+  const configState = {
+    config,
+    defaults: config,
+    persisted: true,
+    restartRequired: [],
+    warnings: [],
+  };
+  const handle = loaded.mount(() =>
+    SettingsPane({
+      draft: draftFromConfig(config),
+      configState,
+      configError: null,
+      status: null,
+      busy: null,
+      probes: null,
+      onDraft: () => {},
+      onSave: () => {},
+      onReset: () => {},
+      onProbe: () => {},
+    }),
+  );
+  handle.render();
+  assert.match(handle.text(), /计算/u);
+  assert.match(handle.text(), /设置已是最新/u);
+  service.setActive("en");
+  handle.render();
+  assert.match(handle.text(), /Compute/u);
+  assert.match(handle.text(), /Settings are up to date/u);
+  assert.doesNotMatch(handle.text(), /计算/u, "切到英文后不应残留中文");
 });

@@ -2,12 +2,13 @@
   "name": "@dshweb/status",
   "version": "0.1.0",
   "private": true,
-  "description": "DSH in Browser 的设置页 section（内部 id 仍是 dshweb）：资源设置（vCPU/内存/数据盘/wisp）+ 运行监控 + 数据盘管理 + 关于；源码 TS/TSX，构建为单文件经典脚本。",
+  "description": "DSH in Browser settings section: resource settings (vCPU/memory/data disk/wisp/tailnet), runtime monitoring, data disk management, and about.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "dsh": {
@@ -20,6 +21,7 @@
   },
   "files": [
     "lib",
+    "locale",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -27,6 +29,11 @@
     "test": "node --test",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "node ../image/src/build/client-bundles.ts"
+  },
+  "dependencies": {
+    "@dshweb/page-config": "workspace:*",
+    "@dshweb/plugin-kit": "workspace:*",
+    "react": "18.3.1"
   },
   "license": "GPL-3.0-or-later"
 }

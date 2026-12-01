@@ -18,6 +18,14 @@ export interface HttpFetchFallbackOptions {
   readonly require: (id: string) => unknown;
   /** 宿主 fetch（浏览器原生，必须在安装 Node fetch 之前捕获）。 */
   readonly fetch: (input: string, init?: Record<string, unknown>) => Promise<unknown>;
+  /**
+   * 活动句柄计数。
+   *
+   * 回退路径没有 TCP 句柄（请求是宿主 fetch 发的），不占一个计数的话 runtime-host 会在
+   * 响应回来之前就认为脚本跑完了 —— 短命 CLI（`npm view`）会以 0/1 退出，npm 只会打印
+   * "Exit handler never called!"。请求从 dispatch 到响应体读空/出错/取消为止都要占住。
+   */
+  readonly activity?: import("../activity.ts").ActivityTracker;
   readonly log?: (message: string) => void;
 }
 
@@ -103,7 +111,12 @@ export function installHttpFetchFallback(options: HttpFetchFallbackOptions): boo
       if (normalized === null || shouldUseNative(normalized)) {
         return originalRequest.apply(this, args);
       }
-      return createFetchRequest(normalized, { fetch: options.fetch, EventEmitter, Readable });
+      return createFetchRequest(normalized, {
+        fetch: options.fetch,
+        EventEmitter,
+        Readable,
+        ...(options.activity === undefined ? {} : { activity: options.activity }),
+      });
     };
     module.request = request;
     if (typeof originalGet === "function") {
@@ -195,6 +208,7 @@ interface FetchRequestDeps {
   readonly fetch: (input: string, init?: Record<string, unknown>) => Promise<unknown>;
   readonly EventEmitter: EventEmitterCtor;
   readonly Readable: ReadableCtor;
+  readonly activity?: import("../activity.ts").ActivityTracker;
 }
 
 /** 一个最小的 `ClientRequest` 替身：缓冲写入，`end()` 时用 fetch 发出去并合成 IncomingMessage。 */
@@ -222,6 +236,15 @@ function createFetchRequest(normalized: NormalizedRequest, deps: FetchRequestDep
   let timeoutMs = 0;
   let timeoutCallback: (() => void) | undefined;
   let controller: AbortController | null = null;
+  /** 在途请求占的活动句柄；响应体交付完、失败或取消后释放（幂等）。 */
+  let releaseActivity: (() => void) | null = null;
+  const holdActivity = (): void => {
+    releaseActivity ??= deps.activity?.ref("http-fetch") ?? null;
+  };
+  const settleActivity = (): void => {
+    releaseActivity?.();
+    releaseActivity = null;
+  };
 
   const request = {
     method,
@@ -297,6 +320,8 @@ function createFetchRequest(normalized: NormalizedRequest, deps: FetchRequestDep
       if (destroyed) return;
       destroyed = true;
       request.aborted = true;
+      // 取消的请求不再有响应体可等：活动计数立刻释放，别把进程吊住。
+      settleActivity();
       controller?.abort();
       emitter.emit("abort");
       emitter.emit("close");
@@ -311,6 +336,9 @@ function createFetchRequest(normalized: NormalizedRequest, deps: FetchRequestDep
 
   async function dispatch(): Promise<void> {
     if (destroyed) return;
+    // 请求真的发出去之后才占计数：`http.request()` 建了不发（没有 end）不撑事件循环，
+    // 与真 Node 一致。
+    holdActivity();
     controller = typeof AbortController === "function" ? new AbortController() : null;
     let timer: unknown;
     if (timeoutMs > 0) {
@@ -341,9 +369,14 @@ function createFetchRequest(normalized: NormalizedRequest, deps: FetchRequestDep
         redirect: "manual",
         ...(controller === null ? {} : { signal: controller.signal }),
       })) as ResponseLike;
-      if (destroyed) return;
-      emitter.emit("response", toIncomingMessage(response, deps.Readable));
+      if (destroyed) {
+        settleActivity();
+        return;
+      }
+      // 释放交给响应体：客户端可能还在读（或还没开始读）body，读完/销毁时再 settle。
+      emitter.emit("response", toIncomingMessage(response, deps.Readable, settleActivity));
     } catch (error) {
+      settleActivity();
       if (destroyed) return;
       emitter.emit("error", fallbackError(error, url));
     } finally {
@@ -355,8 +388,14 @@ function createFetchRequest(normalized: NormalizedRequest, deps: FetchRequestDep
 }
 
 /** 把 fetch 的 Response 合成一个 `IncomingMessage` 形状的 Readable（status/headers/流式 body）。 */
-function toIncomingMessage(response: ResponseLike, Readable: ReadableCtor): ReadableLike {
+function toIncomingMessage(
+  response: ResponseLike,
+  Readable: ReadableCtor,
+  onSettled: () => void,
+): ReadableLike {
   const message = new Readable({ read(): void {} });
+  // 调用方中途销毁（`response.destroy()` / 提前 `close`）也要释放活动计数。
+  (message as unknown as EventEmitterLike).once("close", onSettled);
   const record = message as unknown as Record<string, unknown>;
   record.statusCode = response.status;
   record.statusMessage = response.statusText ?? "";
@@ -384,6 +423,7 @@ function toIncomingMessage(response: ResponseLike, Readable: ReadableCtor): Read
   if (body === null || body === undefined) {
     record.complete = true;
     message.push(null);
+    onSettled();
     return message;
   }
   const reader = body.getReader();
@@ -396,8 +436,10 @@ function toIncomingMessage(response: ResponseLike, Readable: ReadableCtor): Read
       }
       record.complete = true;
       message.push(null);
+      onSettled();
     } catch (error) {
       message.destroy(error instanceof Error ? error : new Error(String(error)));
+      onSettled();
     }
   })();
   return message;

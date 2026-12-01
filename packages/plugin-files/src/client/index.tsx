@@ -8,6 +8,8 @@
 import React, { type ReactNode } from "react";
 import { FilesPanel } from "./app.tsx";
 import { publishOpenPath, subscribeOpenPath } from "./bridge.ts";
+import { locale, t } from "./i18n.ts";
+import { en, NS, zh } from "./locales.ts";
 import * as model from "./model.ts";
 
 /** 只依赖 slot、右侧栏 tab 注册表与右侧栏服务；文件 I/O 走页面控制面。 */
@@ -25,6 +27,13 @@ interface PluginContext {
     openTab(kind: string, options?: Record<string, unknown>): void;
   };
   effect(run: () => unknown, label?: string): unknown;
+  /** 读服务（`locale` 缺席时返回 undefined）。 */
+  get?(name: string): unknown;
+  /** cordis 的"服务就绪后回调"（组合里没有 locale 服务时一直不回调）。 */
+  inject?(
+    deps: readonly string[],
+    run: (sub: { get?(name: string): unknown; effect?(fn: () => unknown): unknown }) => void,
+  ): unknown;
 }
 
 const PLUGIN_ID = "@dshweb/files";
@@ -33,25 +42,29 @@ const FILES_KIND = "files";
 
 /** tab 标题；真正的页面内容由 `sidebar.right.pane.tab` 的 keyed slot 决定。 */
 function FilesTitle(): ReactNode {
-  return <span className="df-title">文件</span>;
+  return <span className="df-title">{t("tab.title")}</span>;
 }
 
 export function apply(ctx: PluginContext): void {
+  // 字典挂到 DSH 的 locale 服务上；服务缺席（裁剪组合/单测）时保留浏览器语言兜底。
+  if (typeof ctx.inject === "function") ctx.inject(["locale"], (sub) => locale.attach(sub));
+  else locale.attach(ctx);
+
   ctx.effect(
     () =>
       ctx.sidebarRightTabs.register({
         id: PLUGIN_ID,
         kind: FILES_KIND,
         priority: "extension",
-        title: () => "文件",
+        title: () => t("tab.title"),
         guide: [
           {
             id: "workspace",
             // 官方注册的快捷键（workspace.files）打开的还是同一个 kind，会落到我们。
             commandId: "workspace.files",
             order: 10,
-            title: () => "文件",
-            description: () => "浏览与编辑 guest 里的文件",
+            title: () => t("guide.title"),
+            description: () => t("guide.description"),
           },
         ],
       }),
@@ -96,4 +109,8 @@ export const __internals = {
   model,
   publishOpenPath,
   subscribeOpenPath,
+  NS,
+  t,
+  locale,
+  dictionaries: { zh, en },
 };

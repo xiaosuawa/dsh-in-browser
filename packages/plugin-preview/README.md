@@ -50,6 +50,23 @@ DSH 右侧边栏的**预览** tab。交互对齐官方 `@deepseek-ai/dsh-client-
 `sidebar.right.pane.tab` 与 `sidebar.right.pane.tab.title`。`inject: ['slots','sidebarRightTabs']`，
 **不依赖页面控制面**。
 
+## 文案与 i18n
+
+文案遵循 DSH 官方插件的做法：字典注册进 client 的 `locale` 服务，界面语言跟着 DSH 的
+「设置 → 通用 → 语言」走。
+
+- `src/client/locales.ts` 是唯一的文案表：`zh` 是键集来源，`en` 是它的逐键镜像
+  （`test/client-mock.test.mjs` 校验键集、占位符与空值）；`kit.*` 是 plugin-kit 控件的
+  默认文案，直接展开进来。
+- `src/client/i18n.ts` 建一个模块级翻译入口：`apply()` 里用
+  `ctx.inject(['locale'], (sub) => locale.attach(sub))` 把字典挂到服务上；组合里没有
+  `locale` 服务时（单测、裁剪组合）按浏览器语言回退，插件照常可用。
+- 组件与纯函数都调 `t()`。纯函数（如 `address.ts`）只返回 `{ key, params }`，由渲染处
+  翻译，这样切语言后错误横幅也跟着变。
+- `locale/en.json` / `locale/zh.json` 是**包元数据**（插件管理器里的标题与描述），与上面
+  的界面字典是两件事；`package.json` 的 `exports` 必须导出 `./locale/*.json`。
+- 静态 `inject` **不要**加 `locale`：缺这个服务的组合里插件必须仍然能激活。
+
 ## 验证
 
 ```bash

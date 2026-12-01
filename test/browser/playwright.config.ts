@@ -23,6 +23,10 @@ export default defineConfig({
   globalSetup: "./global-setup.ts",
   use: {
     baseURL: BASE_URL,
+    // 页面壳按 `navigator.languages`/`navigator.language` 解析界面语言（`?lang=` 与
+    // localStorage 都没有时）。e2e 断言的是中文文案（`打开终端`、`重新启动`…），所以让
+    // 浏览器报告中文 locale，页面壳才会渲染中文。
+    locale: "zh-CN",
     viewport: { width: 1280, height: 900 },
     actionTimeout: 60_000,
     screenshot: "only-on-failure",

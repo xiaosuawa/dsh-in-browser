@@ -16,9 +16,15 @@ export interface PreviewTarget {
   readonly port?: number;
 }
 
+/** 失败原因：文案键 + `{name}` 占位；渲染时再翻译，切换语言后横幅跟着变。 */
+export interface PreviewFailure {
+  readonly key: string;
+  readonly params?: Record<string, unknown>;
+}
+
 export type PreviewResolveResult =
   | { readonly ok: true; readonly target: PreviewTarget }
-  | { readonly ok: false; readonly reason: string };
+  | { readonly ok: false; readonly failure: PreviewFailure };
 
 const MAX_URL_LENGTH = 16 * 1024;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "0.0.0.0", "::1"]);
@@ -44,8 +50,10 @@ export function resolvePreviewAddress(
   applicationOrigin: string,
 ): PreviewResolveResult {
   const trimmed = input.trim();
-  if (trimmed === "") return { ok: false, reason: "请输入地址。" };
-  if (trimmed.length > MAX_URL_LENGTH) return { ok: false, reason: "这个地址无效或过长。" };
+  if (trimmed === "") return { ok: false, failure: { key: "address.empty" } };
+  if (trimmed.length > MAX_URL_LENGTH) {
+    return { ok: false, failure: { key: "address.tooLong" } };
+  }
 
   const withPort = expandBarePort(trimmed);
   const candidate =
@@ -61,17 +69,17 @@ export function resolvePreviewAddress(
   try {
     url = new URL(candidate);
   } catch {
-    return { ok: false, reason: "这个地址无效。" };
+    return { ok: false, failure: { key: "address.invalid" } };
   }
   if (url.username !== "" || url.password !== "") {
-    return { ok: false, reason: "地址不能包含用户名或密码。" };
+    return { ok: false, failure: { key: "address.credentials" } };
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { ok: false, reason: "只支持 HTTP 和 HTTPS 地址。" };
+    return { ok: false, failure: { key: "address.scheme" } };
   }
   try {
     if (url.origin === new URL(applicationOrigin).origin) {
-      return { ok: false, reason: "不能在预览里打开 DSH 应用自身。" };
+      return { ok: false, failure: { key: "address.self" } };
     }
   } catch {
     // origin 不可用时不做同源判断；iframe 仍受浏览器自身限制。
@@ -83,14 +91,14 @@ export function resolvePreviewAddress(
   }
 
   if (url.protocol !== "http:") {
-    return { ok: false, reason: "本机地址只支持 http://（预览通道是明文端口转发）。" };
+    return { ok: false, failure: { key: "address.localScheme" } };
   }
   if (url.port === "") {
-    return { ok: false, reason: "本机地址需要显式端口，例如 http://localhost:3000/。" };
+    return { ok: false, failure: { key: "address.localPort" } };
   }
   const port = Number(url.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return { ok: false, reason: `端口无效：${url.port}` };
+    return { ok: false, failure: { key: "address.portInvalid", params: { port: url.port } } };
   }
   const path = `${url.pathname}${url.search}${url.hash}`;
   return {

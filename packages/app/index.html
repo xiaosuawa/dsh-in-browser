@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -14,29 +14,32 @@
   <body>
     <!--
       加载页：虚拟机起来之前唯一可见的界面。结构与视觉对齐 DSH 官方 boot page
-      （HARNESS 字标 + 圆环进度 + 一行提示），切到 iframe 时布局不跳变；文案来自
-      `main.ts` 的 `PHASE_HINTS`。
+      （HARNESS 字标 + 圆环进度 + 一行提示），切到 iframe 时布局不跳变。这里的静态文案
+      是英文默认值，`main.ts` 启动时按 `locale.ts` 解析出的语言立刻替换（`t()` 里的
+      `boot.*` / `rescue.*`）。
     -->
     <div class="boot" data-dsh-boot>
       <main class="boot__card">
         <div class="boot__wordmark">HARNESS</div>
         <div id="spinner" class="boot__spinner" data-dsh-boot-spinner aria-hidden="true"></div>
-        <p id="phase" class="boot__hint" role="status" aria-live="polite">正在准备启动…</p>
+        <p id="phase" class="boot__hint" role="status" aria-live="polite">
+          Checking the browser capabilities…
+        </p>
         <p id="detail" class="boot__detail"></p>
 
         <section id="failure" class="boot__failure" role="alert" aria-live="assertive">
-          <p class="boot__failure-title">启动失败</p>
+          <p class="boot__failure-title">Startup failed</p>
           <pre id="error" class="boot__failure-item" hidden></pre>
-          <p class="boot__failure-hint">刷新页面可重试</p>
+          <p class="boot__failure-hint">Reload the page to try again</p>
         </section>
 
         <!--
           抢救面板的挂载点：DSH 起不来时页面壳仍然活着，能做的事按**卡在哪一段**给 ——
-          VM 在跑 → 交互式终端（真 PTY，与 DSH 无关）+ 导出 + 清除；VM 也没起来 → 只剩导出
-          与清除（命令没有地方跑）。内容由 `src/rescue/` 这个**懒加载**分包渲染：React 与
-          xterm 只在真的失败时才下载。不做任何自动修复，坏文件由用户自己处理。
+          VM 在跑 → 交互式终端（真 PTY，与 DSH 无关）+ 配置 + 导出 + 清除；VM 也没起来 →
+          配置 + 导出与清除（命令没有地方跑）。内容由 `src/rescue/` 这个**懒加载**分包渲染：
+          React 与 xterm 只在真的失败时才下载。不做任何自动修复，坏文件由用户自己处理。
         -->
-        <section id="rescue" class="boot__rescue" hidden aria-label="抢救工具"></section>
+        <section id="rescue" class="boot__rescue" hidden aria-label="Rescue tools"></section>
       </main>
     </div>
 

@@ -1,5 +1,27 @@
 import React, { useRef, type CSSProperties, type ReactNode, type Ref } from "react";
 import baseCss from "./base.css";
+import { kitText, localeTag, type Translate } from "./i18n.ts";
+
+// i18n：字典、翻译函数与插件语言桥。
+export {
+  createPluginLocale,
+  createTranslator,
+  detectLocale,
+  KIT_EN,
+  KIT_ZH,
+  kitText,
+  localeTag,
+  primaryLocale,
+} from "./i18n.ts";
+export type {
+  Dictionary,
+  Dictionaries,
+  LocaleHostContext,
+  LocaleId,
+  LocaleServiceLike,
+  PluginLocale,
+  Translate,
+} from "./i18n.ts";
 
 /** 共享控件样式（`<style>` 文本）。 */
 export const BASE_CSS = baseCss;
@@ -10,24 +32,36 @@ export function cx(...parts: ReadonlyArray<string | false | null | undefined>): 
 
 // 格式化
 
-export function formatUptime(ms: number | null | undefined): string {
+/**
+ * 运行时长：天/小时/分/秒里取最大的两级（秒级只显示秒）。
+ * @param ms 毫秒；非有限值或负数返回 `—`。
+ * @param t 翻译函数；缺省用 plugin-kit 自己的默认文案。
+ * @returns 当前语言下的时长文本。
+ */
+export function formatUptime(ms: number | null | undefined, t: Translate = kitText): string {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
   const total = Math.floor(ms / 1000);
   const days = Math.floor(total / 86400);
   const hours = Math.floor((total % 86400) / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = total % 60;
-  if (days > 0) return `${days} 天 ${hours} 小时`;
-  if (hours > 0) return `${hours} 小时 ${minutes} 分`;
-  if (minutes > 0) return `${minutes} 分 ${seconds} 秒`;
-  return `${seconds} 秒`;
+  if (days > 0) return t("kit.uptime.days", { days, hours });
+  if (hours > 0) return t("kit.uptime.hours", { hours, minutes });
+  if (minutes > 0) return t("kit.uptime.minutes", { minutes, seconds });
+  return t("kit.uptime.seconds", { seconds });
 }
 
-export function formatDuration(ms: number | null | undefined): string {
+/**
+ * 耗时（启动阶段、请求往返等）：小于 1 秒用毫秒，小于 10 秒保留一位小数。
+ * @param ms 毫秒；非有限值或负数返回 `—`。
+ * @param t 翻译函数；缺省用 plugin-kit 自己的默认文案。
+ * @returns 当前语言下的耗时文本。
+ */
+export function formatDuration(ms: number | null | undefined, t: Translate = kitText): string {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 10_000) return `${(ms / 1000).toFixed(1)} s`;
-  return `${Math.round(ms / 1000)} s`;
+  if (ms < 1000) return t("kit.duration.milliseconds", { value: Math.round(ms) });
+  if (ms < 10_000) return t("kit.duration.secondsTenths", { value: (ms / 1000).toFixed(1) });
+  return t("kit.duration.seconds", { value: Math.round(ms / 1000) });
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
@@ -51,10 +85,12 @@ export function formatGiB(mib: number | null | undefined): string {
   return `${rounded} GiB`;
 }
 
-export function formatClock(timestamp: number | null | undefined): string {
+export function formatClock(timestamp: number | null | undefined, locale?: string): string {
   if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) return "—";
   try {
-    return new Date(timestamp).toLocaleTimeString();
+    return new Date(timestamp).toLocaleTimeString(
+      locale === undefined ? undefined : localeTag(locale),
+    );
   } catch {
     return "—";
   }
@@ -227,7 +263,11 @@ export function Tabs(props: TabsProps): ReactNode {
     refs.current[next]?.focus();
   };
   return (
-    <div className="dshweb-kit__tabs" role="tablist" aria-label={props.label ?? "面板"}>
+    <div
+      className="dshweb-kit__tabs"
+      role="tablist"
+      aria-label={props.label ?? kitText("kit.tabs.panel")}
+    >
       {props.tabs.map((item, index) => {
         const active = item.key === props.active;
         return (
@@ -397,7 +437,9 @@ export function Sparkline<T>(props: SparklineProps<T>): ReactNode {
     pen = true;
   }
   if (d === "") {
-    return <div className="dshweb-kit__sparkEmpty">{props.emptyText ?? "还没有样本"}</div>;
+    return (
+      <div className="dshweb-kit__sparkEmpty">{props.emptyText ?? kitText("kit.spark.empty")}</div>
+    );
   }
   return (
     <svg

@@ -35,12 +35,25 @@ import {
 } from "./runtime-assets.ts";
 import { installPreviewRelay, type PreviewRelay } from "./preview-relay.ts";
 import { MultiTabHub, RemoteOwner, type MultiTabOwnerInfo } from "./multi-tab.ts";
+// 页面壳自己看得见的文案（加载页/提示条/失败页静态区）都走这一份字典。
+import { shellLocale, t } from "./locale.ts";
 // 只取类型：`verbatimModuleSyntax` 下 `import type` 会被完全擦除，抢救面板（React + xterm）
 // 因此不会进入首屏 bundle —— 真正的代码在 `showRescue()` 里用 `import()` 懒加载。
 import type { RescueHost } from "./rescue/panel.tsx";
+import type {
+  ConfigState as PageConfigState,
+  ConfigWriteResult as PageConfigWriteResult,
+} from "@dshweb/page-config";
+import {
+  pageConfigChangedKeys,
+  type PageConfig,
+  type PageNetworkConfig,
+  type PageTailscaleConfig,
+} from "./page-config.ts";
 
 /**
- * 启动进度的阶段顺序：既用来算 spinner 的弧长，也是给用户看的阶段名。
+ * 启动进度的阶段顺序：用来算 spinner 的弧长，也是进度协议的阶段名（`vm-worker.ts` 的
+ * `progress()` 用同一组字符串做键）。
  * 顺序必须与 `vm-worker.ts` 的 `progress()` 调用点一致，否则弧长会来回跳；
  * 可选阶段（`清理持久数据`）缺席时弧长直接跨过去。
  */
@@ -59,20 +72,25 @@ const PHASES: readonly string[] = [
   "连接主机",
 ];
 
-/** 阶段 → 加载页提示：用户看到的是"正在做什么"，而不是内部阶段代号。 */
-const PHASE_HINTS: Readonly<Record<string, string>> = {
-  检查浏览器能力: "正在检查浏览器能力…",
-  清理持久数据: "正在清理这台设备上的持久数据…",
-  "注册 Service Worker": "正在注册转发服务…",
-  启动虚拟机: "正在启动 Linux 虚拟机…",
-  加载内核: "正在加载 Linux 内核…",
-  准备数据盘: "正在准备数据盘…",
-  启动内核: "正在启动内核…",
-  "挂载 /opt/dsh": "正在挂载 DeepSeek Harness 镜像…",
-  挂载数据盘: "正在挂载数据盘…",
-  等待操作服务就绪: "等待操作服务就绪…",
-  "启动 DSH": "正在启动 DeepSeek Harness…",
-  连接主机: "正在连接另一个标签页里的主机…",
+/**
+ * 阶段 → 加载页提示的字典键：用户看到的是"正在做什么"，而不是内部阶段代号。
+ *
+ * 阶段名本身是 `vm-worker.ts` 的进度协议，不能改名；显示文案在 `locale.ts` 的
+ * `boot.phase.*` 里，随界面语言切换。表里没有的阶段原样显示阶段名（真话优先）。
+ */
+const PHASE_KEYS: Readonly<Record<string, string | undefined>> = {
+  检查浏览器能力: "boot.phase.checking",
+  清理持久数据: "boot.phase.clearing",
+  "注册 Service Worker": "boot.phase.serviceWorker",
+  启动虚拟机: "boot.phase.startingVm",
+  加载内核: "boot.phase.loadingKernel",
+  准备数据盘: "boot.phase.preparingDataDisk",
+  启动内核: "boot.phase.startingKernel",
+  "挂载 /opt/dsh": "boot.phase.mountingImage",
+  挂载数据盘: "boot.phase.mountingDataDisk",
+  等待操作服务就绪: "boot.phase.waitingForServices",
+  "启动 DSH": "boot.phase.startingDsh",
+  连接主机: "boot.phase.connectingHost",
 };
 
 /**
@@ -137,65 +155,6 @@ let dshPort: number | null = null;
 // 页面配置
 
 /**
- * 页面级配置：设置页/插件经 `control("config.get")` / `control("config.set")` 读写。
- *
- * 只放"下次启动才生效"的机器参数与网络策略。所有键都在页面侧逐项校验；非法值不落盘，
- * 返回 warnings 说明忽略了什么 —— 一个坏键不能让整台机器起不来。
- */
-interface PageNetworkConfig {
-  /** `off` = guest 不装网卡；`wisp` = 经 wisp 服务器出网（guest 命令与宿主 Node 都走它）。 */
-  mode: "off" | "wisp";
-  /**
-   * wisp 服务器（`ws://` / `wss://`）。启动时交给 unkernel 的 wisp 后端；多个会竞速。
-   * 空数组 + mode=wisp 不会假装生效：`status.network.applied` 为 false。
-   */
-  servers: string[];
-  /**
-   * 没有 wisp 时的 guest 回退：`host → baseURL` 的**明文 HTTP** 路由表（unkernel `fetchRoutes`）。
-   * 只对 HTTP:80 生效；与 wisp 并存时路由优先。空表 = 不启用。
-   */
-  routes: Record<string, string>;
-  /** 加入 tailnet（unkernel `NetSpec.tailscale`）；关掉时其余键保留但不生效。 */
-  tailscale: PageTailscaleConfig;
-}
-
-/**
- * Tailscale 配置（全是启动参数）。
- *
- * `authKey` 是**凭据**：它存在 localStorage，和别的启动参数一起被读取；登录成功后节点身份
- * （三把私钥）由 VM Worker 单独写 IndexedDB，不回页面。没有 authKey 时走交互登录，
- * control 给的 URL 经 `status.network.tailscale.authURL` 暴露。
- */
-interface PageTailscaleConfig {
-  enabled: boolean;
-  /** pre-auth key（`tskey-auth-…`）；留空 = 交互登录。 */
-  authKey: string;
-  /** 节点名（tailnet 里显示成 `<hostname>.<tailnet>.ts.net`）；空 = 由 unkernel 决定。 */
-  hostname: string;
-  /** 出口节点（设备名或 100.x 地址）；空 = 不用。 */
-  exitNode: string;
-  /** 同时接受 peer 通告的子网路由（tailscaled 的 `--accept-routes`）。 */
-  acceptRoutes: boolean;
-  /** headscale 的 control 地址；空 = Tailscale 官方 control。 */
-  controlURL: string;
-}
-
-interface PageConfig {
-  /**
-   * 请求的数据盘大小（MiB）。下次启动生效：unkernel 的盘只增不减，而且实际大小还受
-   * 内核里数据盘模板下限约束（模板 4 GiB，配更小不会缩小）——实际值看
-   * `status.dataDisk.sizeMiB`，这里是"请求值"。
-   */
-  dataDiskSizeMiB: number;
-  /** guest vCPU 数。下次启动生效。 */
-  cpus: number;
-  /** guest 内存（MiB）。下次启动生效；分配失败时内核会回退，以 `status.vm.memoryMiB` 为准。 */
-  memoryMiB: number;
-  /** guest 网络（wisp）。下次启动生效。 */
-  network: PageNetworkConfig;
-}
-
-/**
  * localStorage 键；结构变更时改版本后缀，避免不兼容的结构把新页面读崩。
  * `v1` 键只在读取时迁移一次（`migratePageConfig`），保存后删除。
  */
@@ -247,11 +206,19 @@ function clonePageConfig(config: PageConfig): PageConfig {
   };
 }
 
-/** wisp 只接受 WebSocket 地址；`https://` 之类会明确报错，不静默丢弃。 */
+/**
+ * wisp 只接受 `ws://` / `wss://` 的绝对 URL。
+ *
+ * 不能只用 `new URL()`：`ws:/127.0.0.1:6001`（少一条斜杠）会被 WHATWG 解析器补成
+ * `ws://127.0.0.1:6001/`，`protocol` 仍是 `ws:`，于是校验通过、配置落盘；下次启动时
+ * node-runtime/unkernel 的 `^wss?://` 前缀校验才抛错，一个网络配置就把 DSH 带崩。
+ * 这里按运行时的规则校验，坏值在保存/读盘时就被丢掉并给出 warning。
+ */
 function isWispUrl(value: string): boolean {
+  if (!/^wss?:\/\//iu.test(value)) return false;
   try {
     const url = new URL(value);
-    return url.protocol === "ws:" || url.protocol === "wss:";
+    return (url.protocol === "ws:" || url.protocol === "wss:") && url.host !== "";
   } catch {
     return false;
   }
@@ -264,14 +231,6 @@ function isHttpUrl(value: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** 路由表的稳定比较键（键排序后拼接，避免对象属性顺序影响"是否需要重启"）。 */
-function routesKey(routes: Record<string, string>): string {
-  return Object.entries(routes)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([host, base]) => `${host}\u0001${base}`)
-    .join("\u0000");
 }
 
 /**
@@ -288,13 +247,13 @@ function mergePageConfig(
   const config = clonePageConfig(base);
   if (patch === undefined || patch === null) return { config, warnings };
   if (typeof patch !== "object" || Array.isArray(patch)) {
-    warnings.push("配置必须是一个对象；这次写入已忽略");
+    warnings.push(t("config.warn.patchNotObject"));
     return { config, warnings };
   }
   const input = patch as Record<string, unknown>;
   for (const key of Object.keys(input)) {
     if (key !== "dataDiskSizeMiB" && key !== "cpus" && key !== "memoryMiB" && key !== "network") {
-      warnings.push(`未知配置项 ${key}，已忽略`);
+      warnings.push(t("config.warn.unknownKey", { key }));
     }
   }
 
@@ -309,7 +268,11 @@ function mergePageConfig(
       config.dataDiskSizeMiB = value;
     } else {
       warnings.push(
-        `dataDiskSizeMiB 必须是 ${String(MIN_DATA_DISK_MIB)}–${String(MAX_DATA_DISK_MIB)} 的整数（内核模板下限 4 GiB），收到 ${String(value)}，已忽略`,
+        t("config.warn.dataDiskSizeInvalid", {
+          min: String(MIN_DATA_DISK_MIB),
+          max: String(MAX_DATA_DISK_MIB),
+          value: String(value),
+        }),
       );
     }
   }
@@ -325,7 +288,11 @@ function mergePageConfig(
       config.cpus = value;
     } else {
       warnings.push(
-        `cpus 必须是 ${String(MIN_CPUS)}–${String(MAX_CPUS)} 的整数，收到 ${String(value)}，已忽略`,
+        t("config.warn.cpusInvalid", {
+          min: String(MIN_CPUS),
+          max: String(MAX_CPUS),
+          value: String(value),
+        }),
       );
     }
   }
@@ -341,7 +308,11 @@ function mergePageConfig(
       config.memoryMiB = value;
     } else {
       warnings.push(
-        `memoryMiB 必须是 ${String(MIN_MEMORY_MIB)}–${String(MAX_MEMORY_MIB)} 的整数，收到 ${String(value)}，已忽略`,
+        t("config.warn.memoryInvalid", {
+          min: String(MIN_MEMORY_MIB),
+          max: String(MAX_MEMORY_MIB),
+          value: String(value),
+        }),
       );
     }
   }
@@ -349,40 +320,40 @@ function mergePageConfig(
   if (input.network !== undefined) {
     const network = input.network;
     if (network === null || typeof network !== "object" || Array.isArray(network)) {
-      warnings.push("network 必须是一个对象，已忽略");
+      warnings.push(t("config.warn.networkNotObject"));
     } else {
       const networkInput = network as Record<string, unknown>;
       for (const key of Object.keys(networkInput)) {
         if (key !== "mode" && key !== "servers" && key !== "routes" && key !== "tailscale") {
-          warnings.push(`未知网络配置项 network.${key}，已忽略`);
+          warnings.push(t("config.warn.unknownNetworkKey", { key }));
         }
       }
       if (networkInput.mode !== undefined) {
         const mode = networkInput.mode;
         if (mode === "off" || mode === "wisp") config.network.mode = mode;
-        else warnings.push(`network.mode 只能是 "off" 或 "wisp"，收到 ${String(mode)}，已忽略`);
+        else warnings.push(t("config.warn.networkModeInvalid", { value: String(mode) }));
       }
       if (networkInput.servers !== undefined) {
         const servers = networkInput.servers;
         if (!Array.isArray(servers)) {
-          warnings.push("network.servers 必须是字符串数组，已忽略");
+          warnings.push(t("config.warn.serversNotArray"));
         } else {
           const urls: string[] = [];
           for (const item of servers) {
             if (typeof item !== "string" || item.trim() === "") continue;
             const url = item.trim();
             if (!isWispUrl(url)) {
-              warnings.push(`wisp 服务器 ${url} 不是 ws:// 或 wss:// 地址，已忽略`);
+              warnings.push(t("config.warn.wispServerInvalid", { url }));
               continue;
             }
             if (!urls.includes(url)) urls.push(url);
           }
           const dropped = servers.length - urls.length;
           if (dropped > 0 && urls.length > 0) {
-            warnings.push(`network.servers 有 ${String(dropped)} 项为空/非法/重复，已忽略`);
+            warnings.push(t("config.warn.serversDropped", { count: String(dropped) }));
           }
           if (urls.length > MAX_WISP_SERVERS) {
-            warnings.push(`最多保存 ${String(MAX_WISP_SERVERS)} 个 wisp 服务器，多的已忽略`);
+            warnings.push(t("config.warn.serversOverLimit", { max: String(MAX_WISP_SERVERS) }));
           }
           config.network.servers = urls.slice(0, MAX_WISP_SERVERS);
         }
@@ -390,7 +361,7 @@ function mergePageConfig(
       if (networkInput.routes !== undefined) {
         const routes = networkInput.routes;
         if (routes === null || typeof routes !== "object" || Array.isArray(routes)) {
-          warnings.push("network.routes 必须是 { host: baseURL } 对象，已忽略");
+          warnings.push(t("config.warn.routesNotObject"));
         } else {
           const parsed: Record<string, string> = {};
           let dropped = 0;
@@ -403,7 +374,7 @@ function mergePageConfig(
             parsed[name] = base.trim();
           }
           if (dropped > 0) {
-            warnings.push(`network.routes 有 ${String(dropped)} 项 host/baseURL 非法，已忽略`);
+            warnings.push(t("config.warn.routesDropped", { count: String(dropped) }));
           }
           config.network.routes = parsed;
         }
@@ -415,10 +386,10 @@ function mergePageConfig(
   }
 
   if (config.network.mode === "wisp" && config.network.servers.length === 0) {
-    warnings.push("wisp 模式还没有服务器地址：网络不会生效（applied=false）");
+    warnings.push(t("config.warn.wispWithoutServers"));
   }
   if (config.network.tailscale.enabled && config.network.tailscale.authKey === "") {
-    warnings.push("Tailscale 没有 authKey：第一次启动要交互登录（登录地址会出现在状态面板）");
+    warnings.push(t("config.warn.tailscaleWithoutAuthKey"));
   }
 
   return { config, warnings };
@@ -431,24 +402,24 @@ function mergeTailscaleConfig(
   warnings: string[],
 ): void {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
-    warnings.push("network.tailscale 必须是一个对象，已忽略");
+    warnings.push(t("config.warn.tailscaleNotObject"));
     return;
   }
   const record = input as Record<string, unknown>;
   const known = ["enabled", "authKey", "hostname", "exitNode", "acceptRoutes", "controlURL"];
   for (const key of Object.keys(record)) {
-    if (!known.includes(key)) warnings.push(`未知网络配置项 network.tailscale.${key}，已忽略`);
+    if (!known.includes(key)) warnings.push(t("config.warn.unknownTailscaleKey", { key }));
   }
   if (record.enabled !== undefined) {
     if (typeof record.enabled === "boolean") target.enabled = record.enabled;
-    else warnings.push("network.tailscale.enabled 必须是布尔值，已忽略");
+    else warnings.push(t("config.warn.tailscaleEnabledInvalid"));
   }
   if (record.authKey !== undefined) {
     const key = typeof record.authKey === "string" ? record.authKey.trim() : "";
     if (typeof record.authKey !== "string") {
-      warnings.push("network.tailscale.authKey 必须是字符串，已忽略");
+      warnings.push(t("config.warn.tailscaleAuthKeyNotString"));
     } else if (key !== "" && !key.startsWith("tskey-")) {
-      warnings.push("network.tailscale.authKey 不是 tskey- 开头的 pre-auth key，已忽略");
+      warnings.push(t("config.warn.tailscaleAuthKeyPrefix"));
     } else {
       target.authKey = key;
     }
@@ -456,30 +427,30 @@ function mergeTailscaleConfig(
   if (record.hostname !== undefined) {
     const hostname = typeof record.hostname === "string" ? record.hostname.trim() : "";
     if (typeof record.hostname !== "string") {
-      warnings.push("network.tailscale.hostname 必须是字符串，已忽略");
+      warnings.push(t("config.warn.tailscaleHostnameNotString"));
     } else if (hostname !== "" && !isHostname(hostname)) {
-      warnings.push(`network.tailscale.hostname ${hostname} 不是合法主机名，已忽略`);
+      warnings.push(t("config.warn.tailscaleHostnameInvalid", { hostname }));
     } else {
       target.hostname = hostname;
     }
   }
   if (record.exitNode !== undefined) {
     if (typeof record.exitNode !== "string") {
-      warnings.push("network.tailscale.exitNode 必须是字符串，已忽略");
+      warnings.push(t("config.warn.tailscaleExitNodeNotString"));
     } else {
       target.exitNode = record.exitNode.trim();
     }
   }
   if (record.acceptRoutes !== undefined) {
     if (typeof record.acceptRoutes === "boolean") target.acceptRoutes = record.acceptRoutes;
-    else warnings.push("network.tailscale.acceptRoutes 必须是布尔值，已忽略");
+    else warnings.push(t("config.warn.tailscaleAcceptRoutesInvalid"));
   }
   if (record.controlURL !== undefined) {
     const url = typeof record.controlURL === "string" ? record.controlURL.trim() : "";
     if (typeof record.controlURL !== "string") {
-      warnings.push("network.tailscale.controlURL 必须是字符串，已忽略");
+      warnings.push(t("config.warn.tailscaleControlUrlNotString"));
     } else if (url !== "" && !isHttpUrl(url)) {
-      warnings.push("network.tailscale.controlURL 必须是 http(s) 地址，已忽略");
+      warnings.push(t("config.warn.tailscaleControlUrlInvalid"));
     } else {
       target.controlURL = url;
     }
@@ -502,7 +473,7 @@ function migratePageConfig(
   legacy: unknown,
 ): { config: PageConfig; warnings: string[] } {
   if (legacy === null || typeof legacy !== "object" || Array.isArray(legacy)) {
-    return { config: clonePageConfig(base), warnings: ["v1 配置不是对象，已回退默认值"] };
+    return { config: clonePageConfig(base), warnings: [t("config.warn.legacyNotObject")] };
   }
   const input = legacy as Record<string, unknown>;
   const patch: Record<string, unknown> = {};
@@ -522,11 +493,9 @@ function migratePageConfig(
   const merged = mergePageConfig(base, patch);
   const warnings = [...merged.warnings];
   if (typeof input.dataDiskSizeMiB === "number" && input.dataDiskSizeMiB < MIN_DATA_DISK_MIB) {
-    warnings.push(
-      `v1 配置的数据盘 ${String(input.dataDiskSizeMiB)} MiB 低于内核模板的 4 GiB，已按 4 GiB 处理`,
-    );
+    warnings.push(t("config.warn.legacyDiskTooSmall", { size: String(input.dataDiskSizeMiB) }));
   }
-  warnings.push("已从 v1 配置迁移；保存设置后会写入 v2 格式");
+  warnings.push(t("config.warn.legacyMigrated"));
   return merged;
 }
 
@@ -541,7 +510,7 @@ function loadPageConfig(): { config: PageConfig; warnings: string[]; persisted: 
   } catch {
     return {
       config: defaults,
-      warnings: ["浏览器禁用了 localStorage：配置只在本次页面存活，刷新即失"],
+      warnings: [t("config.warn.storageUnavailable")],
       persisted: false,
     };
   }
@@ -553,7 +522,7 @@ function loadPageConfig(): { config: PageConfig; warnings: string[]; persisted: 
     } catch (error) {
       return {
         config: defaults,
-        warnings: [`v1 配置读取失败（${errorText(error)}），已回退默认值`],
+        warnings: [t("config.warn.legacyReadFailed", { error: errorText(error) })],
         persisted: false,
       };
     }
@@ -569,7 +538,7 @@ function loadPageConfig(): { config: PageConfig; warnings: string[]; persisted: 
   } catch (error) {
     return {
       config: defaults,
-      warnings: [`配置读取失败（${errorText(error)}），已回退默认值`],
+      warnings: [t("config.warn.readFailed", { error: errorText(error) })],
       persisted: false,
     };
   }
@@ -602,6 +571,21 @@ function savePageConfig(config: PageConfig): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * 删掉持久化配置（v2 与遗留 v1）。
+ *
+ * 只在启动失败、用户选择"清除数据盘"时调用：那份配置可能正是起不来的原因（例如填错的
+ * wisp 地址），数据盘清了、配置还在，重启后仍然会照着坏配置再失败一次。
+ */
+function clearPageConfig(): void {
+  try {
+    localStorage.removeItem(PAGE_CONFIG_KEY);
+    localStorage.removeItem(LEGACY_PAGE_CONFIG_KEY);
+  } catch {
+    // localStorage 被禁用：没有配置可清，启动流程本来就只能用它。
   }
 }
 
@@ -972,10 +956,13 @@ interface BootState {
   liveMs: number | null;
 }
 
-/** 把 VM Worker 的原始 detail 变成一行能读的补充信息（端口从 ":1234" 变成 "端口 1234"）。 */
+/**
+ * 把 VM Worker 的原始 detail 变成一行能读的补充信息（端口从 ":1234" 变成当前语言的
+ * "端口 1234" / "Port 1234"）。其它 detail 是运行时的真实进度，原样显示。
+ */
 function formatProgressDetail(detail: string | undefined): string {
   if (detail === undefined || detail === "") return "";
-  if (detail.startsWith(":")) return `端口 ${detail.slice(1)}`;
+  if (detail.startsWith(":")) return t("boot.detail.port", { port: detail.slice(1) });
   return detail;
 }
 
@@ -996,6 +983,9 @@ const rescueHost: RescueHost = {
   restart: () => {
     location.reload();
   },
+  readConfig: () => Promise.reject(new Error("the page is not ready to read the configuration")),
+  saveConfig: () => Promise.reject(new Error("the page is not ready to save the configuration")),
+  probeNetwork: () => Promise.reject(new Error("the page is not ready to probe wisp servers")),
 };
 
 /**
@@ -1024,6 +1014,25 @@ function showRescue(): void {
     });
 }
 
+/**
+ * 把 `index.html` 里的静态文案换成当前语言。
+ *
+ * 静态页里是英文默认值（产品默认语言）；这里按 `locale.ts` 解析出的语言替换首屏提示、
+ * 失败页标题/提示与 `aria-label`，并同步 `<html lang>`。只换文本，结构/类名/id 不动。
+ */
+function localizeShellChrome(): void {
+  const phase = document.getElementById("phase");
+  if (phase !== null) phase.textContent = t("boot.phase.checking");
+  const failureTitle = document.querySelector("#failure .boot__failure-title");
+  if (failureTitle !== null) failureTitle.textContent = t("boot.failure.title");
+  const failureHint = document.querySelector("#failure .boot__failure-hint");
+  if (failureHint !== null) failureHint.textContent = t("boot.failure.hint");
+  const rescue = document.getElementById("rescue");
+  if (rescue !== null) rescue.setAttribute("aria-label", t("rescue.aria"));
+  // `lang` 给屏幕阅读器与浏览器的语言相关行为用；`zh` 统一标成 `zh-CN`。
+  document.documentElement.lang = shellLocale() === "zh" ? "zh-CN" : "en";
+}
+
 function createUi(state: BootState): {
   setProgress(progress: StartProgress): void;
   fail(message: string): void;
@@ -1049,7 +1058,8 @@ function createUi(state: BootState): {
       // 重复或乱序的已知阶段只记录，不把已经显示的提示/弧长退回去。
       if (index >= 0 && index < phaseIndex) return;
       if (index >= 0) phaseIndex = index;
-      if (hint !== null) hint.textContent = PHASE_HINTS[progress.phase] ?? progress.phase;
+      const key = PHASE_KEYS[progress.phase];
+      if (hint !== null) hint.textContent = key === undefined ? progress.phase : t(key);
       if (detail !== null) detail.textContent = formatProgressDetail(progress.detail);
       if (spinner !== null && phaseIndex >= 0) {
         // 72° 起步，全部阶段完成时 288°；phaseIndex 单调，所以弧长只增不减。
@@ -1101,7 +1111,7 @@ function showNotice(message: string, kind: NoticeKind = "info"): void {
   const close = document.createElement("button");
   close.type = "button";
   close.className = "notice__close";
-  close.setAttribute("aria-label", "关闭提示");
+  close.setAttribute("aria-label", t("notice.close"));
   close.textContent = "×";
   close.addEventListener("click", () => item.remove(), { once: true });
   item.append(text, close);
@@ -1120,11 +1130,7 @@ interface DataDiskLease {
  */
 async function claimDataDisk(): Promise<DataDiskLease> {
   if (navigator.locks?.request === undefined) {
-    showNotice(
-      "这个浏览器不支持 Web Locks；数据盘仍挂在 OPFS 上，OPFS 自己是独占的（第二个标签页打不开），" +
-        "所以这里直接使用持久数据盘。",
-      "warn",
-    );
+    showNotice(t("notice.noWebLocks"), "warn");
     return { mode: "persistent", release: () => {} };
   }
 
@@ -1647,6 +1653,8 @@ function setPreviewTabId(frame: HTMLIFrameElement, tabId: string): void {
 }
 
 async function main(): Promise<void> {
+  // 先把静态页的英文文案换成当前语言：任何一步失败之前，用户看到的就是该语言的加载页。
+  localizeShellChrome();
   const state: BootState = {
     phase: "boot",
     startedAt: Date.now(),
@@ -1722,7 +1730,7 @@ async function main(): Promise<void> {
   // owner 才消费重置标记；follower 不能清 owner 正在用的盘。
   const resetRequested = persistentMode ? takeDataResetRequest() : false;
   if (resetRequested) {
-    ui.setProgress({ phase: "清理持久数据", detail: "重置数据盘" });
+    ui.setProgress({ phase: "清理持久数据", detail: t("boot.detail.resettingDataDisk") });
     const resetT0 = performance.now();
     const removed = await resetPersistentData();
     // 数据盘可能在 OPFS 里（`kwdisk/<name>-<version>` 目录），那不是 IndexedDB 库，
@@ -1990,21 +1998,7 @@ async function main(): Promise<void> {
   };
 
   /** 已保存、但要下次启动才生效的配置键。 */
-  const restartRequiredKeys = (): string[] => {
-    const keys: string[] = [];
-    if (config.dataDiskSizeMiB !== bootedConfig.dataDiskSizeMiB) keys.push("dataDiskSizeMiB");
-    if (config.cpus !== bootedConfig.cpus) keys.push("cpus");
-    if (config.memoryMiB !== bootedConfig.memoryMiB) keys.push("memoryMiB");
-    if (
-      config.network.mode !== bootedConfig.network.mode ||
-      config.network.servers.join("\u0000") !== bootedConfig.network.servers.join("\u0000") ||
-      routesKey(config.network.routes) !== routesKey(bootedConfig.network.routes) ||
-      JSON.stringify(config.network.tailscale) !== JSON.stringify(bootedConfig.network.tailscale)
-    ) {
-      keys.push("network");
-    }
-    return keys;
-  };
+  const restartRequiredKeys = (): string[] => pageConfigChangedKeys(bootedConfig, config);
 
   /** 数据盘实际大小：机器就绪后按 unkernel 报的尺寸（盘只增不减），否则按配置。 */
   const currentDataDiskSizeMiB = (): number => machine?.dataDiskSizeMiB ?? config.dataDiskSizeMiB;
@@ -2093,22 +2087,11 @@ async function main(): Promise<void> {
     const merged = mergePageConfig(config, payload);
     const warnings = [...merged.warnings];
     const next = merged.config;
-    const changed: string[] = [];
-    if (next.dataDiskSizeMiB !== config.dataDiskSizeMiB) changed.push("dataDiskSizeMiB");
-    if (next.cpus !== config.cpus) changed.push("cpus");
-    if (next.memoryMiB !== config.memoryMiB) changed.push("memoryMiB");
-    if (
-      next.network.mode !== config.network.mode ||
-      next.network.servers.join("\u0000") !== config.network.servers.join("\u0000") ||
-      routesKey(next.network.routes) !== routesKey(config.network.routes)
-    ) {
-      changed.push("network");
-    }
+    const changed = pageConfigChangedKeys(config, next);
     if (changed.length > 0) {
       config = next;
       configPersisted = savePageConfig(config);
-      if (!configPersisted)
-        warnings.push("浏览器拒绝写入 localStorage：配置只在本次页面存活，刷新即失");
+      if (!configPersisted) warnings.push(t("config.warn.storageWriteRefused"));
     }
     return {
       config: clonePageConfig(config),
@@ -2622,7 +2605,7 @@ async function main(): Promise<void> {
         const result = await exportDataDiskImage(currentDataDiskSizeMiB(), machine);
         if ((payload as { download?: unknown } | undefined)?.download === true) {
           triggerDownload(result.bytes, result.filename);
-          showNotice(`已导出数据盘（${mib(result.bytes.byteLength)}，gzip）`, "info");
+          showNotice(t("notice.dataDiskExported", { size: mib(result.bytes.byteLength) }), "info");
         }
         return result;
       }
@@ -2820,10 +2803,22 @@ async function main(): Promise<void> {
     await control("exportDataDisk", { download: true });
   };
   rescueHost.clearData = async () => {
+    // 先安排数据盘清理（失败就不动配置），再清掉可能正是启动失败原因的那份页面配置。
     await control("clearData");
+    clearPageConfig();
+    console.warn("[dshweb] data disk reset and page configuration cleared");
   };
   rescueHost.restart = () => {
     void control("restart");
+  };
+  rescueHost.readConfig = async () => (await control("config.get")) as PageConfigState;
+  rescueHost.saveConfig = async (patch) => {
+    return (await control("config.set", patch)) as PageConfigWriteResult;
+  };
+  rescueHost.probeNetwork = async (servers) => {
+    const list = [...new Set(servers)].filter(isWispUrl).slice(0, MAX_WISP_SERVERS);
+    if (list.length === 0) throw new Error("no valid wisp server URL (ws:// or wss://) to probe");
+    return Promise.all(list.map((server) => probeWispServer(server)));
   };
 
   // `new Worker(new URL(...))` 必须字面量出现，Vite 才会把 vm-worker 当 worker 入口打包。
@@ -3033,13 +3028,15 @@ async function main(): Promise<void> {
   }
 
   if (!actualPersistent) {
+    // `machine.dataDiskNotice` 是内核/运行时给的真实原因，原样显示；只有我们自己的那句
+    // "另一个标签页持有持久数据盘"按界面语言翻译。
     const reason =
       lease.mode === "snapshot"
-        ? "另一个标签页持有持久数据盘。"
-        : (machine.dataDiskNotice ?? "OPFS 不可用。");
-    showNotice(`本页没有持久数据盘，会话/插件/配置的改动不会保留。${reason}`, "warn");
+        ? t("notice.otherTabHoldsDataDisk")
+        : (machine.dataDiskNotice ?? t("notice.opfsUnavailable"));
+    showNotice(t("notice.noPersistentDataDisk", { reason }), "warn");
   } else if (wasUnclean && navigationType !== "reload") {
-    showNotice("上次页面未正常关闭；已从持久数据盘启动，会话和配置应仍在。", "info");
+    showNotice(t("notice.uncleanShutdown"), "info");
   }
 
   window.addEventListener("pagehide", () => {
