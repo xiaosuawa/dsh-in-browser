@@ -681,33 +681,26 @@ test("超过 readv 单文件上限（7 MiB）：退回 fd-open + fd-read 分片�
   assert.equal(kinds["readv"], 1, `超过上限只试一次 readv：${JSON.stringify(kinds)}`);
   assert.ok(kinds["fd-read"] >= 2, `8 MiB 要分片读：${JSON.stringify(kinds)}`);
 });
-test("nearestManifestEntry 命中缓存：同目录的第二个文件不再重读祖先 package.json", () => {
-  // 一个包里成百上千个 `.js` 都要问"最近的 package.json 在哪"。以前每次都从当前目录
-  // 读到 `/`，发一次批量 readv；缓存之后第二个文件不该再发批量读。
+test("树外 manifest 不跨加载缓存：两次加载之间写下的 package.json 立刻生效", () => {
+  // 树外没有可靠的"变更通知"（pnpm/DSH/用户都可能写盘），所以缓存一律不跨加载：第一次
+  // 加载时 `pkg` 下还没有 package.json，之后写下的 `type: module` 必须被下一次加载看到。
   const dir = hostFs.mkdtempSync(join(tmpdir(), "dshweb-manifest-"));
   try {
     hostFs.mkdirSync(join(dir, "pkg"), { recursive: true });
     hostFs.writeFileSync(join(dir, "package.json"), '{"name":"root"}');
-    hostFs.writeFileSync(join(dir, "pkg", "package.json"), '{"name":"pkg"}');
     hostFs.writeFileSync(join(dir, "pkg", "a.js"), "module.exports = 1;\n");
-    hostFs.writeFileSync(join(dir, "pkg", "b.js"), "module.exports = 2;\n");
-    const { readvBatchSizes, transport } = countingTransport();
+    hostFs.writeFileSync(join(dir, "pkg", "b.js"), "export const value = 2;\n");
     const loader = new ModuleLoader({
-      fs: createCapdFsHost(transport),
+      fs: createCapdFsHost(createHostTransport()),
       path: runtime.require("node:path"),
       als: runtime.als,
       builtinRequire: runtime.require,
       process: runtime.process,
     });
-    loader.load(join(dir, "pkg", "a.js"));
-    const afterFirst = readvBatchSizes.length;
-    assert.ok(afterFirst >= 1, "第一个文件要读一次祖先链");
-    loader.load(join(dir, "pkg", "b.js"));
-    assert.deepEqual(
-      readvBatchSizes.slice(afterFirst),
-      [1],
-      `第二个文件只该读它自己：${JSON.stringify(readvBatchSizes)}`,
-    );
+    assert.equal(loader.load(join(dir, "pkg", "a.js")), 1, "此时 pkg 还是 CJS");
+    hostFs.writeFileSync(join(dir, "pkg", "package.json"), '{"name":"pkg","type":"module"}');
+    const exports = loader.load(join(dir, "pkg", "b.js"));
+    assert.equal(exports.value, 2, "新写下的 type: module 必须立刻生效");
   } finally {
     hostFs.rmSync(dir, { recursive: true, force: true });
   }

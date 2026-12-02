@@ -255,10 +255,9 @@ const createProfileFs = (transport: CapabilitySyncTransport): ProfileFs => {
  * 软链只建在 `$DSH_HOME/node_modules/<scope>`，**不进** profile 自己的 `node_modules`（那里是
  * pnpm 的工程目录，见函数内关于 bin 链接的注释）。
  *
- * 返回 profileDir；所有写入都是宿主侧（capability fs）操作，调用方随后必须让
- * 加载器/fs 缓存失效（`loader.invalidateResolution()`）。
+ * 返回 profileDir；所有写入都是宿主侧（capability fs）操作。
  *
- * 导出给 `test/dsh-launcher.test.mjs`（用假 fs 跑，不需要 guest）。
+ * 导出给 `test/dsh-launcher.test.mjs`。
  */
 export async function prepareProfile(input: {
   fs: ProfileFs;

@@ -15,6 +15,7 @@ import {
 } from "../fs/dsh-index.ts";
 import { ESM_INJECTED, lowerModule, TRANSFORM_VERSION, type TransformResult } from "./transform.ts";
 import { stripHashBang } from "./ast.ts";
+import { scanLiteralDependencies } from "./deps.ts";
 
 export interface PathModule {
   join(...parts: string[]): string;
@@ -60,10 +61,93 @@ export interface ModuleLoaderStats {
   asyncEvaluations: number;
   /** 并发/重复动态 import 命中 Promise 缓存的次数（用来验证"只求值一次"）。 */
   asyncCacheHits: number;
+  /** 预取批次：每批 = 一次批量 `readv`（manifest 批与依赖批分开算）。 */
+  prefetchBatches: number;
+  /** 预取读到的文件数（含 `package.json`）。 */
+  prefetchFiles: number;
+  /** 预取命中：`readText`/`readSmallTexts` 从帧里取走的次数。 */
+  prefetchHits: number;
+  /** 模块加载结束时被丢弃的预取条目数（死分支/超大文件）。 */
+  prefetchDropped: number;
+  /** 预取失败的批次数（整批 `readv` 抛错，只丢这一批，不影响加载）。 */
+  prefetchFailures: number;
 }
 
 /** 每加载多少个模块打一行 `[loader-stats]`（只走 debug 日志通道，默认不打印）。 */
 const STATS_EVERY = 250;
+
+/**
+ * 单帧预取的字节预算。
+ *
+ * 同步 lane 的响应要塞进一条共享内存（DSH 主客户端 2 MiB，子运行时也是 2 MiB），留
+ * 64 KiB 给帧头/JSON：整批超了会整条失败（`ERR_DSH_CAP_SYNC_TOO_LARGE`），所以预取
+ * 必须在预算内自己收口。
+ */
+const PREFETCH_FRAME_BYTES = 1_500_000;
+
+/** 同时存活的预取帧总字节上限：深递归时不让每层都留一大坨没人用的字节。 */
+const PREFETCH_TOTAL_BYTES = 8 * 1024 * 1024;
+
+/** 单帧最多预取多少个文件（capd 的 `/readv` 上限 1024，这里留足余量）。 */
+const PREFETCH_MAX_FILES = 64;
+
+/**
+ * 树外模块单帧最多解析多少条说明符。
+ *
+ * 树内解析全在索引里（0 往返），可以敞开做；树外每条说明符要一次 `statv`，给个上限，
+ * 免得一个满是条件 `require` 的大文件把往返数放大。
+ */
+const PREFETCH_MAX_RESOLVES = 24;
+
+/** 尺寸未知（树外、没有索引）的文件按这个估算预算；估算偏大只会少预取。 */
+const PREFETCH_UNKNOWN_FILE_BYTES = 64 * 1024;
+
+/** 尺寸未知的 `package.json` 按这个估算（绝大多数 manifest 只有几 KB）。 */
+const PREFETCH_UNKNOWN_MANIFEST_BYTES = 8 * 1024;
+
+/**
+ * 预取解析前一次性预探测的路径上限（capd `/statv` 单批 512，这里留余量）。
+ *
+ * 预探测把"每条说明符一次 `statv`"压成"整批一两次"：树内省的是调用开销，树外省的是往返。
+ */
+const PROBE_MAX_PATHS = 256;
+
+/** 预探测的切批大小（一次 `statv` 的 JSON 不至于过大）。 */
+const PROBE_CHUNK_PATHS = 128;
+
+/** 解析后的 `package.json`（模块解析只关心这几个字段）。 */
+type ManifestRecord = {
+  main?: string;
+  type?: string;
+  exports?: unknown;
+  imports?: unknown;
+  name?: string;
+};
+
+/**
+ * 一次**同步模块加载**的预取缓冲：解析路径 → 原始字节。
+ *
+ * 生命周期严格等于 `loadTargetSync()` 的那一帧：模块求值（含它的嵌套 require）结束后整帧
+ * 丢弃，不会被后续任何一次加载复用。取走即删，所以同一个文件不会被两次加载共享。
+ */
+interface PrefetchFrame {
+  readonly bytes: Map<string, Uint8Array>;
+  /** 已经扫描过的模块：`prepare()` 对同一个模块可能进两次（detect-module 回退）。 */
+  readonly scanned: Set<string>;
+  /**
+   * 本次加载里的解析备忘（key 与 `resolveCache` 相同）。
+   *
+   * 预取解析出来的结果要给同一个模块体里的 `require` 复用，否则树外路径（不能跨加载缓存）
+   * 会把每条依赖解析两遍。帧销毁即丢，不依赖任何失效通知。
+   */
+  readonly resolved: Map<string, { filename: string; format: ModuleRecord["format"] }>;
+  /** 本次加载里读过的 `package.json`（`null` = 这一层没有），同样随帧销毁。 */
+  readonly manifests: Map<string, ManifestRecord | null>;
+  /** 本次加载里"最近的 manifest"的备忘（key 是起始目录），随帧销毁。 */
+  readonly nearest: Map<string, { dir: string; manifest: ManifestRecord } | null>;
+  /** 本次加载里"文件/目录探测"的备忘（key 是 importer + 目标路径，`null` = 不存在）。 */
+  readonly targets: Map<string, { filename: string; format: ModuleRecord["format"] } | null>;
+}
 
 export interface ModuleLoaderOptions {
   readonly fs: FsHost;
@@ -312,6 +396,13 @@ const decoder = new TextDecoder();
 const isBuiltinId = (id: string): boolean =>
   id.startsWith("node:") || BUILTIN_NAMES.has(id.replace(/^node:/u, "").split("/")[0] ?? "");
 
+/** 裸说明符 → 包名（`@scope/pkg/sub` → `@scope/pkg`，`pkg/sub` → `pkg`）。 */
+function packageNameOf(specifier: string): string {
+  return specifier.startsWith("@")
+    ? specifier.split("/").slice(0, 2).join("/")
+    : (specifier.split("/")[0] as string);
+}
+
 const BUILTIN_NAMES = new Set([
   "assert",
   "async_hooks",
@@ -537,6 +628,11 @@ export class ModuleLoader {
     tlaModules: 0,
     asyncEvaluations: 0,
     asyncCacheHits: 0,
+    prefetchBatches: 0,
+    prefetchFiles: 0,
+    prefetchHits: 0,
+    prefetchDropped: 0,
+    prefetchFailures: 0,
   };
   private log: (message: string) => void;
   private readonly cache = new Map<string, ModuleRecord>();
@@ -563,27 +659,32 @@ export class ModuleLoader {
   private readonly evaluationParent = new Map<string, string>();
   /** 进程入口（`loadEntry`）：决定 `import.meta.main`（Node 24 语义）。 */
   private entryReal: string | undefined;
-  /** 命中的 `package.json`：只缓存**正结果**（profile 的 manifest 是 DSH 运行时才创建的，
-   * 缓存"没有"会让它永远看不到自己刚写下的文件）。 */
+  /**
+   * 命中的 `package.json`（解析后的对象）。
+   *
+   * **只缓存 `/opt/dsh` 内的目录**：镜像不可变，缓存可证明不会过期；`/data` 下的 manifest
+   * 可能是 pnpm/DSH/用户刚写下的，无法靠"变更通知"失效（见 `resolve()` 的注释），所以对
+   * 这些目录每次都重新读。"这一层没有 manifest"不单独缓存：同一次加载里由帧备忘覆盖，
+   * 跨加载重读一次的成本很小，换来的是少一套需要失效的负缓存。
+   */
   private readonly manifestCache = new Map<
     string,
     { main?: string; type?: string; exports?: unknown; imports?: unknown; name?: string }
   >();
+
   /**
-   * 确认"这一层没有 package.json"的目录。
+   * 解析结果缓存：同一个 (importer, baseDir, specifier) 在启动期会被反复问上百次。
    *
-   * 与 {@link manifestCache} 同一套失效策略（`invalidateResolution()` 一起清）：宿主写完
-   * profile 之后会调用它，所以不会挡住"刚写下的 manifest"。缓存它是因为
-   * {@link nearestManifestEntry} 要为**每个** `.js` 向上找最近的 manifest —— 不缓存的话，
-   * 同一个包里成百上千个文件会各自把祖先链重读一遍（每层一次 `readSmallTexts` 往返）。
+   * 只收"发起方与结果都在 `/opt/dsh`"的条目 —— 见 `resolve()`：其余路径没有可靠的失效信号。
    */
-  private readonly manifestMisses = new Set<string>();
-  /** 解析结果缓存：同一个 (importer, baseDir, specifier) 在启动期会被反复问上百次。 */
   private readonly resolveCache = new Map<
     string,
     { filename: string; format: ModuleRecord["format"] }
   >();
-  /** `realpath` 缓存：`load()` 对每个文件都要 realpath，跨模块重复率很高（trace 里 3.4 s）。 */
+
+  /** 一次预取解析的探测缓存：`statBatch` 先查它；只在这次预取内有效。 */
+  private probeCache: Map<string, FsStatBatchItem> | undefined;
+  /** `realpath` 缓存（**仅 `/opt/dsh` 内**）：`load()` 对每个文件都要 realpath，树内重复率很高。 */
   private readonly realpathCache = new Map<string, string>();
   /**
    * 已知文件尺寸（归一化路径 → 字节数）：解析阶段 stat 过候选，读源码时就不用再问一次。
@@ -596,6 +697,18 @@ export class ModuleLoader {
   private readonly virtualModules = new Map<string, unknown>();
   /** 安装根之上的 `node_modules` 候选（`/opt/node_modules`、`/node_modules`），见 `aboveInstallRoot`。 */
   private readonly installRootAhead = new Set<string>();
+  /**
+   * 预取帧栈：栈顶是当前正在加载的模块。
+   *
+   * `readText`/`readSmallTexts` 从栈顶往下找（父模块预取的依赖可能被子模块的 body 用掉），
+   * 取走即删；帧在 `loadTargetSync` 返回时销毁 —— 预取的字节**只服务于那一次加载**，
+   * 不会被之后的任何加载复用，也就不存在"过期数据"的问题。
+   */
+  private readonly prefetchFrames: PrefetchFrame[] = [];
+  /** 所有帧的字节总和（受 {@link PREFETCH_TOTAL_BYTES} 约束）。 */
+  private prefetchTotal = 0;
+  /** 已经进过模块缓存的文件（按解析路径）：预取跳过它们，不做无用读。 */
+  private readonly loadedFiles = new Set<string>();
 
   constructor(options: ModuleLoaderOptions) {
     this.fs = options.fs;
@@ -827,29 +940,37 @@ export class ModuleLoader {
     return target.filename ?? target.url;
   }
 
-  /** 解析说明符到绝对路径与格式（Node 的规则子集）。成功结果进缓存；失败不缓存。 */
+  /**
+   * 解析说明符到绝对路径与格式（Node 的规则子集）。
+   *
+   * 结果**只在可证明稳定时**缓存：发起目录与结果都在 `/opt/dsh` 只读树里。那棵树是内容寻址的
+   * 只读镜像，缓存永远不会过期；运行时可写路径（`/data`、`/tmp`、profile 插件）可能被本进程
+   * 之外的写者改掉（pnpm 安装、DSH 写 profile、用户编辑），而我们**没有**可靠的变更通知
+   * （`invalidateResolution` 从来没被调用过，也无法覆盖所有写者），所以对这些路径每次都重新
+   * 解析。失败同样不缓存。
+   */
   resolve(
     specifier: string,
     baseDir: string,
     importer: "cjs" | "esm",
   ): { filename: string; format: ModuleRecord["format"] } {
     const key = `${importer}\u0000${baseDir}\u0000${specifier}`;
+    // 1) 本次**同步加载树**内的备忘（最外层帧）：预取解析过的依赖，模块体里再 require 时
+    //    直接复用；同一个树里的兄弟模块也共享，省掉对同一目标的重复探测。帧销毁即丢，
+    //    不依赖任何失效通知。
+    const scope = this.prefetchFrames[0] as PrefetchFrame | undefined;
+    const memoized = scope?.resolved.get(key);
+    if (memoized !== undefined) return memoized;
+    // 2) 跨加载缓存：只收"发起方和结果都在 /opt/dsh"的条目（见方法注释）。
     const cached = this.resolveCache.get(key);
     if (cached !== undefined) return cached;
     const resolved = this.resolveUncached(specifier, baseDir, importer);
-    this.resolveCache.set(key, resolved);
+    if (this.inTree(baseDir) && this.inTree(resolved.filename)) {
+      this.resolveCache.set(key, resolved);
+    }
+    // 3) 记进最外层帧（没有帧时是异步边的短命解析，不记）。
+    scope?.resolved.set(key, resolved);
     return resolved;
-  }
-
-  /**
-   * 宿主侧发生过写入（建目录、软链、写文件）之后必须调用：解析缓存基于调用时的文件系统，
-   * 写入之后可能已经失效。宿主启动器在 profile 初始化完成后调用一次。
-   */
-  invalidateResolution(): void {
-    this.resolveCache.clear();
-    this.manifestCache.clear();
-    this.manifestMisses.clear();
-    this.realpathCache.clear();
   }
 
   private resolveUncached(
@@ -897,9 +1018,7 @@ export class ModuleLoader {
       throw moduleNotFound(specifier, baseDir);
     }
     // 裸说明符：`pkg`、`@scope/pkg` 以及它们的子路径 `pkg/sub`。
-    const packageName = specifier.startsWith("@")
-      ? specifier.split("/").slice(0, 2).join("/")
-      : specifier.split("/")[0];
+    const packageName = packageNameOf(specifier);
     const subpath = specifier.slice(packageName.length).replace(/^\//u, "");
     // 构建期模块图：命中就直接拿到依赖目标，**完全跳过**搜索链（以及树外候选探测）。
     const graphHit = this.resolveFromGraph(baseDir, packageName, subpath, importer);
@@ -915,20 +1034,7 @@ export class ModuleLoader {
     }
     // 祖先链上的 `node_modules/<pkg>` 候选同样是纯路径推导：一次批量 stat 全问完，
     // 再按"离 importer 最近优先"的顺序逐个尝试解析。原来是每层一次 isDirectory 往返。
-    const searchDirs: string[] = [];
-    let dir = baseDir;
-    for (;;) {
-      if (!dir.endsWith("node_modules")) {
-        const searchDir = this.path.join(dir, "node_modules");
-        // 安装根之上的候选直接跳过（见 `aboveInstallRoot`）：不产生任何宿主探测。
-        if (!this.aboveInstallRoot(searchDir)) {
-          searchDirs.push(this.path.join(searchDir, packageName));
-        }
-      }
-      const parent = this.path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
+    const searchDirs = this.packageCandidates(baseDir, packageName);
     if (searchDirs.length > 0) {
       const probes = this.statBatch(searchDirs);
       for (let index = 0; index < searchDirs.length; index += 1) {
@@ -954,6 +1060,21 @@ export class ModuleLoader {
     subpath: string,
     importer: "cjs" | "esm",
   ): { filename: string; format: ModuleRecord["format"] } | "missing" | null {
+    const packageDir = this.graphPackageDir(baseDir, packageName);
+    if (packageDir === "missing") return "missing";
+    if (packageDir === null) return null;
+    const file = this.resolveInsidePackage(packageDir, subpath, importer);
+    // 包目录命中但子路径解析不到（exports 条件差异等）：回退常规路径，行为不变。
+    return file ?? null;
+  }
+
+  /**
+   * 构建期模块图：importer 所在包 → 依赖包在安装树里的**目录**。
+   *
+   * `"missing"` = 清单证明镜像里没有这条依赖；`null` = 清单不管（回退搜索链）。
+   * 预取（`primeProbes` / manifest 收集）和 `resolveFromGraph` 共用这一份推导。
+   */
+  private graphPackageDir(baseDir: string, packageName: string): string | "missing" | null {
     const graph = this.graph;
     if (graph === undefined) return null;
     const baseRelative = relativeToMount(graph.installRoot, baseDir);
@@ -973,10 +1094,7 @@ export class ModuleLoader {
     const target = dependencies.get(packageName);
     if (target === null) return "missing";
     if (target === undefined) return null;
-    const packageDir = this.path.join(graph.installRoot, target);
-    const file = this.resolveInsidePackage(packageDir, subpath, importer);
-    // 包目录命中但子路径解析不到（exports 条件差异等）：回退常规路径，行为不变。
-    return file ?? null;
+    return this.path.join(graph.installRoot, target);
   }
 
   // 同步边：require / 静态 import。
@@ -1309,26 +1427,36 @@ export class ModuleLoader {
     const cached = this.cache.get(key);
     if (cached !== undefined) return cached.module.exports;
     if (this.asyncModules.has(key)) throw asyncModuleRequireError(key);
-    if (target.filename !== undefined) this.assertNotNativeAddon(target.filename);
-    let source: string | undefined;
-    let format: string | undefined;
-    if (this.loadHooks.length > 0) {
-      const hookResult = this.runLoadChain(target.url, target.format, edge);
-      source = hookResult.source;
-      format = hookResult.format;
+    // 预取帧：从读源码开始，到这个模块求值（含它的嵌套 require）结束为止。
+    const frame = this.pushPrefetchFrame();
+    try {
+      if (target.filename !== undefined) {
+        this.assertNotNativeAddon(target.filename);
+        this.loadedFiles.add(target.filename);
+      }
+      let source: string | undefined;
+      let format: string | undefined;
+      if (this.loadHooks.length > 0) {
+        const hookResult = this.runLoadChain(target.url, target.format, edge);
+        source = hookResult.source;
+        format = hookResult.format;
+      }
+      // 没有 load 钩子时的非 file URL（data: / 自定义 scheme）：data: 按 Node 默认加载器
+      // 解码；自定义 scheme 没有默认实现 → ERR_UNKNOWN_MODULE_FORMAT（不伪造成功）。
+      if (target.filename === undefined && source === undefined) {
+        if (target.url.startsWith("data:")) source = decodeDataUrl(target.url);
+        else throw this.unknownModuleFormat(format ?? target.format, target.url);
+      }
+      const prepared = this.prepareTarget(target, "sync", source, format);
+      if (prepared.tla) {
+        this.markAsyncModule(key);
+        throw asyncModuleRequireError(key);
+      }
+      return this.executeSync(key, prepared, target.url, target.filename);
+    } finally {
+      // 帧在这里销毁：没用掉的预取条目（死分支、超大文件）一起丢弃。
+      this.popPrefetchFrame(frame);
     }
-    // 没有 load 钩子时的非 file URL（data: / 自定义 scheme）：data: 按 Node 默认加载器
-    // 解码；自定义 scheme 没有默认实现 → ERR_UNKNOWN_MODULE_FORMAT（不伪造成功）。
-    if (target.filename === undefined && source === undefined) {
-      if (target.url.startsWith("data:")) source = decodeDataUrl(target.url);
-      else throw this.unknownModuleFormat(format ?? target.format, target.url);
-    }
-    const prepared = this.prepareTarget(target, "sync", source, format);
-    if (prepared.tla) {
-      this.markAsyncModule(key);
-      throw asyncModuleRequireError(key);
-    }
-    return this.executeSync(key, prepared, target.url, target.filename);
   }
 
   /** 异步加载一个已解析目标（TLA 模块走 asyncCache；其余与同步边一致）。 */
@@ -1350,7 +1478,11 @@ export class ModuleLoader {
     }
     const cached = this.cache.get(key);
     if (cached !== undefined) return Promise.resolve(cached.module.exports);
-    if (target.filename !== undefined) this.assertNotNativeAddon(target.filename);
+    if (target.filename !== undefined) {
+      this.assertNotNativeAddon(target.filename);
+      // 与同步边一致：进过 `loadedFiles` 的模块不会再被父模块预取一遍，避免白读后丢弃。
+      this.loadedFiles.add(target.filename);
+    }
     let source: string | undefined;
     let format: string | undefined;
     if (this.loadHooks.length > 0) {
@@ -1370,24 +1502,43 @@ export class ModuleLoader {
       }
     }
     let prepared: PreparedModule;
+    // 同步求值分支在这里就结束；TLA 分支的帧要多活一拍 —— 见下面的 `deferred`。
+    // TLA 模块的 body 虽然要等 `await`，但**静态 import 在同步前缀里就会 `require`**，
+    // 那一小段时间帧必须还在（`prepare()` 因此对 async 边的 TLA 也做预取）。
+    const frame = this.pushPrefetchFrame();
+    let deferred = false;
     try {
-      prepared = this.prepareTarget(target, "async", source, format);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    if (!prepared.tla) {
       try {
-        return Promise.resolve(this.executeSync(key, prepared, target.url, target.filename));
+        prepared = this.prepareTarget(target, "async", source, format);
       } catch (error) {
         return Promise.reject(error);
       }
+      if (!prepared.tla) {
+        try {
+          return Promise.resolve(this.executeSync(key, prepared, target.url, target.filename));
+        } catch (error) {
+          return Promise.reject(error);
+        }
+      }
+      deferred = true;
+    } finally {
+      if (!deferred) this.popPrefetchFrame(frame);
     }
     this.markAsyncModule(key);
     this.stats.asyncEvaluations += 1;
     const importerReal =
       importerFilename === undefined ? undefined : this.realpathOf(importerFilename);
     if (importerReal !== undefined) this.evaluationParent.set(key, importerReal);
-    const started = Promise.resolve().then(() => this.executeAsync(key, prepared, target.url));
+    // `executeAsync` 是 async 函数：调用它会同步跑到函数体第一个 `await`，静态 import 的
+    // `require` 全部发生在这一段里。`finally` 在它返回 Promise（即前缀跑完）后立刻执行，
+    // 帧在这里销毁 —— 只会多活一个微任务，不会跨到模块体的异步部分。
+    const started = Promise.resolve().then(() => {
+      try {
+        return this.executeAsync(key, prepared, target.url);
+      } finally {
+        this.popPrefetchFrame(frame);
+      }
+    });
     const tracked = started.then(
       (exports) => {
         this.evaluationParent.delete(key);
@@ -1740,12 +1891,33 @@ export class ModuleLoader {
   // 内部实现。
 
   /**
+   * `prepareUncached` + 预取：源码读到手后，把它里面能直接读出字符串的依赖批量读回当前
+   * 加载帧，等模块体真正 `require` 时直接命中。
+   *
+   * 同步边命中 TLA 时调用方会立刻抛 `ERR_REQUIRE_ASYNC_MODULE`，帧马上销毁，预取没有意义；
+   * 异步边的 TLA 模块则相反 —— 静态 import 在函数体的同步前缀里就会执行，而帧要到前缀结束
+   * 才销毁（见 `loadTargetAsync`），所以这条也预取。
+   */
+  private prepare(
+    real: string,
+    formatHint: ModuleRecord["format"] | undefined,
+    edge: "sync" | "async",
+    options?: PrepareOptions,
+  ): PreparedModule {
+    const prepared = this.prepareUncached(real, formatHint, edge, options);
+    if (!prepared.tla || edge === "async") {
+      this.prefetchDependencies(options?.filename ?? real, prepared.source, prepared.format);
+    }
+    return prepared;
+  }
+
+  /**
    * 读源码 + 判格式 +（需要时）降级；同步/异步边共用。
    *
    * `edge === "async"` 时允许顶层 await（TLA 文件在这里拿到 async 函数体），同步边
    * 也解析出同一个 `tla` 标记，由调用方抛 `ERR_REQUIRE_ASYNC_MODULE`。
    */
-  private prepare(
+  private prepareUncached(
     real: string,
     formatHint: ModuleRecord["format"] | undefined,
     edge: "sync" | "async",
@@ -2187,7 +2359,28 @@ export class ModuleLoader {
     importer: "cjs" | "esm",
   ): { filename: string; format: ModuleRecord["format"] } | undefined {
     if (subpath === "") {
-      return this.resolveAsFileOrDirectory(packageDir, importer);
+      // 调用方已经确认 `packageDir` 是目录（graph 目标，或目录探测命中），所以不必再探
+      // `packageDir`、`packageDir.js`… 这些候选：先看 manifest 的 `exports["."]`/`main`，
+      // 命中就直接返回；没有才探 `index.*`。每加载一个新包省一次 `statv`。
+      const manifest = this.readManifest(packageDir);
+      if (manifest !== undefined) {
+        const fromExports = resolvePackageExports(manifest, ".", importer);
+        if (fromExports !== undefined) {
+          const file = this.resolveAsFileOrDirectory(
+            this.path.resolve(packageDir, fromExports),
+            importer,
+          );
+          if (file !== undefined) return file;
+        }
+        if (typeof manifest.main === "string" && manifest.main !== "") {
+          const file = this.resolveAsFileOrDirectory(
+            this.path.resolve(packageDir, manifest.main),
+            importer,
+          );
+          if (file !== undefined) return file;
+        }
+      }
+      return this.resolveIndexFiles(packageDir);
     }
     const manifest = this.readManifest(packageDir);
     if (manifest?.exports !== undefined) {
@@ -2199,18 +2392,31 @@ export class ModuleLoader {
     }
     return this.resolveAsFileOrDirectory(this.path.join(packageDir, subpath), importer);
   }
+
   /** 文件 → 尝试扩展名与目录 index；目录则看 package.json。 */
   private resolveAsFileOrDirectory(
     target: string,
     importer: "cjs" | "esm" = "cjs",
   ): { filename: string; format: ModuleRecord["format"] } | undefined {
+    // 本次同步加载树内的目标级备忘：同一个目标（例如几十个模块都要的同一个包/文件）
+    // 只探测一次。随最外层帧销毁，不依赖失效通知。
+    const scope = this.prefetchFrames[0] as PrefetchFrame | undefined;
+    const memoKey = `${importer}\u0000${target}`;
+    if (scope?.targets.has(memoKey) === true) return scope.targets.get(memoKey) ?? undefined;
+    const resolved = this.resolveFileUncached(target, importer);
+    scope?.targets.set(memoKey, resolved ?? null);
+    return resolved;
+  }
+
+  private resolveFileUncached(
+    target: string,
+    importer: "cjs" | "esm",
+  ): { filename: string; format: ModuleRecord["format"] } | undefined {
+    const { candidates, indexPaths } = this.fileCandidates(target);
     // 一条批量 stat 问完所有候选（原样、+4 个扩展名、4 个 index）：Node 的候选顺序是纯
     // 字符串推导，除了 package.json 的 exports/main 之外没有数据依赖，所以可以先全问再按
     // 顺序取第一个命中 —— 只付一次往返，语义与逐条探测完全一致。
-    const candidates = EXTENSIONS.map((extension) => `${target}${extension}`);
-    const indexPaths = INDEX_FILES.map((index) => this.path.join(target, index));
     const probes = this.statBatch([...candidates, ...indexPaths]);
-
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index] as string;
       if (isFileItem(probes[index]))
@@ -2222,7 +2428,10 @@ export class ModuleLoader {
       if (manifest !== undefined) {
         const fromExports = resolvePackageExports(manifest, ".", importer);
         if (fromExports !== undefined) {
-          const file = this.resolveAsFileOrDirectory(this.path.join(target, fromExports), importer);
+          const file = this.resolveAsFileOrDirectory(
+            this.path.resolve(target, fromExports),
+            importer,
+          );
           if (file !== undefined) return file;
         }
         if (typeof manifest.main === "string" && manifest.main !== "") {
@@ -2233,10 +2442,35 @@ export class ModuleLoader {
           if (file !== undefined) return file;
         }
       }
-      for (let index = 0; index < indexPaths.length; index += 1) {
+      return this.resolveIndexFiles(target, probes, candidates.length);
+    }
+    return undefined;
+  }
+  /** `target` 的候选集：原样、4 个扩展名、4 个目录入口（顺序即 Node 的解析顺序）。 */
+  private fileCandidates(target: string): { candidates: string[]; indexPaths: string[] } {
+    return {
+      candidates: EXTENSIONS.map((extension) => `${target}${extension}`),
+      indexPaths: INDEX_FILES.map((index) => this.path.join(target, index)),
+    };
+  }
+
+  /**
+   * 目录入口：按 `index.js`/`.mjs`/`.cjs`/`.json` 的顺序取第一个普通文件。
+   *
+   * `probes`/`offset` 让调用方复用已经批量问过的结果（`resolveFileUncached` 的 9 个候选
+   * 里就包含这 4 个 index）。
+   */
+  private resolveIndexFiles(
+    dir: string,
+    probes?: FsStatBatchItem[],
+    offset = 0,
+  ): { filename: string; format: ModuleRecord["format"] } | undefined {
+    const indexPaths = INDEX_FILES.map((index) => this.path.join(dir, index));
+    const items = probes ?? this.statBatch(indexPaths);
+    for (let index = 0; index < indexPaths.length; index += 1) {
+      if (isFileItem(items[offset + index])) {
         const file = indexPaths[index] as string;
-        if (isFileItem(probes[candidates.length + index]))
-          return { filename: this.path.resolve(file), format: this.formatAt(file) };
+        return { filename: this.path.resolve(file), format: this.formatAt(file) };
       }
     }
     return undefined;
@@ -2341,6 +2575,8 @@ export class ModuleLoader {
         `运行期降级 ${String(stats.lowerCalls)} 次（树内 ${String(stats.lowerTreeCalls)}）/ ${stats.lowerMs.toFixed(0)} ms；` +
         `构建期预降级复用 ${String(stats.aotHits)}；索引 format 命中 ${String(stats.treeFormatHits)}；` +
         `模块图命中 ${String(stats.graphHits)}（镜像缺依赖 ${String(stats.graphMisses)}）；` +
+        `预取 ${String(stats.prefetchBatches)} 批 / ${String(stats.prefetchFiles)} 个文件` +
+        `（命中 ${String(stats.prefetchHits)}，丢弃 ${String(stats.prefetchDropped)}，失败 ${String(stats.prefetchFailures)}）；` +
         `TLA 模块 ${String(stats.tlaModules)}（async 求值 ${String(stats.asyncEvaluations)} / 并发命中 ${String(stats.asyncCacheHits)}）`,
     );
   }
@@ -2365,8 +2601,12 @@ export class ModuleLoader {
         };
       }
     | undefined {
-    // 先查缓存再决定要不要读：每个 `.js` 都会问一次"最近的 package.json 在哪"，不查缓存
-    // 就是同一个包里的每个文件都把祖先链重读一遍。
+    // 0) 本次同步加载树内的备忘：同一棵树里成百上千个 `.js` 都问"最近的 package.json
+    //    在哪"，不备忘就是每个文件都把祖先链重读一遍。
+    const scope = this.prefetchFrames[0] as PrefetchFrame | undefined;
+    const memo = scope?.nearest;
+    if (memo?.has(dir) === true) return memo.get(dir) ?? undefined;
+    // 1) 跨加载缓存（只覆盖不可变树）。
     const unknown: string[] = [];
     let known:
       | {
@@ -2387,8 +2627,7 @@ export class ModuleLoader {
         known = { dir: current, manifest: cached };
         break;
       }
-      // 已知"这一层没有"：继续往上，但不用读它。
-      if (!this.manifestMisses.has(current)) unknown.push(current);
+      unknown.push(current);
       const parent = this.path.dirname(current);
       if (parent === current) break;
       current = parent;
@@ -2400,10 +2639,7 @@ export class ModuleLoader {
       for (let index = 0; index < unknown.length; index += 1) {
         const at = unknown[index] as string;
         const text = texts[index];
-        if (text === undefined) {
-          this.manifestMisses.add(at);
-          continue;
-        }
+        if (text === undefined) continue;
         try {
           const manifest = JSON.parse(text) as {
             main?: string;
@@ -2412,14 +2648,16 @@ export class ModuleLoader {
             imports?: unknown;
             name?: string;
           };
-          this.manifestCache.set(at, manifest);
-          return { dir: at, manifest };
+          if (this.inTree(at)) this.manifestCache.set(at, manifest);
+          const hit = { dir: at, manifest };
+          memo?.set(dir, hit);
+          return hit;
         } catch {
           // 坏 JSON：当作这一层没有 manifest，继续往上（与逐层 readManifest 的行为一致）。
-          continue;
         }
       }
     }
+    memo?.set(dir, known ?? null);
     return known;
   }
 
@@ -2427,40 +2665,46 @@ export class ModuleLoader {
     return this.nearestManifestEntry(dir)?.manifest;
   }
 
-  private readManifest(
-    dir: string,
-  ):
-    | { main?: string; type?: string; exports?: unknown; imports?: unknown; name?: string }
-    | undefined {
+  private readManifest(dir: string): ManifestRecord | undefined {
+    // 1) 本次同步加载树内的备忘（最外层帧；预取/解析读过的 manifest 给整棵树复用）。
+    const frame = this.prefetchFrames[0] as PrefetchFrame | undefined;
+    const memo = frame?.manifests;
+    if (memo?.has(dir) === true) return memo.get(dir) ?? undefined;
+    // 2) 跨加载缓存：只收不可变树（`/data` 下的 manifest 可能被 pnpm / DSH / 用户改掉，
+    //    而我们没有可靠的变更通知，见 `resolve()` 的注释）。
     const cached = this.manifestCache.get(dir);
-    if (cached !== undefined) return cached;
-    if (this.manifestMisses.has(dir)) return undefined;
+    if (cached !== undefined) {
+      memo?.set(dir, cached);
+      return cached;
+    }
+
     const text = this.readSmallText(this.path.join(dir, "package.json"));
+    const cacheable = this.inTree(dir);
     if (text === undefined) {
-      this.manifestMisses.add(dir);
+      memo?.set(dir, null);
       return undefined;
     }
     try {
-      const manifest = JSON.parse(text) as {
-        main?: string;
-        type?: string;
-        exports?: unknown;
-        imports?: unknown;
-        name?: string;
-      };
-      this.manifestCache.set(dir, manifest);
+      const manifest = JSON.parse(text) as ManifestRecord;
+      if (cacheable) this.manifestCache.set(dir, manifest);
+      memo?.set(dir, manifest);
       return manifest;
     } catch {
       return undefined;
     }
   }
 
-  /** 带缓存的 realpath：同一个路径只问宿主一次（`load()` 对每个文件都会调）。 */
+  /**
+   * 带缓存的 realpath：同一个路径只问宿主一次（`load()` 对每个文件都会调）。
+   *
+   * 只缓存 `/opt/dsh` 内的路径：那棵树是只读镜像，`realpath` 结果由索引决定、不会变；
+   * 运行时可写路径上的软链可能被别的进程改掉，缓存它就会让模块身份（缓存键）过期。
+   */
   private realpathOf(path: string): string {
     const cached = this.realpathCache.get(path);
     if (cached !== undefined) return cached;
     const real = this.safeRealpath(path);
-    this.realpathCache.set(path, real);
+    if (this.inTree(path)) this.realpathCache.set(path, real);
     return real;
   }
 
@@ -2472,15 +2716,351 @@ export class ModuleLoader {
    * 加载器不再自己判尺寸、也不再自己分片 —— 两套逻辑迟早会在其中一处漏掉 `readv` 的边界。
    */
   private readText(filename: string): string {
+    const prefetched = this.takePrefetched(filename);
+    if (prefetched !== undefined) return decoder.decode(prefetched);
     return decoder.decode(readFileBytes(this.fs, filename));
+  }
+
+  // 模块预取
+  //
+  // 目标：读到源码后，把它**马上就要 require 的直接依赖**（以及裸说明符要用的
+  // `package.json`）用一次批量 `readv` 读回来，让这些文件的 `readText` 命中内存，
+  // 而不是每个都付一次同步往返。
+  //
+  // 边界（都很重要）：
+  //   - 帧随 `loadTargetSync()` 返回销毁：预取的字节只服务于**那一次加载**，不会被后续
+  //     任何加载复用，因此不存在"缓存过期"；
+  //   - 扫不到/猜错的依赖等价于没预取，加载语义完全不变；
+  //   - 预算内自己收口：同步 lane 的响应整批装不下会整条失败，所以按索引尺寸（树外按估值）
+  //     切批，宁可少预取。
+
+  private pushPrefetchFrame(): PrefetchFrame {
+    const frame: PrefetchFrame = {
+      bytes: new Map(),
+      scanned: new Set(),
+      resolved: new Map(),
+      manifests: new Map(),
+      nearest: new Map(),
+      targets: new Map(),
+    };
+    this.prefetchFrames.push(frame);
+    return frame;
+  }
+
+  private popPrefetchFrame(frame: PrefetchFrame): void {
+    const index = this.prefetchFrames.lastIndexOf(frame);
+    if (index !== -1) this.prefetchFrames.splice(index, 1);
+    this.dropPrefetched(frame);
+  }
+
+  /** 丢掉一帧里所有没用掉的字节。 */
+  private dropPrefetched(frame: PrefetchFrame): void {
+    for (const bytes of frame.bytes.values()) {
+      this.prefetchTotal -= bytes.byteLength;
+      this.stats.prefetchDropped += 1;
+    }
+    frame.bytes.clear();
+  }
+
+  /** 从帧栈顶往下取走一个路径的字节（取走即删，同一文件不会被两次加载共享）。 */
+  private takePrefetched(path: string): Uint8Array | undefined {
+    for (let index = this.prefetchFrames.length - 1; index >= 0; index -= 1) {
+      const frame = this.prefetchFrames[index] as PrefetchFrame;
+      const bytes = frame.bytes.get(path);
+      if (bytes === undefined) continue;
+      frame.bytes.delete(path);
+      this.prefetchTotal -= bytes.byteLength;
+      this.stats.prefetchHits += 1;
+      return bytes;
+    }
+    return undefined;
+  }
+
+  /**
+   * 预取一个模块的直接字面量依赖。
+   *
+   * 只在有活跃帧（同步加载中）、没有 resolve 钩子、宿主支持 `readv` 时工作。任何异常都
+   * 只丢这一帧，不影响加载。
+   */
+  private prefetchDependencies(
+    filename: string,
+    source: string,
+    format: ModuleRecord["format"],
+  ): void {
+    const frame = this.prefetchFrames[this.prefetchFrames.length - 1];
+    if (frame === undefined || format === "json") return;
+    // 非 file 模块（`data:`/自定义 scheme）没有可读路径。
+    if (!this.path.isAbsolute(filename)) return;
+    if (!frame.scanned.add(filename)) return;
+    // resolve 钩子会改写说明符：预取看到的是改写前的原文，命中率不可控，直接不做。
+    if (this.resolveHooks.length > 0) return;
+    if (this.fs.readv === undefined) return;
+    if (this.prefetchTotal >= PREFETCH_TOTAL_BYTES) return;
+    try {
+      this.prefetchFrame(frame, filename, source, format);
+    } catch {
+      this.stats.prefetchFailures += 1;
+      this.dropPrefetched(frame);
+    }
+  }
+
+  /** `prefetchDependencies` 的实现（异常由调用方吞掉）。 */
+  private prefetchFrame(
+    frame: PrefetchFrame,
+    filename: string,
+    source: string,
+    format: ModuleRecord["format"],
+  ): void {
+    const specifiers = scanLiteralDependencies(source);
+    if (specifiers.length === 0) return;
+    const baseDir = this.path.dirname(filename);
+    const importer: "cjs" | "esm" = format === "esm" ? "esm" : "cjs";
+
+    // 第一轮：裸说明符的 `package.json`。解析要用它（`exports`/`main`），但路径是纯字符串
+    // 推导 —— 可以先批量读回来，让第二轮解析零往返。已经缓存过的目录不重复读。
+    const manifests: string[] = [];
+    const seenManifest = new Set<string>();
+    const addManifest = (packageDir: string): void => {
+      if (this.manifestCache.has(packageDir)) return;
+      if (!seenManifest.add(packageDir)) return;
+      manifests.push(this.path.join(packageDir, "package.json"));
+    };
+    for (const specifier of specifiers) {
+      if (!this.isBareSpecifier(specifier)) continue;
+      const packageName = packageNameOf(specifier);
+      // 构建期模块图知道确切目录：优先用它（清单判定 missing 的直接跳过，不猜祖先链）。
+      const graphDir = this.graphPackageDir(baseDir, packageName);
+      if (graphDir === "missing") continue;
+      if (graphDir !== null) {
+        addManifest(graphDir);
+        continue;
+      }
+      for (const candidate of this.packageCandidates(baseDir, packageName)) addManifest(candidate);
+    }
+    this.prefetchPaths(frame, manifests, true);
+
+    // 第二轮：解析（manifest 命中帧时零往返），把结果批量读回来。解析前先把整批候选一次
+    // 探测完：树外把"每条说明符一次 statv"压成 1–2 次，树内省掉逐条 statBatch 的调用开销。
+    const probes = this.primeProbes(baseDir, specifiers, importer);
+    const previousProbes = this.probeCache;
+    this.probeCache = probes;
+    const resolved: string[] = [];
+    try {
+      const resolveLimit = this.inTree(filename) ? specifiers.length : PREFETCH_MAX_RESOLVES;
+      let attempted = 0;
+      for (const specifier of specifiers) {
+        if (attempted >= resolveLimit) break;
+        attempted += 1;
+        let target: { filename: string };
+        try {
+          target = this.resolve(specifier, baseDir, importer);
+        } catch {
+          continue;
+        }
+        if (target.filename !== filename) resolved.push(target.filename);
+      }
+    } finally {
+      this.probeCache = previousProbes;
+    }
+    this.prefetchPaths(frame, resolved, false);
+  }
+
+  /**
+   * 预取解析前的一次性探测：把整批说明符最可能命中的候选合成 1–2 次 `statv`。
+   *
+   * 只推导**纯字符串**能得到的候选（相对路径的扩展名/index、裸说明符的包目录、graph 命中
+   * 的包内子路径）；派生不出来的（`exports` 里的条件目标等）留给解析循环按需补一次批量。
+   */
+  private primeProbes(
+    baseDir: string,
+    specifiers: readonly string[],
+    importer: "cjs" | "esm",
+  ): Map<string, FsStatBatchItem> | undefined {
+    const wanted: string[] = [];
+    const seen = new Set<string>();
+    const add = (paths: readonly string[]): void => {
+      for (const path of paths) {
+        if (wanted.length >= PROBE_MAX_PATHS) return;
+        // 树内的 `statv` 由索引宿主本地回答（0 往返），预探测只是把同样的 Map 查询挪个地方，
+        // 反而多付一次数组/Map 构建；只预探测**树外**路径（那里每次 stat 是一次真实往返）。
+        if (this.inTree(path)) continue;
+        if (seen.has(path)) continue;
+        seen.add(path);
+        wanted.push(path);
+      }
+    };
+    const addCandidates = (target: string): void => {
+      const { candidates, indexPaths } = this.fileCandidates(target);
+      add(candidates);
+      add(indexPaths);
+    };
+    for (const specifier of specifiers) {
+      if (this.isRelativeSpecifier(specifier)) {
+        addCandidates(this.path.resolve(baseDir, specifier));
+        continue;
+      }
+      if (!this.isBareSpecifier(specifier)) continue;
+      const packageName = packageNameOf(specifier);
+      const graphDir = this.graphPackageDir(baseDir, packageName);
+      if (graphDir === "missing") continue;
+      if (graphDir === null) {
+        add(this.packageCandidates(baseDir, packageName));
+        continue;
+      }
+      const subpath = specifier.slice(packageName.length).replace(/^\//u, "");
+      if (subpath !== "") {
+        addCandidates(this.path.join(graphDir, subpath));
+        continue;
+      }
+      add(this.fileCandidates(graphDir).indexPaths);
+      const manifest = this.readManifest(graphDir);
+      if (manifest === undefined) continue;
+      const fromExports = resolvePackageExports(manifest, ".", importer);
+      const entry =
+        fromExports ??
+        (typeof manifest.main === "string" && manifest.main !== "" ? manifest.main : undefined);
+      if (entry !== undefined) addCandidates(this.path.resolve(graphDir, entry));
+    }
+    if (wanted.length === 0) return undefined;
+    const cache = new Map<string, FsStatBatchItem>();
+    for (let index = 0; index < wanted.length; index += PROBE_CHUNK_PATHS) {
+      const chunk = wanted.slice(index, index + PROBE_CHUNK_PATHS);
+      const items = this.statBatchUncached(chunk);
+      chunk.forEach((path, at) => {
+        const item = items[at];
+        if (item !== undefined) cache.set(path, item);
+      });
+    }
+    return cache;
+  }
+
+  /** 相对说明符（`.`/`..`/`./x`/`../x`）。 */
+  private isRelativeSpecifier(specifier: string): boolean {
+    return (
+      specifier === "." ||
+      specifier === ".." ||
+      specifier.startsWith("./") ||
+      specifier.startsWith("../")
+    );
+  }
+
+  /**
+   * 把一批路径读进帧（一次 `readv`）。
+   *
+   * 预算按索引里的真实尺寸算，树外按固定估值 —— 估偏大只会少预取，不会让整批失败。
+   */
+  private prefetchPaths(frame: PrefetchFrame, paths: readonly string[], manifest: boolean): void {
+    const readv = this.fs.readv;
+    if (readv === undefined || paths.length === 0) return;
+    const batch: string[] = [];
+    let bytes = 0;
+    for (const path of paths) {
+      if (batch.length >= PREFETCH_MAX_FILES) break;
+      if (frame.bytes.has(path) || this.loadedFiles.has(path)) continue;
+      const estimate =
+        this.knownTreeSize(path) ??
+        (manifest ? PREFETCH_UNKNOWN_MANIFEST_BYTES : PREFETCH_UNKNOWN_FILE_BYTES);
+      if (bytes + estimate > PREFETCH_FRAME_BYTES) continue;
+      bytes += estimate;
+      batch.push(path);
+    }
+    if (batch.length === 0) return;
+    // 只发"至少能覆盖两个文件"的批：批 1 个文件的调用次数和单独读一次完全相同，只会多付
+    // 一次批量编解码，直接让后面的正常读取来处理（数量不亏，CPU 不浪费）。
+    if (batch.length < 2) return;
+    this.stats.prefetchBatches += 1;
+    const items = readv.call(this.fs, batch);
+    if (items.length !== batch.length) return;
+    items.forEach((item, index) => {
+      if (!("content" in item)) return;
+      const path = batch[index] as string;
+      if (frame.bytes.has(path)) return;
+      if (this.prefetchTotal + item.content.byteLength > PREFETCH_TOTAL_BYTES) return;
+      frame.bytes.set(path, item.content);
+      this.prefetchTotal += item.content.byteLength;
+      this.stats.prefetchFiles += 1;
+    });
+  }
+
+  /** 裸说明符：不是相对/绝对路径、不是 URL/scheme、不是 `#` 包内导入、不是内建模块。 */
+  private isBareSpecifier(specifier: string): boolean {
+    if (specifier === "" || specifier.startsWith("#")) return false;
+    if (specifier.startsWith("./") || specifier.startsWith("../")) return false;
+    if (specifier === "." || specifier === "..") return false;
+    if (this.path.isAbsolute(specifier)) return false;
+    if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/u.test(specifier)) return false;
+    return !isBuiltinId(specifier);
+  }
+
+  /**
+   * 裸说明符沿祖先链的 `node_modules/<pkg>` 候选（离 importer 最近的在前）。
+   *
+   * 与 `resolveUncached` 的搜索链是**同一份**推导：解析用它、预取也用它，两边不会漂移。
+   */
+  private packageCandidates(baseDir: string, packageName: string): string[] {
+    const candidates: string[] = [];
+    let dir = baseDir;
+    for (;;) {
+      if (!dir.endsWith("node_modules")) {
+        const searchDir = this.path.join(dir, "node_modules");
+        // 安装根之上的候选直接跳过（见 `aboveInstallRoot`）：不产生任何宿主探测。
+        if (!this.aboveInstallRoot(searchDir)) {
+          candidates.push(this.path.join(searchDir, packageName));
+        }
+      }
+      const parent = this.path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return candidates;
+  }
+
+  /** 索引里已知的文件大小（树外返回 undefined）。 */
+  private knownTreeSize(path: string): number | undefined {
+    const tree = this.dshIndex;
+    if (tree === undefined) return undefined;
+    const relative = relativeToMount(tree.mountPath, path);
+    if (relative === null) return undefined;
+    const entry = tree.index.entries.get(relative);
+    return entry !== undefined && entry.type === "f" ? entry.size : undefined;
   }
 
   /**
    * 一次批量 `stat`：宿主实现了 {@link FsHost.statv} 就只付一次 capability 往返，
    * 否则逐条退回（结果语义完全一样，只是多几次往返）。
+   *
+   * 预取解析期间（`probeCache` 有效）先查预探测结果：命中的路径不再问宿主，缺的才补一次
+   * 批量 —— 这样一整个模块的依赖可以只用 1 次 `statv` 解析完。
    */
   private statBatch(paths: readonly string[]): FsStatBatchItem[] {
     if (paths.length === 0) return [];
+    const cache = this.probeCache;
+    if (cache === undefined) return this.statBatchUncached(paths);
+    const out = Array.from<FsStatBatchItem>({ length: paths.length });
+    const missing: string[] = [];
+    const missingAt: number[] = [];
+    paths.forEach((path, index) => {
+      const hit = cache.get(path);
+      if (hit === undefined) {
+        missing.push(path);
+        missingAt.push(index);
+      } else {
+        out[index] = hit;
+      }
+    });
+    if (missing.length > 0) {
+      const items = this.statBatchUncached(missing);
+      items.forEach((item, at) => {
+        const index = missingAt[at] as number;
+        out[index] = item;
+        cache.set(missing[at] as string, item);
+      });
+    }
+    return out;
+  }
+
+  /** 真正问宿主的那一步（`statv` → 逐条回退）。 */
+  private statBatchUncached(paths: readonly string[]): FsStatBatchItem[] {
     const statv = this.fs.statv;
     if (statv !== undefined) {
       try {
@@ -2503,23 +3083,37 @@ export class ModuleLoader {
    * 一次批量读若干**小文件**（`package.json`）：一次往返拿到全部内容或 ENOENT。
    *
    * 只用于 manifest：文件内容要过同步 lane 的共享缓冲，大文件必须走 `readText` 的分片。
+   * 预取帧里已有的条目先取走（命中时零往返），剩下的才进批量 `readv`。
    */
   private readSmallTexts(paths: readonly string[]): Array<string | undefined> {
     if (paths.length === 0) return [];
+    const out = Array.from<string | undefined>({ length: paths.length });
+    const missing: number[] = [];
+    paths.forEach((path, index) => {
+      const prefetched = this.takePrefetched(path);
+      if (prefetched === undefined) missing.push(index);
+      else out[index] = decoder.decode(prefetched);
+    });
+    if (missing.length === 0) return out;
+    const pending = missing.map((index) => paths[index] as string);
     const readv = this.fs.readv;
     if (readv !== undefined) {
       try {
-        const items = readv.call(this.fs, paths);
-        if (items.length === paths.length) {
-          return items.map((item) =>
-            "content" in item ? decoder.decode(item.content) : undefined,
-          );
+        const items = readv.call(this.fs, pending);
+        if (items.length === pending.length) {
+          missing.forEach((index, at) => {
+            const item = items[at];
+            // 失败项（ENOENT/EISDIR…）保持 undefined：与逐条读取的语义一致。
+            if (item !== undefined && "content" in item) out[index] = decoder.decode(item.content);
+          });
+          return out;
         }
       } catch {
         // 批量不可用/超限：逐条退回到 stat + 分片读。
       }
     }
-    return paths.map((path) => this.readSmallTextOne(path));
+    for (const index of missing) out[index] = this.readSmallTextOne(paths[index] as string);
+    return out;
   }
 
   private readSmallText(path: string): string | undefined {
