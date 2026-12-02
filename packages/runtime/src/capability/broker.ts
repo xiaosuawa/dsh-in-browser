@@ -5,7 +5,7 @@
  * 别人；lane 大小有上限，大文件必须用 range。lane 由宿主直接注册（`registerLane`），没有
  * "主客户端"特权：宿主建端口，宿主负责注销，子运行时自己不能注册别的客户端。
  */
-import type { CapabilityRequest, CapabilityResponse, NetOpenRequest } from "../protocol.ts";
+import type { CapabilityRequest, CapabilityResponse } from "../protocol.ts";
 import { encodeWireResponse, peekWireRequestOp } from "./wire.ts";
 
 export const SYNC_CONTROL_WORDS = 16;
@@ -51,20 +51,18 @@ export interface CapabilityCallRequest {
 }
 
 /**
- * 客户端（任意子运行时）→ Broker：打开一条 capd TCP 数据面连接。
+ * 多路复用数据面：一条端口承载某个运行时的全部 TCP 流（帧由 node 运行时自己编解码）。
  *
- * 语义只有"端口转交"：Broker 把 `port` 原样转给 VM Worker 后就再也不碰这条端口上
- * 的字节（数据面帧见 protocol.ts 的 {@link NetDataFrame}）。这样长连接/大文件的
- * 流量不会占用 capability 的同步 lane，也不会经过页面主线程。
+ * 这是**唯一**的数据面：没有 token、也不逐连接建。VM Worker 只把这条端口接到 capd 的
+ * mux vsock 上，之后整条链路是一条长连接。
  */
-export interface CapabilityNetOpen {
-  readonly type: "net-open";
+export interface CapabilityNetMux {
+  readonly type: "net-mux";
   readonly id: number;
-  readonly token: string;
   readonly port: MessagePort;
 }
 
-export type DshToBroker = CapabilitySyncInit | CapabilityCallRequest | CapabilityNetOpen;
+export type DshToBroker = CapabilitySyncInit | CapabilityCallRequest | CapabilityNetMux;
 
 /** Broker → client. */
 export type BrokerToDsh =
@@ -90,8 +88,8 @@ export type CapabilityFrameHandler = (
 export interface CapabilityBrokerOptions {
   /** 能力帧处理器（Broker 所在线程自己处理）。 */
   readonly handle: CapabilityFrameHandler;
-  /** 数据面端口转交；缺省时 `net-open` 立刻回可读错误。 */
-  readonly handleNetOpen?: (request: NetOpenRequest) => void;
+  /** mux 数据面端口转交；缺省时 `net-mux` 立刻回可读错误。 */
+  readonly handleNetMux?: (port: MessagePort) => void;
   /** 诊断用：Broker 不做任何文件/网络语义，日志只报注册/超时这类传输事实。 */
   readonly onLog?: (message: string) => void;
 }
@@ -170,7 +168,7 @@ const waitForRequest = async (control: Int32Array, isClosed: () => boolean): Pro
 export class CapabilityBroker {
   /** 能力帧处理器（Broker 所在线程自己处理）。 */
   private readonly handle: CapabilityFrameHandler;
-  private readonly handleNetOpen: ((request: NetOpenRequest) => void) | undefined;
+  private readonly handleNetMux: ((port: MessagePort) => void) | undefined;
   private readonly onLog: (message: string) => void;
   private readonly vmPending = new Map<number, PendingVmRequest>();
   /** clientId → lane。lane 全部由宿主注册（宿主建端口、宿主注销）。 */
@@ -180,7 +178,7 @@ export class CapabilityBroker {
   constructor(options: CapabilityBrokerOptions) {
     this.onLog = options.onLog ?? (() => {});
     this.handle = options.handle;
-    this.handleNetOpen = options.handleNetOpen;
+    this.handleNetMux = options.handleNetMux;
   }
 
   /** 当前注册的客户端数（诊断用）。 */
@@ -247,8 +245,8 @@ export class CapabilityBroker {
       case "cap-call":
         void this.handleCall(lane, message);
         return;
-      case "net-open":
-        this.forwardNetOpen(message);
+      case "net-mux":
+        this.forwardNetMux(message);
         return;
       default:
         return;
@@ -265,56 +263,40 @@ export class CapabilityBroker {
   }
 
   /**
-   * 把一条数据面端点转交给 VM Worker。
+   * 把一条 mux 端口转交给 VM Worker。
    *
-   * 转交失败（VM 已经停了/端口不可 transfer）时不能把客户端晾在"等 open-ok 到 5 s
-   * 超时"上：直接在原端口上回一帧 `open-error` 再关掉，错误里写清 Broker 这一步。
+   * 失败时在端口上回一帧 `stream=0` 的 mux ERROR（12 字节头 + JSON），客户端据此立刻让
+   * 整条链路失败；这里不 import node 运行时，帧头就在本地拼。
    */
-  private forwardNetOpen(message: CapabilityNetOpen): void {
+  private forwardNetMux(message: CapabilityNetMux): void {
     const port = message.port;
     if (!(port instanceof MessagePort)) {
-      this.onLog("[net] net-open is missing a MessagePort; ignoring");
+      this.onLog("[net] net-mux is missing a MessagePort; ignoring");
       return;
     }
-    if (typeof message.token !== "string" || message.token === "") {
-      this.failNetOpen(
-        port,
-        "EINVAL",
-        "net-open is missing a token (the data plane needs the token from tcp-connect or tcp-accept)",
-      );
-      return;
-    }
-    const frame: NetOpenRequest = {
-      type: "net-open",
-      id: typeof message.id === "number" ? message.id : 0,
-      token: message.token,
-      port,
-    };
-    const handler = this.handleNetOpen;
+    const handler = this.handleNetMux;
     if (handler === undefined) {
-      this.failNetOpen(
+      this.failNetMux(
         port,
         "ENODEV",
-        "the capability broker runs in the VM Worker but has no data-plane handler: " +
-          "net.connect/listen cannot be completed",
+        "the capability broker runs in the VM Worker but has no mux data-plane handler",
       );
       return;
     }
     try {
-      handler(frame);
+      handler(port);
     } catch (error) {
-      this.failNetOpen(
+      this.failNetMux(
         port,
         "ENODEV",
-        `cannot hand the capd data-plane endpoint to the VM Worker: ${errorText(error)}`,
+        `cannot hand the mux endpoint to the VM Worker: ${errorText(error)}`,
       );
     }
   }
 
-  /** 建连失败的兜底：在原端口上回一帧 open-error（端口随后由客户端关闭）。 */
-  private failNetOpen(port: MessagePort, code: string, message: string): void {
+  private failNetMux(port: MessagePort, code: string, message: string): void {
     try {
-      port.postMessage({ t: "open-error", code, message });
+      port.postMessage({ type: "mux-error", code, message });
     } catch {
       // 端口已经坏了：客户端自己的超时会给出可读错误。
     }

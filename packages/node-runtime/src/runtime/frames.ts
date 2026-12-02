@@ -87,9 +87,11 @@ export interface RuntimeBootFrame {
   readonly capLaneBytes?: number;
   /** rustls wasm 字节（父侧页面资产；可选）。 */
   readonly tlsWasm?: SharedArrayBuffer;
-  /** 父侧 host 级外网配置（wisp servers）。 */
+  /** 父侧 host 级外网配置（出网策略 + tailnet 网段 + 浏览器回退开关）。 */
   readonly network?: {
-    readonly servers: readonly string[];
+    readonly allGuest?: boolean;
+    readonly guestCidrs?: readonly string[];
+    readonly pageFetchFallback?: boolean;
   };
   /**
    * 附加双向通道（name → 端口，transfer）：http/pty 这类帧通道。

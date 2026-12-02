@@ -80,11 +80,12 @@ export const SHELL_ZH: Dictionary = {
   "config.warn.wispServerInvalid": "wisp 服务器 {url} 不是 ws:// 或 wss:// 地址，已忽略",
   "config.warn.serversDropped": "network.servers 有 {count} 项为空/非法/重复，已忽略",
   "config.warn.serversOverLimit": "最多保存 {max} 个 wisp 服务器，多的已忽略",
-  "config.warn.routesNotObject": "network.routes 必须是 { host: baseURL } 对象，已忽略",
   "config.warn.routesDropped": "network.routes 有 {count} 项 host/baseURL 非法，已忽略",
-  "config.warn.wispWithoutServers": "wisp 模式还没有服务器地址：网络不会生效（applied=false）",
+  "config.warn.wispWithoutServers": "wisp 路径还没有服务器地址：本次启动不会装网卡（applied=false）",
+  "config.warn.tailnetExitNodeRequired": "仅 tailnet 路径没有出口节点：公网不会生效",
+  "config.warn.tailnetNeedsTailscale": "仅 tailnet 路径没有启用 Tailscale：网络不会生效",
   "config.warn.tailscaleWithoutAuthKey":
-    "Tailscale 没有 authKey：第一次启动要交互登录（登录地址会出现在状态面板）",
+    "Tailscale 没有 authKey：第一次启动要交互登录（登录地址会出现在设置项中）",
   "config.warn.tailscaleNotObject": "network.tailscale 必须是一个对象，已忽略",
   "config.warn.unknownTailscaleKey": "未知网络配置项 network.tailscale.{key}，已忽略",
   "config.warn.tailscaleEnabledInvalid": "network.tailscale.enabled 必须是布尔值，已忽略",
@@ -198,10 +199,13 @@ export const SHELL_EN: Dictionary = {
   "config.warn.serversDropped":
     "network.servers has {count} empty/invalid/duplicate entries; ignored.",
   "config.warn.serversOverLimit": "At most {max} wisp servers are stored; the others were ignored.",
-  "config.warn.routesNotObject": "network.routes must be a { host: baseURL } object; ignored.",
   "config.warn.routesDropped": "network.routes has {count} invalid host/baseURL entries; ignored.",
   "config.warn.wispWithoutServers":
-    "wisp mode has no server address yet: the network will not be applied (applied=false).",
+    "the wisp path has no server address yet: this start installs no NIC (applied=false).",
+  "config.warn.tailnetExitNodeRequired":
+    "The tailnet path has no exit node: public egress will not be applied.",
+  "config.warn.tailnetNeedsTailscale":
+    "The tailnet path needs Tailscale enabled: the network will not be applied.",
   "config.warn.tailscaleWithoutAuthKey":
     "Tailscale has no authKey: the first start needs an interactive login (the login URL appears in the status panel).",
   "config.warn.tailscaleNotObject": "network.tailscale must be an object; ignored.",

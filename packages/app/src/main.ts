@@ -6,7 +6,7 @@
  * 主线程：Worker 里拿不到跨标签页互斥，也拿不到用户手势。VM 只提供文件与进程边界，
  * DSH 的 JS 在浏览器 Worker 里原生执行；页面自己的产物在 `/app-assets/`。
  */
-import type { PreviewFetchRequest } from "@dshweb/runtime/protocol";
+import type { NetworkConfig, PreviewFetchRequest } from "@dshweb/runtime/protocol";
 import { gzipBlob } from "unkernel/web";
 import { BUILD_ID } from "virtual:runtime-assets";
 import {
@@ -46,6 +46,8 @@ import type {
 } from "@dshweb/page-config";
 import {
   pageConfigChangedKeys,
+  type NetworkFallbackMode,
+  type NetworkPath,
   type PageConfig,
   type PageNetworkConfig,
   type PageTailscaleConfig,
@@ -118,6 +120,9 @@ const MAX_CPUS = 8;
 /** 最多接受几个 wisp 服务器（它们在 guest 网络里会被竞速）。 */
 const MAX_WISP_SERVERS = 8;
 
+/** tailnet 的 IPv4 网段：fallback 路径下这些地址仍然走 guest（tailnet 内可达）。 */
+const TAILNET_CIDR = "100.64.0.0/10";
+
 /** 单主标签的锁名：只有拿到它的页面能写持久数据盘。 */
 const DATA_DISK_LOCK = "dshweb-data-disk-owner";
 
@@ -166,7 +171,13 @@ function defaultPageConfig(): PageConfig {
     dataDiskSizeMiB: DEFAULT_DATA_DISK_MIB,
     cpus: suggestedCpus(),
     memoryMiB: DEFAULT_MEMORY_MIB,
-    network: { mode: "off", servers: [], routes: {}, tailscale: defaultTailscaleConfig() },
+    network: {
+      path: "fallback",
+      wispServers: [],
+      fallbackMode: "node",
+      tailnetExitNode: "",
+      tailscale: defaultTailscaleConfig(),
+    },
   };
 }
 
@@ -175,7 +186,6 @@ function defaultTailscaleConfig(): PageTailscaleConfig {
     enabled: false,
     authKey: "",
     hostname: "",
-    exitNode: "",
     acceptRoutes: false,
     controlURL: "",
   };
@@ -186,7 +196,6 @@ function cloneTailscaleConfig(config: PageTailscaleConfig): PageTailscaleConfig 
     enabled: config.enabled,
     authKey: config.authKey,
     hostname: config.hostname,
-    exitNode: config.exitNode,
     acceptRoutes: config.acceptRoutes,
     controlURL: config.controlURL,
   };
@@ -198,9 +207,10 @@ function clonePageConfig(config: PageConfig): PageConfig {
     cpus: config.cpus,
     memoryMiB: config.memoryMiB,
     network: {
-      mode: config.network.mode,
-      servers: [...config.network.servers],
-      routes: { ...config.network.routes },
+      path: config.network.path,
+      wispServers: [...config.network.wispServers],
+      fallbackMode: config.network.fallbackMode,
+      tailnetExitNode: config.network.tailnetExitNode,
       tailscale: cloneTailscaleConfig(config.network.tailscale),
     },
   };
@@ -323,18 +333,51 @@ function mergePageConfig(
       warnings.push(t("config.warn.networkNotObject"));
     } else {
       const networkInput = network as Record<string, unknown>;
+      const known = [
+        "path",
+        "wispServers",
+        "fallbackMode",
+        "tailnetExitNode",
+        "tailscale",
+        // v2 落盘的旧键：只读一次用于迁移，保存后不再写。
+        "mode",
+        "servers",
+        "routes",
+      ];
       for (const key of Object.keys(networkInput)) {
-        if (key !== "mode" && key !== "servers" && key !== "routes" && key !== "tailscale") {
-          warnings.push(t("config.warn.unknownNetworkKey", { key }));
-        }
+        if (!known.includes(key)) warnings.push(t("config.warn.unknownNetworkKey", { key }));
       }
-      if (networkInput.mode !== undefined) {
-        const mode = networkInput.mode;
-        if (mode === "off" || mode === "wisp") config.network.mode = mode;
+      if (networkInput.routes !== undefined) {
+        // 旧键：明文 HTTP 路由表已从模型里移除（只覆盖 HTTP:80，且设置页无法编辑）。
+        warnings.push(t("config.warn.routesDropped", { count: "1" }));
+      }
+      if (networkInput.path !== undefined) {
+        const path = networkInput.path;
+        if (path === "wisp" || path === "tailnet" || path === "fallback")
+          config.network.path = path;
+        else warnings.push(t("config.warn.networkModeInvalid", { value: String(path) }));
+      } else if (networkInput.mode !== undefined) {
+        // v2 → v3：wisp 有服务器时是 wisp 路径，否则是浏览器回退。
+        if (networkInput.mode === "wisp") config.network.path = "wisp";
+        else if (networkInput.mode === "off") config.network.path = "fallback";
+        else
+          warnings.push(t("config.warn.networkModeInvalid", { value: String(networkInput.mode) }));
+      }
+      if (networkInput.fallbackMode !== undefined) {
+        const mode = networkInput.fallbackMode;
+        if (mode === "node" || mode === "none") config.network.fallbackMode = mode;
         else warnings.push(t("config.warn.networkModeInvalid", { value: String(mode) }));
       }
-      if (networkInput.servers !== undefined) {
-        const servers = networkInput.servers;
+      if (networkInput.tailnetExitNode !== undefined) {
+        if (typeof networkInput.tailnetExitNode !== "string") {
+          warnings.push(t("config.warn.tailscaleExitNodeNotString"));
+        } else {
+          config.network.tailnetExitNode = networkInput.tailnetExitNode.trim();
+        }
+      }
+      const serversInput = networkInput.wispServers ?? networkInput.servers;
+      if (serversInput !== undefined) {
+        const servers = serversInput;
         if (!Array.isArray(servers)) {
           warnings.push(t("config.warn.serversNotArray"));
         } else {
@@ -355,38 +398,32 @@ function mergePageConfig(
           if (urls.length > MAX_WISP_SERVERS) {
             warnings.push(t("config.warn.serversOverLimit", { max: String(MAX_WISP_SERVERS) }));
           }
-          config.network.servers = urls.slice(0, MAX_WISP_SERVERS);
-        }
-      }
-      if (networkInput.routes !== undefined) {
-        const routes = networkInput.routes;
-        if (routes === null || typeof routes !== "object" || Array.isArray(routes)) {
-          warnings.push(t("config.warn.routesNotObject"));
-        } else {
-          const parsed: Record<string, string> = {};
-          let dropped = 0;
-          for (const [host, base] of Object.entries(routes as Record<string, unknown>)) {
-            const name = host.trim().toLowerCase();
-            if (name === "" || typeof base !== "string" || !isHttpUrl(base.trim())) {
-              dropped += 1;
-              continue;
-            }
-            parsed[name] = base.trim();
-          }
-          if (dropped > 0) {
-            warnings.push(t("config.warn.routesDropped", { count: String(dropped) }));
-          }
-          config.network.routes = parsed;
+          config.network.wispServers = urls.slice(0, MAX_WISP_SERVERS);
         }
       }
       if (networkInput.tailscale !== undefined) {
+        // v2 的 exit node 在 tailscale 里：搬到 tailnetExitNode，只在 tailnet 路径下生效。
+        const legacyExitNode = (networkInput.tailscale as { exitNode?: unknown } | null)?.exitNode;
+        if (
+          config.network.tailnetExitNode === "" &&
+          typeof legacyExitNode === "string" &&
+          legacyExitNode.trim() !== ""
+        ) {
+          config.network.tailnetExitNode = legacyExitNode.trim();
+        }
         mergeTailscaleConfig(config.network.tailscale, networkInput.tailscale, warnings);
       }
     }
   }
 
-  if (config.network.mode === "wisp" && config.network.servers.length === 0) {
+  if (config.network.path === "wisp" && config.network.wispServers.length === 0) {
     warnings.push(t("config.warn.wispWithoutServers"));
+  }
+  if (config.network.path === "tailnet" && config.network.tailnetExitNode === "") {
+    warnings.push(t("config.warn.tailnetExitNodeRequired"));
+  }
+  if (config.network.path === "tailnet" && !config.network.tailscale.enabled) {
+    warnings.push(t("config.warn.tailnetNeedsTailscale"));
   }
   if (config.network.tailscale.enabled && config.network.tailscale.authKey === "") {
     warnings.push(t("config.warn.tailscaleWithoutAuthKey"));
@@ -432,13 +469,6 @@ function mergeTailscaleConfig(
       warnings.push(t("config.warn.tailscaleHostnameInvalid", { hostname }));
     } else {
       target.hostname = hostname;
-    }
-  }
-  if (record.exitNode !== undefined) {
-    if (typeof record.exitNode !== "string") {
-      warnings.push(t("config.warn.tailscaleExitNodeNotString"));
-    } else {
-      target.exitNode = record.exitNode.trim();
     }
   }
   if (record.acceptRoutes !== undefined) {
@@ -832,8 +862,6 @@ interface MachineStatus {
     path: "boot" | null;
     /** guest 里 capability server 的端口。 */
     capabilityPort: number | null;
-    /** capd TCP 桥数据面的 vsock 端口（null = 启动器没给 dataPort）。 */
-    tcpDataPort: number | null;
     cpus: number;
     memoryMiB: number;
   };
@@ -879,12 +907,20 @@ interface MachineStatus {
   };
   /** 本次启动**实际使用**的网络配置（只来自保存的配置）。 */
   network: {
+    /** 旧字段：出网路径以 `path` 为准（`off` 表示没有公网出口，不再代表"没配 wisp"）。 */
     mode: "off" | "wisp";
+    /** 本次启动的出网路径。 */
+    path: NetworkPath;
+    /** 只有 wisp 路径才真的把服务器交给内核；其他路径下这里恒为空。 */
     servers: string[];
     /** 本次启动使用的明文 HTTP 路由表（host → baseURL）；空对象 = 未启用。 */
     routes: Record<string, string>;
-    /** 网卡是否真的接在正在运行的 VM 上（有 wisp 服务器、HTTP 路由或已启用的 tailnet）。 */
+    /** 网卡是否真的接在正在运行的 VM 上（wisp / tailnet，或带 tailnet 的 fallback）。 */
     applied: boolean;
+    /** `path === "fallback"` 时的子模式。 */
+    fallbackMode: NetworkFallbackMode;
+    /** `path === "tailnet"` 时的出口节点；没选时为 null。 */
+    exitNode: string | null;
     /** 配置来源：启动参数只来自保存的配置。 */
     source: "config" | "url";
     /**
@@ -1888,46 +1924,50 @@ async function main(): Promise<void> {
   const memoryMiB = config.memoryMiB;
   const dataDiskMiB = config.dataDiskSizeMiB;
 
-  // 网络配置只来自保存的配置。只有"wisp + 至少一个服务器"、"至少一条 HTTP 路由"或
-  // "启用 tailnet" 才真的给 VM 装网卡。
+  // 网络配置只来自保存的配置。新模型：path 三选一 + 正交的 tailnet；这里把旧配置
+  // （mode/servers/tailscale.exitNode）映射过来，设置页重做后直接写新字段。
   const bootNetwork: PageNetworkConfig = {
-    mode: config.network.mode,
-    servers: [...config.network.servers],
-    routes: { ...config.network.routes },
+    path: config.network.path,
+    wispServers: [...config.network.wispServers],
+    fallbackMode: config.network.fallbackMode,
+    tailnetExitNode: config.network.tailnetExitNode,
     tailscale: cloneTailscaleConfig(config.network.tailscale),
   };
   const networkSource = "config" as const;
-  const hasRoutes = Object.keys(bootNetwork.routes).length > 0;
   const tailscale = bootNetwork.tailscale;
   const wantsTailscale = tailscale.enabled;
-  // VM 的网卡：有 wisp 服务器、有明文 HTTP 路由、或要加入 tailnet 就装（只有路由时 guest
-  // 只出 HTTP:80；只有 tailnet 时网卡存在但非 tailnet 流量如实失败）。
-  const machineNetwork =
-    (bootNetwork.mode === "wisp" && bootNetwork.servers.length > 0) || hasRoutes || wantsTailscale
+  const wispServers = bootNetwork.path === "wisp" ? [...bootNetwork.wispServers] : [];
+  const tailnetExitNode = bootNetwork.tailnetExitNode.trim();
+  const networkPath = bootNetwork.path;
+  // 公网是否全部由 guest 内核承载（wisp / tailnet 出口）：此时 node 侧不再走浏览器。
+  const guestEgress = networkPath !== "fallback";
+  // VM 的网卡与 backend：fallback + 没开 tailnet 时完全不装（guest 真没网）。
+  const machineNetwork: NetworkConfig = {
+    path: networkPath,
+    ...(wispServers.length === 0 ? {} : { wispServers }),
+    fallbackMode: bootNetwork.fallbackMode,
+    ...(tailnetExitNode === "" ? {} : { tailnetExitNode }),
+    ...(wantsTailscale
       ? {
-          mode: bootNetwork.mode,
-          servers: bootNetwork.servers,
-          ...(hasRoutes ? { routes: bootNetwork.routes } : {}),
-          ...(wantsTailscale
-            ? {
-                tailscale: {
-                  ...(tailscale.authKey === "" ? {} : { authKey: tailscale.authKey }),
-                  ...(tailscale.hostname === "" ? {} : { hostname: tailscale.hostname }),
-                  ...(tailscale.exitNode === "" ? {} : { exitNode: tailscale.exitNode }),
-                  ...(tailscale.controlURL === "" ? {} : { controlURL: tailscale.controlURL }),
-                  ...(tailscale.acceptRoutes ? { acceptRoutes: true } : {}),
-                },
-              }
-            : {}),
+          tailscale: {
+            ...(tailscale.authKey === "" ? {} : { authKey: tailscale.authKey }),
+            ...(tailscale.hostname === "" ? {} : { hostname: tailscale.hostname }),
+            ...(tailscale.controlURL === "" ? {} : { controlURL: tailscale.controlURL }),
+            ...(tailscale.acceptRoutes ? { acceptRoutes: true } : {}),
+          },
         }
-      : undefined;
-  // 宿主 Node 的 wisp transport：只认服务器；只有 routes 时它没有可用的 external，保持不动。
-  const hostNetwork =
-    bootNetwork.mode === "wisp" && bootNetwork.servers.length > 0
-      ? {
-          servers: bootNetwork.servers,
-        }
-      : undefined;
+      : {}),
+  };
+  // 装不装网卡：和 `vm-worker` 的 `wantsNetwork` 同一判据。`fallback` 且没开 tailnet 时
+  // guest 真没网（"彻底无网络"），状态面板的 `applied` 必须如实反映这一点。
+  const machineHasNetwork = networkPath !== "fallback" || wantsTailscale;
+  // 宿主 Node 的出网策略：wisp / tailnet 全部走 guest（不允许浏览器兜底——那会把流量
+  // 悄悄绕过 tailnet）；fallback 只有 tailnet 网段走 guest，公网按子模式交给浏览器或直接失败。
+  const hostNetwork = {
+    allGuest: guestEgress,
+    guestCidrs: guestEgress || !wantsTailscale ? [] : [TAILNET_CIDR],
+    pageFetchFallback: networkPath === "fallback" && bootNetwork.fallbackMode === "node",
+  };
 
   // 本次启动真正使用的**保存配置**快照；之后 config.set 改的值和它比，得出 restartRequired。
   bootedConfig = clonePageConfig(config);
@@ -2021,7 +2061,6 @@ async function main(): Promise<void> {
       startMs: state.vmStartMs,
       path: state.vmPath,
       capabilityPort: machine?.capabilityPort ?? null,
-      tcpDataPort: machine?.tcpDataPort ?? null,
       // 实际值优先（内核可能因分配失败/SMP 不可用回退），ready 前给请求值。
       cpus: machine?.cpus ?? cpus,
       memoryMiB: machine?.memoryMiB ?? memoryMiB,
@@ -2048,10 +2087,15 @@ async function main(): Promise<void> {
       failure: state.dshFailure,
     },
     network: {
-      mode: bootNetwork.mode,
-      servers: [...bootNetwork.servers],
-      routes: { ...bootNetwork.routes },
-      applied: machine?.state === "running" && machineNetwork !== undefined,
+      // `mode` 保留给旧读取方；出网路径以 `path` 为准（wisp / tailnet / fallback）。
+      mode: bootNetwork.path === "wisp" ? "wisp" : "off",
+      path: bootNetwork.path,
+      // 只有 wisp 路径才真的把服务器交给内核；别的路径下列表只是配置草稿。
+      servers: bootNetwork.path === "wisp" ? [...bootNetwork.wispServers] : [],
+      routes: {},
+      applied: machine?.state === "running" && machineHasNetwork,
+      fallbackMode: bootNetwork.fallbackMode,
+      exitNode: bootNetwork.path === "tailnet" && tailnetExitNode !== "" ? tailnetExitNode : null,
       source: networkSource,
       tailscale: {
         enabled: bootNetwork.tailscale.enabled,
@@ -2530,11 +2574,11 @@ async function main(): Promise<void> {
       case "network.probe": {
         // 从**页面**发真实 WebSocket 握手，验证地址可达/协议对；不经过 guest。
         const requested = (payload as { servers?: unknown } | undefined)?.servers;
-        const list = Array.isArray(requested)
+        const list: string[] = Array.isArray(requested)
           ? requested
               .filter((item): item is string => typeof item === "string" && item.trim() !== "")
               .map((item) => item.trim())
-          : bootNetwork.servers;
+          : bootNetwork.wispServers;
         const servers = [...new Set(list)].filter(isWispUrl).slice(0, MAX_WISP_SERVERS);
         if (servers.length === 0)
           throw new Error("no wisp server to probe (a ws:// or wss:// URL is required)");
@@ -2842,12 +2886,10 @@ async function main(): Promise<void> {
   announcePageAssets(dsh);
   // DSH 就是一个受管 guest 进程（`/run/kw/bin/dsh` → runtime-host 子运行时真 CLI）。
   // 页面只做三件事：给 Worker 放行（机器就绪）、把 dsh-spawn 转给 VM、把失败尾部展示出来。
-  if (hostNetwork !== undefined) {
-    dsh.postMessage({
-      type: "dshweb-network",
-      servers: hostNetwork.servers,
-    });
-  }
+  dsh.postMessage({
+    type: "dshweb-network",
+    network: hostNetwork,
+  });
   // 页面把 DSH Worker 的启停归结成"在 guest 里 spawn 一个 dsh 进程"：只负责把请求转给
   // VM Worker（`machine.spawnDsh`），回执用来尽早报错；真正的启动帧（pid/ppid/pgid）
   // 从 VM 的 cmd 端口直达 DSH Worker。
@@ -2952,8 +2994,8 @@ async function main(): Promise<void> {
     memoryMiB,
     cpus,
     dataDiskSizeMiB: dataDiskMiB,
-    // 网络：wisp 服务器、HTTP 路由或启用 tailnet 任一成立才装网卡。
-    ...(machineNetwork === undefined ? {} : { network: machineNetwork }),
+    // 网络：wisp / tailnet（以及开了 tailnet 的 fallback）才装网卡；"彻底无网络"不发 spec。
+    ...(machineHasNetwork ? { network: machineNetwork } : {}),
     /**
      * Tailscale 事件：状态变化记快照，交互登录地址留给面板显示。
      *

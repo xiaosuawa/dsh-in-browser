@@ -14,7 +14,7 @@ import {
   isLoopbackAddress,
   uninstallNetworkRouter,
 } from "../src/net/router.ts";
-import { createMockCapdBridge } from "./net-capd-mock.mjs";
+import { createMockCapdBridge, createNodeDuplex } from "./net-capd-mock.mjs";
 
 const FEATURE = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
 
@@ -181,8 +181,8 @@ test("listen：只能落在 guest 传输；非 loopback 地址诚实拒绝", asy
   const bridge = createMockCapdBridge();
   const guest = createCapdTransport({
     control: bridge.control,
-    openData: bridge.openData,
-    acceptWaitMs: 5,
+    openMux: bridge.openMux,
+    createDuplex: createNodeDuplex,
   });
   const router = createNetworkRouter({ guest });
   assert.equal(router.classify("localhost"), "guest");
@@ -241,4 +241,26 @@ test("工具函数：isLoopbackAddress", () => {
   assert.equal(isLoopbackAddress("0.0.0.0"), true);
   assert.equal(isLoopbackAddress("128.0.0.1"), false);
   assert.equal(isLoopbackAddress("example.com"), false);
+});
+
+test("allGuest：所有地址都归 guest（guest 内核自己出网）", () => {
+  const router = createNetworkRouter({ guest: createExternalStub(), allGuest: true });
+  assert.equal(router.classify("registry.npmmirror.com"), "guest");
+  assert.equal(router.classify("1.1.1.1"), "guest");
+  assert.equal(router.classify("127.0.0.1"), "guest");
+  router.close();
+});
+
+test("guestCidrs：tailnet 网段的字面量归 guest，其余仍是 external", () => {
+  const router = createNetworkRouter({
+    guest: createExternalStub(),
+    external: createExternalStub(),
+    guestCidrs: ["100.64.0.0/10"],
+  });
+  assert.equal(router.classify("100.100.1.2"), "guest");
+  assert.equal(router.classify("100.64.0.1"), "guest");
+  assert.equal(router.classify("100.128.0.1"), "external");
+  assert.equal(router.classify("8.8.8.8"), "external");
+  assert.equal(router.classify("mybox.tailnet.ts.net"), "external");
+  router.close();
 });

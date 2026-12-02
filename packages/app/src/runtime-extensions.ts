@@ -8,22 +8,21 @@ import {
   browserMessagePortEndpoint,
   createCapdCapabilityControl,
   createCapdTransport,
-  createMessageDataOpen,
   createNetworkRouter,
   createNodeMessagePort,
   createNodePtyBackend,
   createNodePtyShim,
   createRemoteWorkerClass,
-  createWispTransport,
   createWorkerThreadsModule,
-  createFakeIpResolver,
   installNetworkRouter,
   type BrowserMessagePortLike,
   type MessageDuplex,
+  type MessageDuplexHandlers,
   type MessagePortLike,
   type NodeRuntime,
   type RuntimeExtension,
   type RuntimeMessagePort,
+  type RuntimeNetworkConfig,
   type WorkerThreadSpawner,
 } from "@dshweb/node-runtime";
 import type { DshCapabilityClient } from "@dshweb/runtime/capability/dsh-client";
@@ -36,59 +35,47 @@ const LOCK_NB = 4;
 /**
  * 把 capd TCP 桥接成这个子运行时的真 `node:net` / `node:dns`。
  *
- * 控制面走 `createCapdCapabilityControl`（fetch + 同步 SAB lane）；数据面每条连接一条
- * MessagePort，由 Broker 转交 VM Worker，在 capd 第二 vsock 端口上做原始字节管道。
- * loopback/localhost 走 guest，外网地址在没配置 wisp 时诚实报
- * `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。日志故意不打：普通 `node` 命令的 stdout 是
- * 脚本输出，多一行 noise 会破坏脚本结果。
+ * 控制面走 `createCapdCapabilityTransport`（fetch + 同步 SAB lane）；数据面走 capd 的 mux
+ * 端口（一条连接承载所有流）。出网策略来自页面配置：
+ *   - `allGuest`（wisp / tailnet 路径）：所有地址都交给 guest 内核，页面侧不再有 wisp 传输；
+ *   - 否则只有 loopback + `guestCidrs`（tailnet 网段）走 guest，其余交给浏览器的
+ *     fetch 兜底（`pageFetchFallback`）或如实失败。
+ * 日志故意不打：普通 `node` 命令的 stdout 是脚本输出，多一行 noise 会破坏脚本结果。
  */
 function installGuestNetwork(
   runtime: NodeRuntime,
   client: DshCapabilityClient,
-  network?: { readonly servers: readonly string[] },
+  network?: RuntimeNetworkConfig,
 ): void {
   const stream = runtime.require("node:stream") as {
     Duplex: new (options: Record<string, unknown>) => unknown;
   };
   const control = createCapdCapabilityControl(client);
-  const openData = createMessageDataOpen({
-    // DOM MessagePort 的 onmessage 是属性类型（参数是 MessageEvent），与 node-runtime 的
-    // 结构化最小面（`{data}`）在 strictFunctionTypes 下不互相赋值；运行时形状一致，
-    // 在边界做一次壳层收窄（与 capabilityFromPort 的 port 收窄同理）。
-    open: (token) => client.openData(token) as unknown as MessagePortLike,
-    createDuplex: (handlers) =>
-      new stream.Duplex({
-        read: handlers.read,
-        write: handlers.write,
-        final: handlers.final,
-        destroy: handlers.destroy,
-        // Duplex 自身缓冲 64 KiB；信用窗口 256 KiB（见 capd-message-channel.ts）。
-        readableHighWaterMark: 64 * 1024,
-        writableHighWaterMark: 64 * 1024,
-      }) as unknown as MessageDuplex,
+  /** mux 流的 Duplex 构造：背压/半关闭语义只实现一次。 */
+  const createDuplex = (handlers: MessageDuplexHandlers): MessageDuplex =>
+    new stream.Duplex({
+      read: handlers.read,
+      write: handlers.write,
+      final: handlers.final,
+      destroy: handlers.destroy,
+      // Duplex 自身缓冲 64 KiB；信用窗口 256 KiB（见 mux.ts）。
+      readableHighWaterMark: 64 * 1024,
+      writableHighWaterMark: 64 * 1024,
+    }) as unknown as MessageDuplex;
+  const transport = createCapdTransport({
+    control,
+    // mux 数据面：一条连接承载全部 TCP 流（出站 connect + 入站 accept）。
+    openMux: async () => client.openMux() as unknown as MessagePortLike,
+    createDuplex,
   });
-  const transport = createCapdTransport({ control, openData });
-  let external: ReturnType<typeof createWispTransport> | undefined;
-  if (network !== undefined && network.servers.length > 0) {
-    // 网络配置是**启动参数**：一个坏 URL 不能让整个 DSH 子运行时起不来。页面侧已经在
-    // 保存/读盘时逐项校验；这里再兜一层，失败只记日志并退回"没有外网出口"，host 侧随后
-    // 的 connect 会如实报 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。
-    try {
-      // 只有假 IP 解析：Wisp 的 CONNECT 把主机名交给服务端，客户端只需要一个地址让 dns/net
-      // 两边对得上（详见 `net/wisp-transport.ts`）。
-      external = createWispTransport({
-        servers: network.servers,
-        Duplex: stream.Duplex as unknown as Parameters<typeof createWispTransport>[0]["Duplex"],
-        resolver: createFakeIpResolver(),
-      });
-    } catch (error) {
-      console.warn(
-        `[net] wisp transport is unavailable; external connections will fail honestly: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
+  const allGuest = network?.allGuest === true;
+  const guestCidrs = network?.guestCidrs ?? [];
   installNetworkRouter(
-    createNetworkRouter({ guest: transport, ...(external === undefined ? {} : { external }) }),
+    createNetworkRouter({
+      guest: transport,
+      ...(allGuest ? { allGuest: true } : {}),
+      ...(!allGuest && guestCidrs.length > 0 ? { guestCidrs } : {}),
+    }),
   );
 }
 
@@ -97,7 +84,7 @@ export interface DshRuntimeExtensionsOptions {
   readonly channels: Readonly<Record<string, RuntimeMessagePort>>;
   /** 子进程的 capability 客户端（boot 帧 `capPort` 接上后才有）。 */
   readonly capabilityClient?: DshCapabilityClient;
-  readonly network?: { readonly servers: readonly string[] };
+  readonly network?: RuntimeNetworkConfig;
   /** DSH 安装树挂载点（`node-addon-system` 的两个包路径从这里拼）。 */
   readonly treeMount: string;
   readonly dshScope: string;

@@ -50,7 +50,7 @@ export interface BindingHost {
   readonly asyncFs?: AsyncFsHost;
   /**
    * 直接注入的网络路由（可选）。不传时绑定层在**每次**用到 `net`/`dns` 时读取全局
-   * 注册表 `getActiveNetworkRouter()` —— 运行时常在 capd dataPort/wisp 配置之前就建好，
+   * 注册表 `getActiveNetworkRouter()` —— 运行时常在 capd mux 数据面/wisp 配置之前就建好，
    * 所以路由是后装（installNetworkRouter）而不是构造参数。
    */
   readonly network?: NetworkRouter;
@@ -1408,7 +1408,7 @@ export function createBindings(host: BindingHost): BindingRegistry {
           kLastWriteErr: number;
         };
       return createTcpWrap({
-        // 每次构造句柄时取活动路由：运行时建立的时机早于 capd dataPort / wisp 配置下发。
+        // 每次构造句柄时取活动路由：运行时建立的时机早于 capd mux 数据面 / wisp 配置下发。
         getRouter: () => host.network ?? getActiveNetworkRouter(),
         activity: host.activity,
         get streamState() {

@@ -377,7 +377,6 @@ const STATUS = {
     startMs: 1234,
     path: "boot",
     capabilityPort: 5051,
-    tcpDataPort: 5052,
     cpus: 2,
     memoryMiB: 2048,
   },
@@ -401,10 +400,15 @@ const STATUS = {
     failure: null,
   },
   network: {
-    mode: "wisp",
-    servers: ["wss://wisp.example.com/"],
+    mode: "off",
+    path: "tailnet",
+    servers: [],
+    routes: {},
     applied: true,
+    fallbackMode: "node",
+    exitNode: "xiaosu-pc",
     source: "config",
+    tailscale: { enabled: true, status: null },
   },
   boot: {
     currentPhase: "启动 DSH",
@@ -422,7 +426,19 @@ const STATUS = {
     dataDiskSizeMiB: 4096,
     cpus: 2,
     memoryMiB: 2048,
-    network: { mode: "wisp", servers: ["wss://wisp.example.com/"] },
+    network: {
+      path: "tailnet",
+      wispServers: [],
+      fallbackMode: "node",
+      tailnetExitNode: "xiaosu-pc",
+      tailscale: {
+        enabled: true,
+        authKey: "",
+        hostname: "",
+        acceptRoutes: false,
+        controlURL: "",
+      },
+    },
   },
   restartRequired: [],
   page: { crossOriginIsolated: true, debug: true, serviceWorker: true },
@@ -452,7 +468,19 @@ const CONFIG_READ = {
     dataDiskSizeMiB: 4096,
     cpus: 2,
     memoryMiB: 2048,
-    network: { mode: "off", servers: [] },
+    network: {
+      path: "fallback",
+      wispServers: [],
+      fallbackMode: "node",
+      tailnetExitNode: "",
+      tailscale: {
+        enabled: false,
+        authKey: "",
+        hostname: "",
+        acceptRoutes: false,
+        controlURL: "",
+      },
+    },
   },
   persisted: true,
   restartRequired: [],
@@ -561,7 +589,9 @@ test("概览：状态行 + 四张监控卡（CPU/内存/数据盘/网络）", as
   assert.match(text, /127\.0\.0\.1:3080/u);
   assert.match(text, /4242/u, "guest pid 必须显示真实值");
   assert.match(text, /6 分 12 秒/u);
-  assert.match(text, /wisp 已启用/u);
+  // 网络状态行读的是**本次启动的路径**，不是"配置里有几个 wisp 服务器"。
+  assert.match(text, /tailnet 路径/u);
+  assert.match(text, /出口 xiaosu-pc/u);
 
   // 监控卡：42% CPU、1.2 GiB / 2 GiB 内存、128 MiB / 4 GiB 数据盘。
   const cpuCard = handle.find((element) => element.props["data-dshweb-metric"] === "cpu");
@@ -577,6 +607,7 @@ test("概览：状态行 + 四张监控卡（CPU/内存/数据盘/网络）", as
   const netCard = handle.find((element) => element.props["data-dshweb-metric"] === "network");
   assert.match(nodeText(netCard), /120\.6 KiB/u);
   assert.match(nodeText(netCard), /63\.9 KiB/u);
+  assert.match(nodeText(netCard), /tailnet/u, "网络卡的角标应该是实际路径，不是写死的 wisp");
   assert.equal(
     handle.findAll((element) => element.type === "svg").length,
     3,
@@ -629,6 +660,10 @@ test("设置：改 vCPU/服务器并保存，restartRequired 显示为重启提�
 
   findChoice(handle, "cpus", "4").props.onClick();
   await settle();
+  // 本次启动是 tailnet 路径；切到 wisp 才会出现服务器输入框。
+  assert.match(handle.text(), /仅 tailnet/u);
+  findChoice(handle, "networkPath", "wisp").props.onClick();
+  await settle();
   const textarea = handle.find((element) => element.type === "textarea");
   assert.ok(textarea !== null, "wisp 服务器要能编辑");
   textarea.props.onChange({ target: { value: "wss://a.example/\nwss://b.example/" } });
@@ -644,9 +679,14 @@ test("设置：改 vCPU/服务器并保存，restartRequired 显示为重启提�
   assert.equal(call.payload.cpus, 4);
   assert.equal(call.payload.memoryMiB, 2048);
   assert.equal(call.payload.dataDiskSizeMiB, 4096);
-  assert.equal(call.payload.network.mode, "wisp");
-  assert.deepEqual([...call.payload.network.servers], ["wss://a.example/", "wss://b.example/"]);
-  assert.equal("doh" in call.payload.network, false, "DoH 已删除，保存的 patch 里不应再出现");
+  assert.equal(call.payload.network.path, "wisp");
+  assert.deepEqual([...call.payload.network.wispServers], [
+    "wss://a.example/",
+    "wss://b.example/",
+  ]);
+  assert.equal(call.payload.network.fallbackMode, "node");
+  assert.equal(call.payload.network.tailnetExitNode, "xiaosu-pc", "出口节点随草稿一起保存");
+  assert.equal("mode" in call.payload.network, false, "v2 配置不再有 mode");
 
   assert.ok(handle.text().includes(tr("save.persisted", { suffix: "" })), "保存成功要提示");
   assert.match(handle.text(), /vCPU/u, "重启提示要列出键的中文名");
@@ -684,17 +724,13 @@ test("设置：客户端校验阻止保存（数据盘越界 / wisp 无服务器
   assert.match(handle.text(), /数据盘必须是 4–64 GiB 的整数/u);
   assert.equal(findAction(handle, "save").props.disabled, true);
 
-  // 再填回合法值，关掉 wisp 再打开（清空服务器）验证第二个校验。
+  // 再填回合法值，切到 wisp 路径并清空服务器，验证第二个校验。
   disk.props.onChange({ target: { value: "8" } });
   await settle();
-  const switchNode = handle.find((element) => element.props["data-dshweb-field"] === "network");
-  switchNode.props.onClick();
-  await settle();
-  // 当前配置是 wisp：第一次点击关闭（textarea 隐藏），再点一次打开后才可编辑。
-  handle.find((element) => element.props["data-dshweb-field"] === "network").props.onClick();
+  findChoice(handle, "networkPath", "wisp").props.onClick();
   await settle();
   const textarea = handle.find((element) => element.type === "textarea");
-  assert.ok(textarea !== null, "重新打开 wisp 后应出现服务器输入框");
+  assert.ok(textarea !== null, "切到 wisp 后应出现服务器输入框");
   textarea.props.onChange({ target: { value: "" } });
   await settle();
   assert.match(handle.text(), /启用 wisp 需要至少一个服务器地址/u);
@@ -746,6 +782,13 @@ test("设置：测试 wisp 连接（network.probe）显示每个服务器的结�
   handle.render();
   await settle();
   findTab(handle, "settings").props.onClick();
+  await settle();
+  // 探测按钮只在 wisp 路径下出现；先把路径切过去并填一个服务器。
+  findChoice(handle, "networkPath", "wisp").props.onClick();
+  await settle();
+  const textarea = handle.find((element) => element.type === "textarea");
+  assert.ok(textarea !== null);
+  textarea.props.onChange({ target: { value: "wss://wisp.example.com/" } });
   await settle();
   findAction(handle, "probe").props.onClick();
   await settle();
@@ -920,28 +963,30 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
       cpus: 2,
       memoryMiB: 2048,
       dataDiskGiB: 4,
-      networkMode: "wisp",
-      wispText: "wss://wisp.example.com/",
-      tailscaleEnabled: false,
+      networkPath: "tailnet",
+      wispText: "",
+      fallbackMode: "node",
+      tailscaleEnabled: true,
       tailscaleAuthKey: "",
       tailscaleHostname: "",
-      tailscaleExitNode: "",
+      tailscaleExitNode: "xiaosu-pc",
       tailscaleAcceptRoutes: false,
       tailscaleControlURL: "",
     },
   );
   const patch = internals.draftToPatch(draft);
   assert.equal(patch.dataDiskSizeMiB, 4096);
-  assert.deepEqual([...patch.network.servers], ["wss://wisp.example.com/"]);
+  assert.equal(patch.network.path, "tailnet");
+  assert.deepEqual([...patch.network.wispServers], []);
+  assert.equal(patch.network.fallbackMode, "node");
+  assert.equal(patch.network.tailnetExitNode, "xiaosu-pc");
 
   // 设置页保存的是整份草稿，Tailscale 字段必须一起进 patch；否则只改 Tailscale 时
   // 页面收不到任何 tailscale 变更（这正是"保存后又变回去"的另一半原因）。
   const tailscalePatch = internals.draftToPatch({
     ...draft,
-    tailscaleEnabled: true,
     tailscaleAuthKey: "tskey-auth-example",
     tailscaleHostname: "dshweb-node",
-    tailscaleExitNode: "exit-node",
     tailscaleAcceptRoutes: true,
     tailscaleControlURL: "https://headscale.example.com",
   });
@@ -951,11 +996,11 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
       enabled: true,
       authKey: "tskey-auth-example",
       hostname: "dshweb-node",
-      exitNode: "exit-node",
       acceptRoutes: true,
       controlURL: "https://headscale.example.com",
     },
   );
+  assert.equal("exitNode" in tailscalePatch.network.tailscale, false, "出口节点属于路径，不属于 tailscale");
 
   assert.deepEqual(
     [...internals.parseServers(" wss://a \nwss://b, wss://a\n")],
@@ -964,9 +1009,14 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
   assert.equal(internals.isDraftDirty(draft, STATUS.config), false);
   assert.equal(internals.isDraftDirty({ ...draft, cpus: 4 }, STATUS.config), true);
   assert.equal(
-    internals.isDraftDirty({ ...draft, tailscaleEnabled: true }, STATUS.config),
+    internals.isDraftDirty({ ...draft, tailscaleEnabled: false }, STATUS.config),
     true,
     "只改 Tailscale 也算有改动（否则保存按钮不会亮）",
+  );
+  assert.equal(
+    internals.isDraftDirty({ ...draft, networkPath: "wisp" }, STATUS.config),
+    true,
+    "换出网路径也算网络变化",
   );
 
   // wisp 地址按运行时的规则校验：`ws:/host`（少一条斜杠）会被 URL 解析器"修正"，
@@ -980,7 +1030,7 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
   assert.deepEqual(
     [
       ...internals
-        .validateDraft({ ...draft, networkMode: "wisp", wispText: "ws:/127.0.0.1:6001" })
+        .validateDraft({ ...draft, networkPath: "wisp", wispText: "ws:/127.0.0.1:6001" })
         .map((issue) => issue.field),
     ],
     ["servers"],
@@ -992,7 +1042,7 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
     cpus: 0,
     memoryMiB: 100,
     dataDiskGiB: 1,
-    networkMode: "wisp",
+    networkPath: "wisp",
     wispText: "",
   });
   assert.deepEqual([...bad.map((issue) => issue.field)], ["cpus", "memory", "disk", "servers"]);
@@ -1014,6 +1064,11 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
     ],
   );
   assert.equal(projection.runtime.find((row) => row.label === "guest pid").value, "4242");
+  assert.equal(
+    projection.runtime.find((row) => row.label === "网络").value,
+    "tailnet 路径 · 出口 xiaosu-pc",
+    "网络行读的是本次启动的路径与出口节点，不是草稿里的 wisp 服务器",
+  );
   assert.deepEqual(
     [...projection.boot.map((row) => row.label)],
     ["机器就绪", "DSH 就绪", "界面就绪"],
@@ -1150,7 +1205,19 @@ test("设置表单：共享包 page-config 的文案跟着 locale 服务切语�
     cpus: 2,
     memoryMiB: 2048,
     dataDiskSizeMiB: 4096,
-    network: { mode: "off", servers: [] },
+    network: {
+      path: "fallback",
+      wispServers: [],
+      fallbackMode: "node",
+      tailnetExitNode: "",
+      tailscale: {
+        enabled: false,
+        authKey: "",
+        hostname: "",
+        acceptRoutes: false,
+        controlURL: "",
+      },
+    },
   };
   const configState = {
     config,

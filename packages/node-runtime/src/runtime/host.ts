@@ -168,7 +168,15 @@ export interface RuntimeChild {
 
 /** 宿主外网配置（随 boot 帧下发；host 级，所有子进程一致）。 */
 export interface RuntimeNetworkConfig {
-  readonly servers: readonly string[];
+  /**
+   * 公网是否全部由 guest 内核承载（`path` 为 wisp / tailnet）。
+   * 此时所有地址都走 capd，不再需要页面侧的 wisp 传输。
+   */
+  readonly allGuest?: boolean;
+  /** 额外归 guest 的 IPv4 网段（tailnet `100.64.0.0/10`、acceptRoutes 子网）。 */
+  readonly guestCidrs?: readonly string[];
+  /** 是否允许 HTTP(S) 落到宿主（浏览器）fetch；`false` = 彻底没有公网。 */
+  readonly pageFetchFallback?: boolean;
 }
 
 export interface RuntimeHostOptions {

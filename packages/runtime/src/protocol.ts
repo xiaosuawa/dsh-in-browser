@@ -49,23 +49,31 @@ export type TailscaleEvent =
   /** 无 authKey 的交互登录：页面需要把 URL 给用户。 */
   | { readonly kind: "authurl"; readonly url: string };
 
+/** 公网出网路径；tailnet 是正交的一层，任何路径下都可以启用。 */
+export type NetworkPath = "wisp" | "tailnet" | "fallback";
+/** `fallback` 路径下的子模式：只有 node 走浏览器回退，或者彻底没有公网。 */
+export type NetworkFallbackMode = "node" | "none";
+
 /** guest 网络配置（页面配置 → VM Worker；`machine.ts` 的 `MachineOptions.network` 同型）。 */
 export interface NetworkConfig {
-  readonly mode: "off" | "wisp";
-  readonly servers?: readonly string[];
-  /** 没有 wisp 时的明文 HTTP 回退（host → baseURL，unkernel `fetchRoutes`）；只有 HTTP:80。 */
-  readonly routes?: Readonly<Record<string, string>>;
+  /** 公网出网路径。 */
+  readonly path: NetworkPath;
+  /** `path === "wisp"`：wisp 服务器列表（至少一个）。 */
+  readonly wispServers?: readonly string[];
+  /** `path === "fallback"`：`node` = 只有 DSH 走浏览器回退；`none` = 彻底没有公网。 */
+  readonly fallbackMode?: NetworkFallbackMode;
+  /** `path === "tailnet"`：出口节点（设备名或 100.x），必填。 */
+  readonly tailnetExitNode?: string;
   /**
    * 加入 tailnet（unkernel `NetSpec.tailscale`）。
    *
    * 节点本身跑在 VM Worker 这侧，经 DERP 中继，不需要 UDP；tailnet 之外的流量
-   * 仍走 `backend`（没有 wisp 服务器时那部分如实失败）。`authKey` 缺省时走交互
-   * 登录，URL 经 `tailscale-event` 的 `authurl` 送到页面。
+   * 仍走 `backend`（`path === "wisp"` 时是 wisp，否则如实失败）。`authKey` 缺省时走
+   * 交互登录，URL 经 `tailscale-event` 的 `authurl` 送到页面。
    */
   readonly tailscale?: {
     readonly authKey?: string;
     readonly hostname?: string;
-    readonly exitNode?: string;
     readonly acceptRoutes?: boolean;
     readonly controlURL?: string;
     readonly ephemeral?: boolean;
@@ -326,13 +334,6 @@ export type WorkerToMain =
       readonly path: "boot";
       /** guest 里 capability server 的监听端口，给 Worker/Broker 用。 */
       readonly capabilityPort: number;
-      /**
-       * capd TCP 桥数据面的 vsock 端口（ready 行里 `dataPort` 透传）。
-       *
-       * `undefined` = 启动器/capd 没给这个字段（此时 `net.Server.listen`/`net.connect` 会
-       * 诚实报"数据面没就绪"，而不是假装成功）。
-       */
-      readonly tcpDataPort?: number;
       /** 数据盘是否真的持久（false 表示降级为内存盘）。 */
       readonly dataDiskPersistent?: boolean;
       /**
@@ -462,66 +463,15 @@ export type CapabilityResponse =
     }
   | { readonly type: "cap-error"; readonly id: number; readonly message: string };
 
-// capd TCP 桥的数据面。
-//
-// 控制面复用上面的 capability 通道（`tcp-connect`/`tcp-listen`/`tcp-accept` 等 op）。
-// 数据面在 capd 的**第二个 vsock 端口**上：运行时拿到 token 后连上去、首帧写
-// `token\n`、收到 `OK\n` 之后同一连接就是原始字节流。只有 VM Worker 能连 vsock，
-// 所以运行时先把自己的一条 MessagePort（`MessageChannel` 的一端）交给 Broker，
-// Broker 只做一次**端口转交**给 VM Worker；之后字节在两个端点之间直接走，不经过
-// Broker、也不经过页面主线程。
+// capd TCP 的数据面只有 mux 一条：控制面复用上面的 capability 通道
+// （`tcp-listen`/`tcp-unlisten`/`tcp-stats` 等 op），数据面是 capd 的 mux vsock 端口
+// （`--mux-port`）。运行时把自己的一条 MessagePort（`MessageChannel` 的一端）交给 Broker，
+// Broker 只做一次**端口转交**给 VM Worker；之后 mux 帧在两个端点之间直接走，不经过
+// Broker、也不经过页面主线程。帧的编解码、流表、信用窗口全在
+// `node-runtime/src/net/mux.ts`（协议常量 `MUX_*`），本文件不再维护第二份数据面帧定义。
 //
 // 不让 Broker 转字节：能力通道是同步 SAB lane + 请求/响应语义，长连接的原始字节流
 // 会把两条 lane 的时序搅在一起（一个 SSE/大文件就会饿死 fs 调用）。
-
-/** Broker → VM：打开一条 capd TCP 数据面连接（token 来自 `tcp-connect`/`tcp-accept`）。 */
-export interface NetOpenRequest {
-  readonly type: "net-open";
-  /** 请求方自增 id（只用于日志/诊断；数据面帧不带 id）。 */
-  readonly id: number;
-  /** capd 给的明文 token（不是凭证；TTL 10 s）。 */
-  readonly token: string;
-  /** 运行时侧的数据面端点。VM 直接把 vsock 字节流与它双向管道。 */
-  readonly port: MessagePort;
-}
-
-/**
- * 一条 capd 数据面连接上的帧（运行时 ↔ VM Worker，走上面转交的 MessagePort）。
- *
- * 背压是**信用窗口**：两个方向都最多 `NET_DATA_WINDOW` 字节"已发未确认"，收到
- * `credit` 才继续发下一块。这样慢的一端（浏览器 Worker 的事件循环 / guest 的
- * socket 发送缓冲）会一路把压力传回 capd 的 splice 线程，不会在内存里无限攒。
- */
-export type NetDataFrame =
-  /** VM → 运行时：vsock 连上了（此后才是数据）。 */
-  | { readonly t: "open-ok" }
-  /** VM → 运行时：建连失败（没有 dataPort / vsock 不可用 / 5 s 超时）。 */
-  | { readonly t: "open-error"; readonly code?: string; readonly message: string }
-  /** 双向：一块原始字节（`ArrayBuffer` 一律 transfer）。 */
-  | {
-      readonly t: "data";
-      readonly data: ArrayBuffer;
-      /** 诊断：发送端逐帧递增的序号（丢帧时接收端能立刻发现，不静默错位）。 */
-      readonly seq?: number;
-      /** 诊断：本帧字节数（与 `data.byteLength` 对照，检测 transfer/截断）。 */
-      readonly len?: number;
-    }
-  /** 双向：消费了 `bytes` 字节，放行下一块（信用窗口）。 */
-  | { readonly t: "credit"; readonly bytes: number }
-  /** 运行时 → VM：写端 FIN（`socket.end()`）；反向仍可继续收。 */
-  | { readonly t: "end" }
-  /** 双向：连接结束（对端 EOF 之后仍可能先来 `end`；`close` 表示彻底释放）。 */
-  | { readonly t: "close" }
-  /** VM → 运行时：socket 出错/被复位，带真实 errno 名。 */
-  | { readonly t: "error"; readonly code?: string; readonly message: string };
-
-/**
- * 同一条 capd 数据面连接的信用窗口（字节）。
- *
- * 256 KiB 覆盖一条 vsock 往返在途的数据，又远小于"大文件不背压会攒出的量"；
- * 与 `capd` 的 splice 块（64 KiB）搭配时最多 4 块在途。
- */
-export const NET_DATA_WINDOW = 256 * 1024;
 
 // 预览路由：页面 relay ↔ VM Worker 的 guest 后端。
 //

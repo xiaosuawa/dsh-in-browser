@@ -290,8 +290,14 @@ const machineReady = new Promise<void>((resolve) => {
 type LlmConfig = DshLlmOptions;
 let llmConfig: LlmConfig | undefined;
 let resolveLlm: (() => void) | undefined;
-/** 页面下发的 host 级外网配置（wisp servers）；所有 runtime-host 共用。 */
-let networkConfig: { readonly servers: readonly string[] } | undefined;
+/** 页面下发的 host 级出网策略（所有 runtime-host 共用）。 */
+let networkConfig:
+  | {
+      readonly allGuest?: boolean;
+      readonly guestCidrs?: readonly string[];
+      readonly pageFetchFallback?: boolean;
+    }
+  | undefined;
 /** 与页面/运行时同一套 wisp 地址规则：`^wss?://` 且能解析出 host。 */
 const isWispServerUrl = (value: string): boolean => {
   if (!/^wss?:\/\//iu.test(value)) return false;
@@ -301,6 +307,7 @@ const isWispServerUrl = (value: string): boolean => {
     return false;
   }
 };
+void isWispServerUrl;
 const llmReady = new Promise<void>((resolve) => {
   resolveLlm = resolve;
 });
@@ -312,19 +319,24 @@ scope.addEventListener("message", (event) => {
     modelId?: string;
     modelName?: string;
     port?: MessagePort;
-    servers?: readonly string[];
+    network?: {
+      allGuest?: unknown;
+      guestCidrs?: unknown;
+      pageFetchFallback?: unknown;
+    };
   };
-  if (data?.type === "dshweb-network" && Array.isArray(data.servers)) {
-    const servers = data.servers.filter(
-      (server): server is string => typeof server === "string" && isWispServerUrl(server),
-    );
-    if (servers.length !== data.servers.length) {
-      console.warn(
-        `[host-worker] ignored ${String(data.servers.length - servers.length)} invalid wisp server URL(s); ` +
-          "expected absolute ws:// or wss:// URLs",
-      );
-    }
-    networkConfig = { servers };
+  if (data?.type === "dshweb-network") {
+    const raw = data.network;
+    networkConfig =
+      raw === undefined
+        ? undefined
+        : {
+            allGuest: raw.allGuest === true,
+            guestCidrs: Array.isArray(raw.guestCidrs)
+              ? raw.guestCidrs.filter((value): value is string => typeof value === "string")
+              : [],
+            pageFetchFallback: raw.pageFetchFallback !== false,
+          };
   }
   if (data?.type === "dshweb-machine-ready") resolveMachineReady?.();
   // 页面 teardown 通知（可选协议点位）：dedicated Worker 收不到 `pagehide`，所以页面

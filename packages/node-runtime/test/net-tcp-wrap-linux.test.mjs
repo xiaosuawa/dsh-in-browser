@@ -12,7 +12,7 @@ import { createNetworkRouter, installNetworkRouter } from "../src/net/router.ts"
 import { createCapdFsHost } from "../src/fs/capd.ts";
 import { createNodeRuntime } from "../src/index.ts";
 import { createHostTransport } from "./host-fs.mjs";
-import { createMockCapdBridge, onceEvent, waitUntil } from "./net-capd-mock.mjs";
+import { createMockCapdBridge, createNodeDuplex, onceEvent, waitUntil } from "./net-capd-mock.mjs";
 
 const vendor = join(import.meta.dirname, "..", "vendor");
 const index = JSON.parse(readFileSync(join(vendor, "index.json"), "utf8"));
@@ -30,8 +30,8 @@ test("linux 平台：server.listen(0) + guest 回显 + net.connect 默认 host=l
   const bridge = createMockCapdBridge();
   const transport = createCapdTransport({
     control: bridge.control,
-    openData: bridge.openData,
-    acceptWaitMs: 5,
+    openMux: bridge.openMux,
+    createDuplex: createNodeDuplex,
   });
   const router = createNetworkRouter({ guest: transport });
   const uninstall = installNetworkRouter(router);

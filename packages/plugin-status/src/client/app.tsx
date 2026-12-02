@@ -107,6 +107,8 @@ function OverviewPane(props: {
   const net = metrics?.net ?? null;
   const diskMode = status?.dataDisk?.mode ?? null;
   const networkApplied = status?.network?.applied === true;
+  // 出网路径以启动快照为准（`path`）；旧快照没有它时退回 `mode`，别把"配了 wisp"当成已生效。
+  const networkPath = status?.network?.path ?? (status?.network?.mode === "wisp" ? "wisp" : null);
   const sampled = guest === null ? null : guest.sampled === true;
   const sampleNote =
     sampled === false
@@ -197,7 +199,11 @@ function OverviewPane(props: {
     <MetricCard
       metric="network"
       title={t("overview.network.title")}
-      aside={networkApplied ? t("overview.network.applied") : t("overview.network.off")}
+      aside={
+        networkApplied
+          ? t(`overview.network.path.${networkPath ?? "wisp"}`)
+          : t("overview.network.off")
+      }
       value={net === null ? "—" : t("overview.network.rx", { value: formatBytes(net.rx) })}
       unit={net === null ? undefined : t("overview.network.tx", { value: formatBytes(net.tx) })}
       foot={

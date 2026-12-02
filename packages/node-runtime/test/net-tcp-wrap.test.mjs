@@ -14,7 +14,7 @@ import { transportError } from "../src/net/transport.ts";
 import { createCapdFsHost } from "../src/fs/capd.ts";
 import { createNodeRuntime } from "../src/index.ts";
 import { createHostTransport } from "./host-fs.mjs";
-import { createMockCapdBridge, onceEvent, waitUntil } from "./net-capd-mock.mjs";
+import { createMockCapdBridge, createNodeDuplex, onceEvent, waitUntil } from "./net-capd-mock.mjs";
 
 const vendor = join(import.meta.dirname, "..", "vendor");
 const index = JSON.parse(readFileSync(join(vendor, "index.json"), "utf8"));
@@ -34,9 +34,8 @@ const withNetwork = (t, options = {}) => {
   const bridge = createMockCapdBridge(options);
   const transport = createCapdTransport({
     control: bridge.control,
-    openData: bridge.openData,
-    acceptWaitMs: options.acceptWaitMs ?? 5,
-    handshakeTimeoutMs: 500,
+    openMux: bridge.openMux,
+    createDuplex: createNodeDuplex,
   });
   const router = createNetworkRouter({ guest: transport, external: options.external });
   const uninstall = installNetworkRouter(router);

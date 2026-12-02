@@ -85,23 +85,29 @@ export function SettingsPane(props: SettingsProps): ReactNode {
   const actualMemory = status?.vm?.memoryMiB ?? null;
   const actualDisk = status?.dataDisk?.sizeMiB ?? null;
   const actualNetwork = status?.network ?? null;
-  const routeCount = Object.keys(actualNetwork?.routes ?? {}).length;
+  const appliedPath = actualNetwork?.path;
   const serverCount = actualNetwork?.servers?.length ?? 0;
   let networkHint: string;
   if (actualNetwork === null) {
     networkHint = t("hint.networkUnknown");
   } else if (actualNetwork.applied === true) {
-    const base = t("hint.networkApplied", { servers: serverCount });
-    networkHint =
-      serverCount === 0 && routeCount > 0
-        ? t("hint.networkRoutesOnly", { routes: routeCount })
-        : routeCount > 0
-          ? t("hint.networkAppliedRoutes", { base, routes: routeCount })
-          : base;
-  } else if (actualNetwork.mode === "wisp") {
-    networkHint = t("hint.networkNotApplied");
+    if (appliedPath === "tailnet") {
+      networkHint = t("hint.networkAppliedTailnet", {
+        exit:
+          actualNetwork.exitNode === null || actualNetwork.exitNode === undefined
+            ? t("value.exitNodeNone")
+            : actualNetwork.exitNode,
+      });
+    } else if (appliedPath === "fallback") {
+      networkHint = t("hint.networkAppliedFallback", {
+        mode:
+          actualNetwork.fallbackMode === "none" ? t("value.fallbackNone") : t("value.fallbackNode"),
+      });
+    } else {
+      networkHint = t("hint.networkAppliedWisp", { servers: serverCount });
+    }
   } else {
-    networkHint = t("hint.networkOff");
+    networkHint = t("hint.networkNotApplied");
   }
   if (actualNetwork?.source === "url") {
     networkHint += t("hint.networkUrlOverride");
@@ -281,32 +287,33 @@ export function SettingsPane(props: SettingsProps): ReactNode {
       <Card
         dataGroup="网络"
         title={t("card.network")}
-        aside={actualNetwork?.applied === true ? t("aside.wispApplied") : undefined}
+        aside={actualNetwork?.applied === true ? t("aside.networkApplied") : undefined}
       >
         <div className="dshweb-status__settingsGroup">
-          <div className="dshweb-status__settingRow">
-            <div className="dshweb-status__settingRowLabel">
-              <b>{t("label.wispNetwork")}</b>
-              <span>{draft.networkMode === "wisp" ? t("value.enabled") : t("value.disabled")}</span>
-            </div>
-            <div className="dshweb-kit__field">
-              <div className="dshweb-kit__actions">
-                <Switch
-                  checked={draft.networkMode === "wisp"}
-                  label={t("label.enableWisp")}
-                  dataField="network"
-                  onChange={(checked) => {
-                    update({ networkMode: checked ? "wisp" : "off" });
-                  }}
-                />
-                <span className="dshweb-kit__hint">
-                  {draft.networkMode === "wisp" ? t("hint.wispOn") : t("hint.wispOff")}
-                </span>
-              </div>
-            </div>
+          <div className="dshweb-kit__field" data-dshweb-field="networkPath">
+            <span className="dshweb-kit__label">{t("label.networkPath")}</span>
+            <ChoiceGroup
+              label={t("label.networkPath")}
+              field="networkPath"
+              value={draft.networkPath}
+              options={[
+                { value: "wisp", label: t("path.wisp") },
+                { value: "tailnet", label: t("path.tailnet") },
+                { value: "fallback", label: t("path.fallback") },
+              ]}
+              onChange={(path) => {
+                update({ networkPath: path });
+              }}
+            />
+            <p className="dshweb-kit__hint">{t(`hint.path.${draft.networkPath}`)}</p>
+            {issueOf("path") === undefined ? null : (
+              <p className="dshweb-kit__error" role="alert">
+                {issueOf("path")}
+              </p>
+            )}
           </div>
 
-          {draft.networkMode === "wisp" ? (
+          {draft.networkPath === "wisp" ? (
             <div className="dshweb-kit__field" data-dshweb-field="servers">
               <span className="dshweb-kit__label">{t("label.wispServers")}</span>
               <textarea
@@ -328,8 +335,50 @@ export function SettingsPane(props: SettingsProps): ReactNode {
             </div>
           ) : null}
 
+          {draft.networkPath === "tailnet" ? (
+            <div className="dshweb-kit__field" data-dshweb-field="tailnetExitNode">
+              <span className="dshweb-kit__label">{t("label.exitNode")}</span>
+              <input
+                className="dshweb-kit__input"
+                type="text"
+                name="dshweb-tailnet-exit-node"
+                value={draft.tailscaleExitNode}
+                placeholder={t("placeholder.exitNode")}
+                spellCheck={false}
+                onChange={(event) => {
+                  update({ tailscaleExitNode: event.target.value });
+                }}
+              />
+              <p className="dshweb-kit__hint">{t("hint.exitNode")}</p>
+              {issueOf("tailnetExitNode") === undefined ? null : (
+                <p className="dshweb-kit__error" role="alert">
+                  {issueOf("tailnetExitNode")}
+                </p>
+              )}
+            </div>
+          ) : null}
+
+          {draft.networkPath === "fallback" ? (
+            <div className="dshweb-kit__field" data-dshweb-field="fallbackMode">
+              <span className="dshweb-kit__label">{t("label.fallbackMode")}</span>
+              <ChoiceGroup
+                label={t("label.fallbackMode")}
+                field="fallbackMode"
+                value={draft.fallbackMode}
+                options={[
+                  { value: "node", label: t("fallback.node") },
+                  { value: "none", label: t("fallback.none") },
+                ]}
+                onChange={(mode) => {
+                  update({ fallbackMode: mode });
+                }}
+              />
+              <p className="dshweb-kit__hint">{t(`hint.fallback.${draft.fallbackMode}`)}</p>
+            </div>
+          ) : null}
+
           <p className="dshweb-kit__hint">{networkHint}</p>
-          {draft.networkMode === "wisp" ? (
+          {draft.networkPath === "wisp" ? (
             <div className="dshweb-kit__actions">
               <Button
                 variant="secondary"
@@ -424,22 +473,6 @@ export function SettingsPane(props: SettingsProps): ReactNode {
                     {issueOf("tailscaleHostname")}
                   </p>
                 )}
-              </div>
-
-              <div className="dshweb-kit__field" data-dshweb-field="tailscaleExitNode">
-                <span className="dshweb-kit__label">{t("label.exitNode")}</span>
-                <input
-                  className="dshweb-kit__input"
-                  type="text"
-                  name="dshweb-tailscale-exit-node"
-                  value={draft.tailscaleExitNode}
-                  placeholder={t("placeholder.exitNode")}
-                  spellCheck={false}
-                  onChange={(event) => {
-                    update({ tailscaleExitNode: event.target.value });
-                  }}
-                />
-                <p className="dshweb-kit__hint">{t("hint.exitNode")}</p>
               </div>
 
               <div className="dshweb-kit__field">

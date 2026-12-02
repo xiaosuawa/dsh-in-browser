@@ -214,11 +214,6 @@ export class WorkerMachine {
 
   /** guest 里 capability server 的端口；启动完成前是 `undefined`。 */
   capabilityPort: number | undefined;
-  /**
-   * capd TCP 桥数据面的 vsock 端口（诊断用）。
-   * `undefined` = 当前 capd/boot.sh 没给 dataPort，net 数据面会诚实报不可用。
-   */
-  tcpDataPort: number | undefined;
   /** 当前数据盘是否持久化；只用于诊断和 UI 提示。 */
   dataDiskPersistent: boolean | undefined;
   /** 数据盘实际后端（`opfs` / `idb`）；ready 之前为 undefined。 */
@@ -519,7 +514,6 @@ export class WorkerMachine {
     this.state = "cold";
     this.started = null;
     this.capabilityPort = undefined;
-    this.tcpDataPort = undefined;
   }
 
   /** 机器倒下时，等着指标采样的调用方不能永远挂着。 */
@@ -612,7 +606,6 @@ export class WorkerMachine {
         this.state = "running";
         this.kernelRunning = true;
         this.capabilityPort = message.capabilityPort;
-        this.tcpDataPort = message.tcpDataPort;
         this.dataDiskPersistent = message.dataDiskPersistent;
         this.dataDiskBackend = message.dataDiskBackend;
         this.dataDiskIdentity = message.dataDiskIdentity;

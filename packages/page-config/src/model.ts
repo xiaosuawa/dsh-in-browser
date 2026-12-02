@@ -60,10 +60,15 @@ export interface MachineStatus {
   };
   readonly network?: {
     readonly mode?: string;
+    /** 本次启动实际使用的出网路径（`wisp` / `tailnet` / `fallback`）。 */
+    readonly path?: NetworkPath;
     readonly servers?: readonly string[];
     /** 本次启动的明文 HTTP 路由回退（host → baseURL）；只有 HTTP:80 生效。 */
     readonly routes?: Readonly<Record<string, string>>;
     readonly applied?: boolean;
+    readonly fallbackMode?: NetworkFallbackMode;
+    /** tailnet 路径下本次启动选中的出口节点；没选时为 null。 */
+    readonly exitNode?: string | null;
     readonly source?: string;
     /** tailnet：`enabled` 是配置，`status` 是 VM 里那个节点的真实快照（私钥不在其中）。 */
     readonly tailscale?: {
@@ -119,11 +124,19 @@ export interface VmMetrics {
   readonly dshPid?: number | null;
 }
 
+/** 公网出网路径；tailnet 是正交的一层，任何路径下都可以启用。 */
+export type NetworkPath = "wisp" | "tailnet" | "fallback";
+/** `fallback` 路径下的子模式。 */
+export type NetworkFallbackMode = "node" | "none";
+
 export interface PageNetwork {
-  readonly mode: "off" | "wisp";
-  readonly servers: readonly string[];
-  /** 没有 wisp 时的明文 HTTP 回退（`host → baseURL`，仅 HTTP:80）；插件不编辑，只原样保留。 */
-  readonly routes?: Readonly<Record<string, string>>;
+  readonly path: NetworkPath;
+  /** `path === "wisp"`：wisp 服务器（至少一个）。 */
+  readonly wispServers: readonly string[];
+  /** `path === "fallback"`：`node` = 只有 DSH 走浏览器回退；`none` = 没有公网。 */
+  readonly fallbackMode: NetworkFallbackMode;
+  /** `path === "tailnet"`：出口节点（设备名或 100.x）。 */
+  readonly tailnetExitNode: string;
   /** tailnet 配置（全是启动参数）；缺省 = 不加入。 */
   readonly tailscale?: PageTailscale;
 }
@@ -133,7 +146,6 @@ export interface PageTailscale {
   readonly enabled?: boolean;
   readonly authKey?: string;
   readonly hostname?: string;
-  readonly exitNode?: string;
   readonly acceptRoutes?: boolean;
   readonly controlURL?: string;
 }
@@ -162,8 +174,9 @@ export interface Draft {
   readonly cpus: number;
   readonly memoryMiB: number;
   readonly dataDiskGiB: number;
-  readonly networkMode: "off" | "wisp";
+  readonly networkPath: NetworkPath;
   readonly wispText: string;
+  readonly fallbackMode: NetworkFallbackMode;
   readonly tailscaleEnabled: boolean;
   readonly tailscaleAuthKey: string;
   readonly tailscaleHostname: string;
@@ -264,6 +277,33 @@ const toneOf = (
 ): RowData["tone"] =>
   bad.includes(value ?? "") ? "bad" : ok.includes(value ?? "") ? "ok" : undefined;
 
+/**
+ * 网络的"本次启动"描述。
+ *
+ * 以 `path` 为准（旧快照没有 `path` 时退回 `mode`）：wisp 才带服务器数量，tailnet 带出口
+ * 节点，fallback 带子模式。**不能**拿"配置里有几个 wisp 服务器"当已生效的依据——tailnet
+ * 路径下那份列表只是草稿。
+ */
+function describeNetworkPath(net: NonNullable<MachineStatus["network"]>): string {
+  const path = net.path;
+  if (net.applied !== true) {
+    return path === undefined && net.mode !== "wisp" ? t("value.offNetwork") : t("value.networkIdle");
+  }
+  if (path === "tailnet") {
+    return t("value.networkTailnet", {
+      exit: net.exitNode === null || net.exitNode === undefined || net.exitNode === ""
+        ? t("value.exitNodeNone")
+        : net.exitNode,
+    });
+  }
+  if (path === "fallback") {
+    return t("value.networkFallback", {
+      mode: net.fallbackMode === "none" ? t("value.fallbackNone") : t("value.fallbackNode"),
+    });
+  }
+  return t("value.networkWisp", { count: net.servers?.length ?? 0 });
+}
+
 export function describeStatus(status: MachineStatus | null): {
   readonly runtime: RowData[];
   readonly boot: RowData[];
@@ -323,13 +363,8 @@ export function describeStatus(status: MachineStatus | null): {
     },
     {
       label: t("row.network"),
-      value:
-        net.applied === true
-          ? t("value.wispApplied", { count: net.servers?.length ?? 0 })
-          : net.mode === "wisp"
-            ? t("value.wispInactive")
-            : t("value.offNetwork"),
-      tone: net.applied === true ? "ok" : net.mode === "wisp" ? "warn" : undefined,
+      value: describeNetworkPath(net),
+      tone: net.applied === true ? "ok" : net.path === undefined ? undefined : "warn",
     },
     {
       label: t("row.tailnet"),
@@ -360,19 +395,20 @@ export function describeStatus(status: MachineStatus | null): {
 }
 
 export function draftFromConfig(config: PageConfig): Draft {
-  const network = config.network ?? { mode: "off", servers: [] };
-  const tailscale = network.tailscale ?? {};
+  const network = config.network;
+  const tailscale = network?.tailscale ?? {};
   return {
     cpus: typeof config.cpus === "number" ? config.cpus : 2,
     memoryMiB: typeof config.memoryMiB === "number" ? config.memoryMiB : 2048,
     dataDiskGiB:
       typeof config.dataDiskSizeMiB === "number" ? Math.round(config.dataDiskSizeMiB / 1024) : 4,
-    networkMode: network.mode === "wisp" ? "wisp" : "off",
-    wispText: Array.isArray(network.servers) ? network.servers.join("\n") : "",
+    networkPath: network?.path ?? "fallback",
+    wispText: Array.isArray(network?.wispServers) ? network.wispServers.join("\n") : "",
+    fallbackMode: network?.fallbackMode ?? "node",
     tailscaleEnabled: tailscale.enabled === true,
     tailscaleAuthKey: typeof tailscale.authKey === "string" ? tailscale.authKey : "",
     tailscaleHostname: typeof tailscale.hostname === "string" ? tailscale.hostname : "",
-    tailscaleExitNode: typeof tailscale.exitNode === "string" ? tailscale.exitNode : "",
+    tailscaleExitNode: typeof network?.tailnetExitNode === "string" ? network.tailnetExitNode : "",
     tailscaleAcceptRoutes: tailscale.acceptRoutes === true,
     tailscaleControlURL: typeof tailscale.controlURL === "string" ? tailscale.controlURL : "",
   };
@@ -413,13 +449,14 @@ export function draftToPatch(draft: Draft): {
   memoryMiB: number;
   dataDiskSizeMiB: number;
   network: {
-    mode: "off" | "wisp";
-    servers: string[];
+    path: NetworkPath;
+    wispServers: string[];
+    fallbackMode: NetworkFallbackMode;
+    tailnetExitNode: string;
     tailscale: {
       enabled: boolean;
       authKey: string;
       hostname: string;
-      exitNode: string;
       acceptRoutes: boolean;
       controlURL: string;
     };
@@ -430,13 +467,14 @@ export function draftToPatch(draft: Draft): {
     memoryMiB: Number(draft.memoryMiB),
     dataDiskSizeMiB: Math.round(Number(draft.dataDiskGiB) * 1024),
     network: {
-      mode: draft.networkMode === "wisp" ? "wisp" : "off",
-      servers: parseServers(draft.wispText),
+      path: draft.networkPath,
+      wispServers: parseServers(draft.wispText),
+      fallbackMode: draft.fallbackMode,
+      tailnetExitNode: draft.tailscaleExitNode.trim(),
       tailscale: {
         enabled: draft.tailscaleEnabled,
         authKey: draft.tailscaleAuthKey.trim(),
         hostname: draft.tailscaleHostname.trim(),
-        exitNode: draft.tailscaleExitNode.trim(),
         acceptRoutes: draft.tailscaleAcceptRoutes,
         controlURL: draft.tailscaleControlURL.trim(),
       },
@@ -471,8 +509,16 @@ export function validateDraft(draft: Draft): DraftIssue[] {
       break;
     }
   }
-  if (draft.networkMode === "wisp" && servers.length === 0) {
+  if (draft.networkPath === "wisp" && servers.length === 0) {
     issues.push({ field: "servers", message: t("validate.serversRequired") });
+  }
+  if (draft.networkPath === "tailnet") {
+    if (!draft.tailscaleEnabled) {
+      issues.push({ field: "path", message: t("validate.tailnetNeedsTailscale") });
+    }
+    if (draft.tailscaleExitNode.trim() === "") {
+      issues.push({ field: "tailnetExitNode", message: t("validate.exitNodeRequired") });
+    }
   }
   if (draft.tailscaleEnabled) {
     const authKey = draft.tailscaleAuthKey.trim();
@@ -499,18 +545,19 @@ export function validateDraft(draft: Draft): DraftIssue[] {
 export function isDraftDirty(draft: Draft | null, config: PageConfig | null): boolean {
   if (draft === null || config === null) return false;
   const patch = draftToPatch(draft);
-  const savedServers = config.network?.servers ?? [];
-  const savedTailscale = config.network?.tailscale ?? {};
+  const savedNetwork = config.network;
+  const savedTailscale = savedNetwork?.tailscale ?? {};
   return (
     patch.cpus !== config.cpus ||
     patch.memoryMiB !== config.memoryMiB ||
     patch.dataDiskSizeMiB !== config.dataDiskSizeMiB ||
-    patch.network.mode !== config.network?.mode ||
-    patch.network.servers.join("\n") !== savedServers.join("\n") ||
+    patch.network.path !== savedNetwork?.path ||
+    patch.network.wispServers.join("\n") !== (savedNetwork?.wispServers ?? []).join("\n") ||
+    patch.network.fallbackMode !== savedNetwork?.fallbackMode ||
+    patch.network.tailnetExitNode !== (savedNetwork?.tailnetExitNode ?? "") ||
     patch.network.tailscale.enabled !== (savedTailscale.enabled === true) ||
     patch.network.tailscale.authKey !== (savedTailscale.authKey ?? "") ||
     patch.network.tailscale.hostname !== (savedTailscale.hostname ?? "") ||
-    patch.network.tailscale.exitNode !== (savedTailscale.exitNode ?? "") ||
     patch.network.tailscale.acceptRoutes !== (savedTailscale.acceptRoutes === true) ||
     patch.network.tailscale.controlURL !== (savedTailscale.controlURL ?? "")
   );

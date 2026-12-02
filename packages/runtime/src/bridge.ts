@@ -15,8 +15,9 @@ export interface GuestSocket {
   close(): void;
   /**
    * 连接结束时 settle（任一方关闭/复位，**包括对端的半关闭**）；池用它把"空闲期被对端
-   * 关掉"的连接移除。capd 的 splice 把 guest FIN 翻成 vsock 半关闭，只等整条 vsock
-   * 结束是等不到的，所以 `capd-connect` 把读端 EOF 也并进了这个 promise。
+   * 关掉"的连接移除。capd 的 mux 把 guest FIN 翻成一条 FIN 帧，只等整条 vsock 结束是等
+   * 不到的，所以预览连接器（`vm-worker.ts` 的 `createPreviewStream`）把读端 EOF 也并进了
+   * 这个 promise。
    */
   readonly closed?: Promise<unknown>;
   /**
@@ -310,7 +311,7 @@ async function readWithin(
  * 连接由 `connect` 借出：响应在完整帧边界读完后归还池子（池化连接）或关闭（一次性）。
  * `Response.body` 被取消/出错时销毁连接，不归还。
  *
- * "空闲 keep-alive 已死"由传输层解决，不在这一层重试：`capd-connect` 把对端半关闭（读端
+ * "空闲 keep-alive 已死"由传输层解决，不在这一层重试：预览连接器把对端半关闭（读端
  * EOF）并进 `GuestSocket.closed`，池子在 guest 关连接的那一刻就把它移出空闲表；池子借出前
  * 还会按墙钟复核空闲时长（页面冻结时定时器不可信）。这一层只负责如实报错。
  */
@@ -894,8 +895,8 @@ export class GuestConnectionPool {
           // 让调用方白跑一趟，所以跳过它继续找。
           if (entry.dead) continue;
           this.detachIdle(entry);
-          // **墙钟复核**：页面隐藏/冻结时定时器会被节流或完全停摆，`capd-connect` 的 EOF
-          // 通知同样跑不了；恢复后排队的事件和请求谁先处理并不保证。这条"看起来空闲 3 s、
+          // **墙钟复核**：页面隐藏/冻结时定时器会被节流或完全停摆，mux 的 EOF 通知
+          // 同样跑不了；恢复后排队的事件和请求谁先处理并不保证。这条"看起来空闲 3 s、
           // 实际已死了几分钟"的连接一旦被借出去，请求写进死连接就是"响应头之前关了（0 B）"
           // 的 502。定时器只是提示，借出前按墙钟再判一次。
           const idleFor = Date.now() - entry.since;

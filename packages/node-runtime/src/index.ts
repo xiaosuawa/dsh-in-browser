@@ -389,6 +389,13 @@ export interface NodeRuntimeOptions {
   readonly fs?: FsHost;
   /** 把 `process`/`Buffer` 装到全局（浏览器 Worker 里必需；Node 宿主里要关掉，否则会覆盖真 process）。 */
   readonly installGlobals?: boolean;
+  /**
+   * 没有 wisp 时是否允许 `http(s).request` 落到宿主（浏览器）fetch。
+   *
+   * 只有"浏览器回退"路径才打开；`false` 时外网请求如实失败（给 AI 一个受限网络环境）。
+   * 缺省 `true`，保持既有行为。
+   */
+  readonly pageFetchFallback?: boolean;
   /** 把 `node:child_process` 映射到 guest 里的执行（不传时保持 Node 内置实现会直接失败）。 */
   readonly childProcess?: { readonly host: ChildProcessHost };
   /**
@@ -810,6 +817,7 @@ export function createNodeRuntime(options: NodeRuntimeOptions): NodeRuntime {
           require: (id: string) => loader.load(id),
           fetch: hostFetch,
           activity,
+          enabled: options.pageFetchFallback !== false,
         });
       } catch {
         // 回退装不上只影响"无 wisp 的 http 客户端"，不影响正常路径。
@@ -865,8 +873,6 @@ export {
   type CapdControlPlane,
   type CapdControlRequest,
   type CapdControlResponse,
-  type CapdDataChannel,
-  type CapdDataOpen,
   type CapdListener,
   type CapdTcpStats,
   type CapdTransport,
@@ -874,14 +880,13 @@ export {
   type CapdTransportStats,
 } from "./net/capd-transport.ts";
 export { createCapdCapabilityControl, type CapdCapabilityClient } from "./net/capd-control.ts";
-export {
-  createMessageDataOpen,
-  type MessageDataFrame,
-  type MessageDataOpenOptions,
-  type MessageDuplex,
-  type MessageDuplexHandlers,
-  type MessagePortLike,
-} from "./net/capd-message-channel.ts";
+// mux 数据面的公共类型：宿主用它把 `node:stream` 的 Duplex 递给 transport（`createDuplex`）。
+export type {
+  MessageDuplex,
+  MessageDuplexHandlers,
+  MessagePortLike,
+  MuxStream,
+} from "./net/mux.ts";
 export {
   createNetworkRouter,
   getActiveNetworkRouter,

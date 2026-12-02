@@ -1,9 +1,10 @@
 /**
- * 无 wisp 时的 `node:http`/`node:https` 回退：把 `request()`/`get()` 接到宿主（浏览器）fetch。
+ * 没有节点出网通道时的 `node:http`/`node:https` 回退：把 `request()`/`get()` 接到宿主（浏览器）fetch。
  *
- * 正常路径（配置了 wisp）完全不动：`net`/`tls` → `NetworkRouter` → wisp 是真 TCP，语义完整。
- * 只有"没有 external transport、目标又不是 guest loopback"时才走这里，因为那时真连接必然报
- * `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。
+ * 正常路径完全不动：`net`/`tls` → `NetworkRouter` → capd 桥 → guest 内核是真 TCP，语义完整。
+ * `allGuest`（wisp / tailnet 路径）下所有地址都由 guest 承载，所以这里一次都不会命中；
+ * 只有"路由承载不了这个地址（没有对应传输）、目标又不是 guest loopback"时才走这里，因为那时
+ * 真连接必然报 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。
  *
  * 限制（如实写在错误里，不静默成功）：
  *   - 只有 HTTP/1.1 语义子集：没有 upgrade/WebSocket、没有 HTTP/2、`Agent`/keep-alive 不生效；
@@ -28,6 +29,11 @@ export interface HttpFetchFallbackOptions {
    * "Exit handler never called!"。请求从 dispatch 到响应体读空/出错/取消为止都要占住。
    */
   readonly activity?: import("../activity.ts").ActivityTracker;
+  /**
+   * 是否安装回退。`false` = 明确不要浏览器回退（"彻底无网络"模式）：
+   * 外网连接如实失败，而不是偷偷落到宿主 fetch。
+   */
+  readonly enabled?: boolean;
   readonly log?: (message: string) => void;
 }
 
@@ -82,9 +88,18 @@ interface NormalizedRequest {
   readonly callback: ((response: unknown) => void) | undefined;
 }
 
+import { isPageFetchFallbackEnabled, setPageFetchFallback } from "./fallback-policy.ts";
+export { setPageFetchFallback };
+
 /** 安装回退；返回是否安装（模块结构不符合预期时返回 false，保持原样）。 */
 export function installHttpFetchFallback(options: HttpFetchFallbackOptions): boolean {
   const log = options.log ?? (() => {});
+  if (options.enabled === false) {
+    log(
+      "[http] page-fetch fallback disabled by configuration: external HTTP(S) will fail honestly",
+    );
+    return false;
+  }
   let http: ModuleShape;
   let https: ModuleShape;
   let EventEmitter: EventEmitterCtor;
@@ -115,6 +130,11 @@ export function installHttpFetchFallback(options: HttpFetchFallbackOptions): boo
       if (normalized === null || shouldUseNative(normalized)) {
         return originalRequest.apply(this, args);
       }
+      if (!isPageFetchFallbackEnabled()) {
+        // "彻底无网络"：外网请求走原生实现 → router 如实报
+        // ERR_FEATURE_UNAVAILABLE_ON_PLATFORM，不偷偷落到宿主 fetch。
+        return originalRequest.apply(this, args);
+      }
       return createFetchRequest(normalized, {
         fetch: options.fetch,
         EventEmitter,
@@ -137,12 +157,17 @@ export function installHttpFetchFallback(options: HttpFetchFallbackOptions): boo
   return true;
 }
 
-/** 目标路由到 external 且没有 wisp 时用回退；guest loopback 仍走真路径。 */
+/** 路由承载不了这个地址（没有对应传输）且不是 guest loopback 时用回退；其余走真路径。 */
 function shouldUseNative(normalized: NormalizedRequest): boolean {
   if (isLoopback(normalized.url.hostname)) return true;
   const router = getActiveNetworkRouter();
   if (router === null) return false;
-  return router.external !== undefined;
+  // 和 `fetch` 同一个判据：看分类后的那条通道在不在，而不是看"有没有 external 传输"。
+  // `allGuest` 下分类恒为 guest，原生实现就是 capd 桥 → guest 内核（wisp / tailnet 出口）。
+  const host = normalized.url.hostname;
+  return router.classify(host) === "guest"
+    ? router.guest !== undefined
+    : router.external !== undefined;
 }
 
 function isLoopback(host: string): boolean {

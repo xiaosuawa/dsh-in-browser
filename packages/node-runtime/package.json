@@ -27,8 +27,9 @@
   },
   "exports": {
     ".": "./src/index.ts",
-    "./net/capd-tcp": "./src/net/capd-tcp.ts",
+    "./net/mux": "./src/net/mux.ts",
     "./package.json": "./package.json"
   },
   "license": "GPL-3.0-or-later"
 }
+

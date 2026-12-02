@@ -16,8 +16,8 @@ export const textEncoder = new TextEncoder();
 /**
  * 一次 capability 往返的结果（`@dshweb/runtime` 的 `CapabilityReply` 的结构镜像）。
  *
- * 这里不 import runtime 的类型：node-runtime 不依赖 runtime，两边靠结构兼容（与
- * `NetDataFrame` 同一条约定）。错误不走返回值 —— capability 客户端把 capd 的
+ * 这里不 import runtime 的类型：node-runtime 不依赖 runtime，两边靠结构兼容（与 `net/mux.ts`
+ * 的 `MuxStream` 同一条约定）。错误不走返回值 —— capability 客户端把 capd 的
  * `{code,message,path?,syscall?}` 直接 throw 成带 `code` 的 Error。
  */
 export interface CapabilityReply {

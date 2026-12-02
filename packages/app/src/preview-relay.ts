@@ -913,9 +913,9 @@ interface PreviewWsSession {
 /**
  * guest 后端的 WebSocket：原始 TCP 字节流 + 本文件里的 RFC 6455 客户端。
  *
- * 后端给的是到 guest 回环的真实 TCP（capd 的 TCP 数据面，见 `runtime/src/capd-connect.ts`），
- * 没有 HTTP 层；浏览器原生 WebSocket 只能连我们 origin。握手/掩码/PING-PONG/close 是必要语义，
- * 帧编解码复用 `node-runtime` 的 `ws-codec`，避免两份魔数。
+ * 后端给的是到 guest 回环的真实 TCP（capd 的 mux 平面，见 `runtime/src/vm-worker.ts` 的
+ * `connectPreview`），没有 HTTP 层；浏览器原生 WebSocket 只能连我们 origin。握手/掩码/
+ * PING-PONG/close 是必要语义，帧编解码复用 `node-runtime` 的 `ws-codec`，避免两份魔数。
  */
 class GuestPreviewWebSocket implements PreviewWsSession {
   private readonly message: { id: string; port: number; path: string; protocols: string[] };

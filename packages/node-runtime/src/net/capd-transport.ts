@@ -1,13 +1,20 @@
 /**
- * `NetTransport` 的 guest 桥：控制面是 capd capability 帧（`tcp-*` op + 标量 params），数据面是
- * 第二个 vsock 端口（首帧 `token\n` → `OK\n` 后即裸字节流）。`requestSync` 必须有：libuv 的
- * bind/listen 是同步语义，拿不到真实端口或 EADDRINUSE 不能假装成功。握手后 `OK\n` 之后的多余
- * 字节必须 `unshift()` 回去（可能是第一个请求头）；返回的流是暂停态，写端 `end()` 表达 FIN。
+ * `NetTransport` 的 guest 桥：控制面是 capd capability 帧（`tcp-*` op + 标量 params），数据面
+ * 是 capd 的 **mux 平面**（一条 vsock 承载所有流，见 `mux.ts`）。
+ *
+ * `requestSync` 仍然必须有：libuv 的 bind/listen 是同步语义，拿不到真实端口或 EADDRINUSE
+ * 不能假装成功；mux 的 `listen` 只是**收养**控制面已经 bind 好的 listener，然后负责把
+ * accept 到的连接交回来。
  */
 
 import { TransportError, isTransportError, transportError } from "./transport.ts";
-import { concatBytes as mergeBytes } from "../bytes.ts";
-import { CAPD_HANDSHAKE_MAX_BYTES, encodeCapdTokenLine, readCapdHandshake } from "./capd-tcp.ts";
+import { MuxConnection, waitForMuxReady } from "./mux.ts";
+import type {
+  MessageDuplex,
+  MessageDuplexHandlers,
+  MessagePortLike,
+  MuxListener,
+} from "./mux.ts";
 import type { NetConnectOptions, NetErrorCode, NetStream, NetTransport } from "./transport.ts";
 
 // 控制面
@@ -15,7 +22,7 @@ import type { NetConnectOptions, NetErrorCode, NetStream, NetTransport } from ".
 /** capd 控制面的一个请求（op + query/JSON body；host 适配层负责变成 capability 帧）。 */
 export interface CapdControlRequest {
   readonly method: "GET" | "POST";
-  /** 例如 `"/tcp-connect"`。 */
+  /** 例如 `"/tcp-listen"`。 */
   readonly path: string;
   readonly query?: Readonly<Record<string, string | number>>;
   readonly body?: Readonly<Record<string, unknown>>;
@@ -43,18 +50,6 @@ export interface CapdControlPlane {
 
 // 数据面
 
-/**
- * `openData(token)` 返回的数据面连接。
- *
- * 要求是宿主注入的**真 `Duplex`**（`node:stream`）：需要 `unshift` 把握手后多出来的
- * 字节放回去（`NetStream` 的公共面没有 unshift，所以这里显式扩展）。
- */
-export interface CapdDataChannel extends NetStream {
-  unshift(chunk: Uint8Array): void;
-}
-
-export type CapdDataOpen = (token: string) => Promise<CapdDataChannel>;
-
 // 结果形状（capd 契约里的 JSON）
 
 /** `/tcp-listen` 的监听句柄（供 `tcp_wrap` 的 Server 模式持有）。 */
@@ -71,10 +66,9 @@ export interface CapdListener {
 
 /** capd `/tcp-stats` 的形状（字段可能随 capd 演进，透传给诊断即可）。 */
 export interface CapdTcpStats {
-  readonly dataPort?: number;
-  readonly pending?: number;
   readonly listeners?: number;
   readonly liveConnections?: number;
+  readonly muxStreams?: number;
   readonly stats?: Readonly<Record<string, number>>;
   readonly [key: string]: unknown;
 }
@@ -85,47 +79,40 @@ export interface CapdTransportStats {
   connectFailures: number;
   accepts: number;
   acceptFailures: number;
-  handshakes: number;
-  handshakeFailures: number;
   listeners: number;
   liveStreams: number;
-  closedTokens: number;
 }
 
 // 选项
 
 export interface CapdTransportOptions {
   readonly control: CapdControlPlane;
-  /** 打开第二 vsock 端口的数据连接（尚未握手）。 */
-  readonly openData: CapdDataOpen;
-  /** `/tcp-connect` 的建连超时（默认 5000，capd 上限 30000）。 */
+  /**
+   * mux 数据面（capd `--mux-port`）：一次建连、之后所有 TCP 流共用。**必填**：旧的逐连接
+   * token 平面已经删除，没有它就没有 guest TCP。
+   */
+  readonly openMux: () => Promise<MessagePortLike>;
+  /** mux 流的 Duplex 构造器（宿主 `node:stream` 的 Duplex）。 */
+  readonly createDuplex: (handlers: MessageDuplexHandlers) => MessageDuplex;
+  /** mux 建连/OPEN 的超时（默认 5000，capd 上限 30000）。 */
   readonly connectTimeoutMs?: number;
-  /** 数据面 `token\n → OK\n` 握手的读超时（默认 5000）。 */
-  readonly handshakeTimeoutMs?: number;
-  /** `/tcp-accept` 长轮询的 waitMs（默认 15000，capd 上限 30000）。 */
-  readonly acceptWaitMs?: number;
   /** 宿主 DNS；guest 桥没有 DNS，默认只认 IP 字面量/localhost。 */
   readonly resolveHost?: (host: string) => Promise<string[]>;
   readonly log?: (message: string) => void;
-  /** 测试注入的时钟（默认 globalThis.setTimeout；只在握手超时用）。 */
-  readonly setTimeout?: (callback: () => void, ms: number) => unknown;
-  readonly clearTimeout?: (handle: unknown) => void;
 }
 
 /** `createCapdTransport` 的返回值：NetTransport + guest 监听侧能力。 */
 export interface CapdTransport extends NetTransport {
   readonly stats: CapdTransportStats;
-  /** 同步 bind/listen（libuv 语义）；没有同步控制面时抛可读的不可用错误。 */
+  /** 同步 bind/listen（libuv 语义）；mux 随后收养这个 listener 负责收连接。 */
   listen(options: { host?: string; port: number; backlog?: number }): CapdListener;
   /**
-   * 接受一条 guest 连进来的连接（长轮询）。
-   * - 返回 `NetStream`：已握手的数据连接（暂停态，调用方挂 data 后 resume）；
-   * - 返回 `null`：本次长轮询超时（继续下一轮）或 listener 已关闭（看 `listener.closed`）。
+   * 接受一条 guest 连进来的连接。
+   * - 返回 `NetStream`：已接上的数据流；
+   * - 返回 `null`：listener 已关闭（看 `listener.closed`）。
    */
   accept(listener: CapdListener, options?: { signal?: AbortSignal }): Promise<NetStream | null>;
   unlisten(listener: CapdListener): void;
-  /** 取消一个尚未被数据面接入的 pending token（例如 accept 后没人消费）。 */
-  closeToken(token: string): void;
   tcpStats(): Promise<CapdTcpStats | null>;
 }
 
@@ -235,7 +222,7 @@ function controlRequestFailure(request: CapdControlRequest, error: unknown): Tra
   return transportError(
     "ENODEV",
     `${ROUTE_HINT}: control plane unavailable (${request.path} request failed): ${message}; ` +
-      "next: check the capd vsock control channel and the injected dataPort in the VM Worker",
+      "next: check the capd vsock control channel and the mux data plane in the VM Worker",
     { syscall: "connect" },
   );
 }
@@ -320,177 +307,7 @@ function normalizeListenHost(host: string | undefined, port: number): string | u
   );
 }
 
-// 握手
-//
-// 协议细节（token 行、`OK` / `ERR` 行、"行尾之后都是载荷"）在 `net/capd-tcp.ts`：
-// VM Worker 的预览连接器（`runtime/src/capd-connect.ts`）用的是同一份，改一次两边都变。
-
-function concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
-  return mergeBytes([left, right]);
-}
-
-interface HandshakeContext {
-  readonly host?: string;
-  readonly port?: number;
-  readonly syscall: "connect" | "accept";
-  readonly timeoutMs: number;
-  readonly setTimeoutFn: (callback: () => void, ms: number) => unknown;
-  readonly clearTimeoutFn: (handle: unknown) => void;
-}
-
-/**
- * 在数据连接上做 `token\n → OK\n` 握手，成功时把 `OK\n` 之后的字节 `unshift` 回去。
- *
- * 完成后流处于暂停态（见文件头）。失败时由调用方负责 destroy。
- */
-function handshake(
-  channel: CapdDataChannel,
-  token: string,
-  context: HandshakeContext,
-): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    let pending: Uint8Array = new Uint8Array(0);
-    let settled = false;
-    let timer: unknown = null;
-
-    const cleanup = (): void => {
-      if (timer !== null) {
-        context.clearTimeoutFn(timer);
-        timer = null;
-      }
-      channel.removeListener("data", onData);
-      channel.removeListener("error", onError);
-      channel.removeListener("end", onEnd);
-    };
-
-    const fail = (error: TransportError): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-
-    /** 握手行本身超长（还没读到换行）：脏 token 行或协议错位，不能继续缓冲。 */
-    const handshakeTooLong = (): TransportError =>
-      transportError(
-        "EINVAL",
-        `data plane handshake line exceeds ${String(CAPD_HANDSHAKE_MAX_BYTES)} B (token line is dirty)`,
-        { host: context.host, port: context.port, syscall: context.syscall },
-      );
-
-    const onData = (chunk: Uint8Array): void => {
-      if (settled) return;
-      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBufferLike);
-      pending = concatBytes(pending, bytes);
-      // 先找行尾再判上限：见 `capd-tcp.ts` 的说明（`OK\n` 常与第一条业务数据同批到达，
-      // 整块大小检查会误杀合法 ack 或丢数据）。
-      const outcome = readCapdHandshake(pending);
-      if (outcome.kind === "need-more") {
-        if (pending.byteLength > CAPD_HANDSHAKE_MAX_BYTES) {
-          fail(handshakeTooLong());
-        }
-        return;
-      }
-      if (outcome.kind === "ok") {
-        settled = true;
-        cleanup();
-        // 先暂停再摘监听：只剩这一条事件路径在跑，之后的字节留在 Readable 缓冲里。
-        channel.pause();
-        if (outcome.rest.byteLength > 0) channel.unshift(outcome.rest.slice());
-        resolve();
-        return;
-      }
-      if (outcome.kind === "error") {
-        fail(
-          transportError(
-            // 认不出这一行（`code === null`）时按 EINVAL 报：这是"对端说了句我们不懂的话"，
-            // 不是某个具体 errno，别把它映射成 ENODEV 之类的假原因。
-            outcome.code === null ? "EINVAL" : mapCapdCode(outcome.code, 500),
-            `${ROUTE_HINT}: data plane handshake failed: ${outcome.message}`,
-            {
-              host: context.host,
-              port: context.port,
-              syscall: context.syscall,
-            },
-          ),
-        );
-      }
-    };
-
-    const onError = (error: Error): void => {
-      fail(
-        transportError(
-          "ECONNRESET",
-          `${ROUTE_HINT}: data plane connection failed during handshake: ${error.message}`,
-          {
-            host: context.host,
-            port: context.port,
-            syscall: context.syscall,
-          },
-        ),
-      );
-    };
-
-    const onEnd = (): void => {
-      fail(
-        transportError(
-          "ECONNRESET",
-          `${ROUTE_HINT}: data plane connection closed by peer before the handshake completed`,
-          {
-            host: context.host,
-            port: context.port,
-            syscall: context.syscall,
-          },
-        ),
-      );
-    };
-
-    channel.on("data", onData);
-    channel.on("error", onError);
-    channel.on("end", onEnd);
-    timer = context.setTimeoutFn(() => {
-      fail(
-        transportError(
-          "ETIMEDOUT",
-          `${ROUTE_HINT}: data plane handshake timed out after ${String(context.timeoutMs)} ms`,
-          {
-            host: context.host,
-            port: context.port,
-            syscall: context.syscall,
-          },
-        ),
-      );
-    }, context.timeoutMs);
-
-    try {
-      channel.write(encodeCapdTokenLine(token));
-    } catch (error) {
-      fail(
-        transportError(
-          "ECONNRESET",
-          `${ROUTE_HINT}: failed to write the data plane token: ${error instanceof Error ? error.message : String(error)}`,
-          { host: context.host, port: context.port, syscall: context.syscall },
-        ),
-      );
-    }
-  });
-}
-
 // createCapdTransport
-
-function defaultResolveHost(host: string): Promise<string[]> {
-  const lowered = stripBrackets(host.toLowerCase());
-  if (lowered === "localhost" || lowered === "localhost.") return Promise.resolve(["127.0.0.1"]);
-  if (isIPv4Literal(lowered)) return Promise.resolve([lowered]);
-  if (lowered === "::1" || lowered === "0:0:0:0:0:0:0:1") return Promise.resolve(["::1"]);
-  return Promise.reject(
-    transportError(
-      "ENOTFOUND",
-      `${ROUTE_HINT}: the guest bridge has no DNS and can resolve only localhost/IP literals, got ${host}`,
-      { syscall: "lookup" },
-    ),
-  );
-}
 
 function requireBody(
   response: CapdControlResponse,
@@ -518,6 +335,8 @@ function responseOrThrow(response: CapdControlResponse, request: CapdControlRequ
 
 interface ListenerState {
   closed: boolean;
+  /** 收养完成后的 mux listener；`listen` 是同步的，所以这里只能是个 promise。 */
+  mux: Promise<MuxListener> | null;
 }
 
 export function createCapdTransport(options: CapdTransportOptions): CapdTransport {
@@ -528,21 +347,47 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
   if (control === null || typeof control !== "object" || typeof control.request !== "function") {
     throw new TypeError("createCapdTransport: control must be { request, requestSync? }");
   }
-  if (typeof options.openData !== "function") {
-    throw new TypeError("createCapdTransport: openData must be (token) => Promise<Duplex>");
+  if (typeof options.openMux !== "function" || typeof options.createDuplex !== "function") {
+    throw new TypeError(
+      "createCapdTransport: openMux and createDuplex are required (the mux data plane is the only data plane)",
+    );
   }
   const log = options.log ?? ((): void => {});
   const connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
-  const handshakeTimeoutMs = options.handshakeTimeoutMs ?? 5_000;
-  const acceptWaitMs = options.acceptWaitMs ?? 15_000;
-  const resolveHost = options.resolveHost ?? defaultResolveHost;
-  const setTimeoutFn =
-    options.setTimeout ??
-    ((callback: () => void, ms: number): unknown => globalThis.setTimeout(callback, ms));
-  const clearTimeoutFn =
-    options.clearTimeout ??
-    ((handle: unknown): void => {
-      globalThis.clearTimeout(handle as number);
+  // 域名交给 guest 的 getaddrinfo（capd `/dns-resolve`）：unkernel 的解析器返回
+  // 198.18/15 的占位地址，connect 时由 guest 内核换成真实目标。字面量/localhost 直接回。
+  const resolveHost =
+    options.resolveHost ??
+    (async (host: string): Promise<string[]> => {
+      const lowered = stripBrackets(host.toLowerCase());
+      if (lowered === "localhost" || lowered === "localhost.") return ["127.0.0.1"];
+      if (isIPv4Literal(lowered)) return [lowered];
+      if (lowered === "::1" || lowered === "0:0:0:0:0:0:0:1") return ["::1"];
+      const request: CapdControlRequest = {
+        method: "POST",
+        path: "/dns-resolve",
+        body: { host },
+      };
+      let response: CapdControlResponse;
+      try {
+        response = await control.request(request);
+      } catch (error) {
+        throw controlRequestFailure(request, error);
+      }
+      const failure = capdResponseError(request, response, { host, syscall: "lookup" });
+      if (failure !== null) throw failure;
+      const body = requireBody(response, request);
+      const addresses = Array.isArray(body.addresses)
+        ? body.addresses.filter((value): value is string => typeof value === "string")
+        : [];
+      if (addresses.length === 0) {
+        throw transportError(
+          "ENOTFOUND",
+          `${ROUTE_HINT}: /dns-resolve returned no address for ${host}`,
+          { host, syscall: "lookup" },
+        );
+      }
+      return addresses;
     });
 
   const stats: CapdTransportStats = {
@@ -550,11 +395,8 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
     connectFailures: 0,
     accepts: 0,
     acceptFailures: 0,
-    handshakes: 0,
-    handshakeFailures: 0,
     listeners: 0,
     liveStreams: 0,
-    closedTokens: 0,
   };
   const liveStreams = new Set<NetStream>();
   const listenerStates = new Map<CapdListener, ListenerState>();
@@ -582,63 +424,40 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
     }
   };
 
-  const applyConnectionInfo = (
-    stream: CapdDataChannel,
-    info: {
-      remoteAddress?: unknown;
-      remotePort?: unknown;
-      localAddress?: unknown;
-      localPort?: unknown;
-    },
-  ): void => {
-    // NetStream 的身份字段是只读的结构面；宿主 Duplex 是普通可扩展对象，尽力补上。
-    // 失败（不可扩展对象）时 tcp_wrap 会退回调用方传入的地址，不是错误。
-    try {
-      const target = stream as unknown as Record<string, unknown>;
-      if (target.remoteAddress === undefined && typeof info.remoteAddress === "string") {
-        target.remoteAddress = info.remoteAddress;
-      }
-      if (target.remotePort === undefined && typeof info.remotePort === "number") {
-        target.remotePort = info.remotePort;
-      }
-      if (target.localAddress === undefined && typeof info.localAddress === "string") {
-        target.localAddress = info.localAddress;
-      }
-      if (target.localPort === undefined && typeof info.localPort === "number") {
-        target.localPort = info.localPort;
-      }
-    } catch {
-      /* ignore：身份信息不是控制流依赖 */
-    }
+  const muxState: {
+    connection: MuxConnection | null;
+    opening: Promise<MuxConnection> | null;
+  } = {
+    connection: null,
+    opening: null,
   };
-
-  const openHandshaked = async (
-    token: string,
-    details: { host?: string; port?: number; syscall: "connect" | "accept" },
-  ): Promise<CapdDataChannel> => {
-    let channel: CapdDataChannel;
-    try {
-      channel = await options.openData(token);
-    } catch (error) {
-      stats.handshakeFailures += 1;
-      throw controlRequestFailure({ method: "POST", path: "/data-open" }, error);
+  const ensureMux = async (): Promise<MuxConnection> => {
+    // capd 会在"最后一个 LISTEN_CLOSE + 没有活动流"时主动断开这条 vsock。收到断开通知后
+    // `MuxConnection` 会把 `closed` 置位；这里必须丢掉它并重新建连，否则之后每次
+    // connect/listen 都会立刻失败（或者挂到超时）。
+    if (muxState.connection !== null) {
+      if (!muxState.connection.closed) return muxState.connection;
+      muxState.connection = null;
+      muxState.opening = null;
     }
-    stats.handshakes += 1;
-    try {
-      await handshake(channel, token, {
-        host: details.host,
-        port: details.port,
-        syscall: details.syscall,
-        timeoutMs: handshakeTimeoutMs,
-        setTimeoutFn,
-        clearTimeoutFn,
-      });
-    } catch (error) {
-      stats.handshakeFailures += 1;
-      destroyQuietly(channel);
-      throw error;
+    const openMux = options.openMux;
+    const createDuplex = options.createDuplex;
+    if (muxState.opening === null) {
+      muxState.opening = openMux()
+        .then(async (port) => {
+          // 先等 VM Worker 的握手：capd 没起 `--mux-port` 时这里会拿到一条可读的错误，
+          // 而不是一个永远超时的端口。
+          await waitForMuxReady(port, connectTimeoutMs);
+          const connection = new MuxConnection({ port, createDuplex, log });
+          muxState.connection = connection;
+          return connection;
+        })
+        .catch((error: unknown) => {
+          muxState.opening = null;
+          throw error;
+        });
     }
-    return channel;
+    return muxState.opening;
   };
 
   const transport: CapdTransport = {
@@ -673,60 +492,17 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
           syscall: "connect",
         });
       }
-      const target = normalizeConnectHost(host, port);
-      const request: CapdControlRequest = {
-        method: "POST",
-        path: "/tcp-connect",
-        body: {
-          host: target,
-          port,
-          timeoutMs: connectOptions.timeoutMs ?? connectTimeoutMs,
-          noDelay: true,
-        },
-      };
+      // 出站一律走 mux：一条 vsock、没有逐连接握手。
       stats.connects += 1;
-      let response: CapdControlResponse;
       try {
-        response = await control.request(request);
+        const connection = await ensureMux();
+        const stream = await connection.connect(host, port, connectTimeoutMs);
+        track(stream);
+        return stream;
       } catch (error) {
         stats.connectFailures += 1;
-        throw controlRequestFailure(request, error);
-      }
-      const failure = capdResponseError(request, response, { host, port, syscall: "connect" });
-      if (failure !== null) {
-        stats.connectFailures += 1;
-        throw failure;
-      }
-      const body = requireBody(response, request);
-      const token = body.token;
-      if (typeof token !== "string" || token.length === 0) {
-        stats.connectFailures += 1;
-        throw transportError("ENODEV", `${ROUTE_HINT}: /tcp-connect response has no token`, {
-          host,
-          port,
-          syscall: "connect",
-        });
-      }
-      let channel: CapdDataChannel;
-      try {
-        channel = await openHandshaked(token, { host, port, syscall: "connect" });
-      } catch (error) {
-        stats.connectFailures += 1;
-        // 握手失败时 token 还留在 capd 的 pending 表里，主动取消（best-effort）。
-        transport.closeToken(token);
         throw error;
       }
-      applyConnectionInfo(channel, {
-        remoteAddress: body.remoteAddress ?? target,
-        remotePort: body.remotePort ?? port,
-        // capd 只回 localPort（guest 侧 ephemeral 端口是它分配的）；localAddress 恒为
-        // guest loopback。补上它是为了让 `socket.localAddress` 与真机语义一致，
-        // 不是伪造：capd 契约里 host 默认/仅允许 127.0.0.1。
-        localAddress: body.localAddress ?? "127.0.0.1",
-        localPort: body.localPort,
-      });
-      track(channel);
-      return channel;
     },
 
     async resolve(host: string): Promise<string[]> {
@@ -788,7 +564,7 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
         });
       }
       const address = typeof body.address === "string" ? body.address : "127.0.0.1";
-      const state: ListenerState = { closed: false };
+      const state: ListenerState = { closed: false, mux: null };
       const listener: CapdListener = {
         id: listenerId,
         port: boundPort,
@@ -799,6 +575,9 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
       };
       listenerStates.set(listener, state);
       stats.listeners = listenerStates.size;
+      // 收养是异步的（mux 是一条消息通道），但 `listen` 必须同步返回真实端口；
+      // 收养失败在 `accept()` 第一次等待时暴露，不会假装监听成功。
+      state.mux = ensureMux().then((connection) => connection.listen(listenerId as number));
       log(`[net] capd listen ${address}:${String(boundPort)} (listener ${String(listenerId)})`);
       return listener;
     },
@@ -809,56 +588,29 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
     ): Promise<NetStream | null> {
       if (closed || listener.closed) return null;
       if (acceptOptions.signal?.aborted === true) return null;
-      const request: CapdControlRequest = {
-        method: "GET",
-        path: "/tcp-accept",
-        query: { listener: String(listener.id), waitMs: acceptWaitMs },
-      };
-      let response: CapdControlResponse;
+      const state = listenerStates.get(listener);
+      if (state === undefined || state.closed || state.mux === null) return null;
+      let muxListener: MuxListener;
       try {
-        response = await control.request(request);
+        muxListener = await state.mux;
+      } catch (error) {
+        // 收养失败：这条 listener 已经废了，按关闭处理（服务器自己的 error 事件另有一份）。
+        state.closed = true;
+        stats.acceptFailures += 1;
+        throw error;
+      }
+      if (closed || state.closed) return null;
+      try {
+        const stream = await muxListener.accept({ signal: acceptOptions.signal });
+        if (stream === null) return null;
+        stats.accepts += 1;
+        track(stream);
+        return stream;
       } catch (error) {
         if (closed) return null;
         stats.acceptFailures += 1;
-        const failure = controlRequestFailure(request, error);
-        // 未知 listener（capd 侧已关）：当成 listener 关闭，不把服务器拖进错误风暴。
-        if (failure.code === "ENOENT") return null;
-        throw failure;
-      }
-      if (closed) return null;
-      const failure = capdResponseError(request, response, { syscall: "accept" });
-      if (failure !== null) {
-        stats.acceptFailures += 1;
-        if (failure.code === "ENOENT") return null;
-        throw failure;
-      }
-      if (response.status === 204) return null;
-      const body = requireBody(response, request);
-      if (body.closed === true) return null;
-      const token = body.token;
-      if (typeof token !== "string" || token.length === 0) {
-        stats.acceptFailures += 1;
-        throw transportError("ENODEV", `${ROUTE_HINT}: /tcp-accept response has no token`, {
-          syscall: "accept",
-        });
-      }
-      let channel: CapdDataChannel;
-      try {
-        channel = await openHandshaked(token, { syscall: "accept" });
-      } catch (error) {
-        stats.acceptFailures += 1;
-        transport.closeToken(token);
         throw error;
       }
-      stats.accepts += 1;
-      applyConnectionInfo(channel, {
-        remoteAddress: body.remoteAddress ?? "127.0.0.1",
-        remotePort: body.remotePort,
-        localAddress: listener.address,
-        localPort: listener.port,
-      });
-      track(channel);
-      return channel;
     },
 
     unlisten(listener: CapdListener): void {
@@ -867,6 +619,18 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
       state.closed = true;
       listenerStates.delete(listener);
       stats.listeners = listenerStates.size;
+      // 先让 mux 停止派发（capd 把监听器从 poll 集合摘掉），再关控制面的 listener。
+      const mux = state.mux;
+      if (mux !== null) {
+        void mux.then(
+          (handle) => {
+            handle.close();
+          },
+          () => {
+            /* 收养本来就没成功，没有要关的 */
+          },
+        );
+      }
       const request: CapdControlRequest = {
         method: "POST",
         path: "/tcp-unlisten",
@@ -892,23 +656,6 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
       );
     },
 
-    closeToken(token: string): void {
-      if (typeof token !== "string" || token.length === 0) return;
-      stats.closedTokens += 1;
-      const request: CapdControlRequest = { method: "POST", path: "/tcp-close", body: { token } };
-      try {
-        if (typeof control.requestSync === "function") {
-          responseOrThrow(control.requestSync(request), request);
-          return;
-        }
-        void Promise.resolve(control.request(request)).catch(() => {
-          /* best-effort：token 可能已经被接走/过期 */
-        });
-      } catch {
-        /* best-effort */
-      }
-    },
-
     async tcpStats(): Promise<CapdTcpStats | null> {
       if (closed) return null;
       const request: CapdControlRequest = { method: "GET", path: "/tcp-stats" };
@@ -924,10 +671,27 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
     close(): void {
       if (closed) return;
       closed = true;
+      try {
+        muxState.connection?.close();
+      } catch {
+        /* 关闭路径 best-effort */
+      }
       for (const stream of [...liveStreams]) destroyQuietly(stream);
       liveStreams.clear();
       stats.liveStreams = 0;
-      // listener 真实资源在 capd 侧：先同步 unlisten（有同步通道时），否则只能等宿主清理。
+      // listener 真实资源在 capd 侧：先让 mux 停止派发，再同步 unlisten（有同步通道时）。
+      for (const state of listenerStates.values()) {
+        state.closed = true;
+        const mux = state.mux;
+        if (mux !== null) {
+          void mux.then(
+            (handle) => {
+              handle.close();
+            },
+            () => {},
+          );
+        }
+      }
       for (const [listener, state] of [...listenerStates]) {
         state.closed = true;
         if (typeof control.requestSync === "function") {

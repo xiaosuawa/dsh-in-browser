@@ -84,19 +84,6 @@ impl<'a> Params<'a> {
         matches!(self.get(name), Some("1") | Some("true"))
     }
 
-    /// 布尔参数（tcp 语义）：缺省用 `default`，非法值报 EINVAL。
-    pub fn flag_or(&self, name: &str, default: bool) -> Result<bool, CapError> {
-        match self.get(name) {
-            None => Ok(default),
-            Some("1") | Some("true") | Some("yes") => Ok(true),
-            Some("0") | Some("false") | Some("no") => Ok(false),
-            Some(other) => Err(CapError::new(
-                "EINVAL",
-                format!("{name} must be true or false: {other}"),
-            )),
-        }
-    }
-
     /// 非负整数参数（tcp 语义）。
     pub fn u32_value(&self, name: &str) -> Result<u32, CapError> {
         let raw = self.required(name)?;
@@ -608,8 +595,6 @@ mod tests {
         assert_eq!(error.message, "path must be an integer: /x");
         let error = params.port("path", false).expect_err("not a port");
         assert_eq!(error.message, "path must be an integer in 0..65535: /x");
-        let error = params.flag_or("path", true).expect_err("not a flag");
-        assert_eq!(error.message, "path must be true or false: /x");
         // `host` 只认 `host` 这个键（tcp 端点的既有语义）。
         let error = parse_params(r#"{"host":"example.com"}"#)
             .host(Ipv4Addr::LOCALHOST)

@@ -67,7 +67,7 @@ export function createCapdCapabilityControl(client: CapdCapabilityClient): CapdC
         // capd 的错误在客户端就 throw 了（带 code）；这里补上控制面的 syscall 语义。
         throw controlFailure(request, error);
       }
-      // 空体（例如 `tcp-accept` 没等到连接）在 `CapdControlResponse` 里仍用 204 表达：
+      // 空体（例如 204 No Content）在 `CapdControlResponse` 里仍用 204 表达：
       // 那是适配层的既有契约，不是帧里的状态码（v3 帧没有状态码）。
       if (reply.value === undefined && reply.body.byteLength === 0) {
         return { status: 204, headers: {} };

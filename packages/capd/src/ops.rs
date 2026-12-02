@@ -58,11 +58,14 @@ pub enum Op {
     ProcDump = 39,
     ProcDetail = 40,
     Kill = 41,
-    // TCP 桥控制面（数据面在第二个 vsock 端口上跑裸字节流）
-    TcpConnect = 42,
+    // TCP 控制面（数据面是 mux vsock 平面）：只有 listen/unlisten/stats 还在用。
+    // 42/44/45 是**已删除**的旧 token 平面端点（tcp-connect / tcp-accept / tcp-close）：
+    // 码位保留是为了让旧客户端不会打到别的端点上（`from_code` 是下标查找），解码时一律
+    // 返回 `None`（未知端点），不再有对应的处理分支。
+    Reserved42 = 42,
     TcpListen = 43,
-    TcpAccept = 44,
-    TcpClose = 45,
+    Reserved44 = 44,
+    Reserved45 = 45,
     TcpUnlisten = 46,
     TcpStats = 47,
     // 进程能力：由 VM Worker 的 `guest-process.ts` 直接服务，**不过 vsock**；码位在这里
@@ -73,6 +76,9 @@ pub enum Op {
     ProcStdin = 51,
     ProcStdinEof = 52,
     ProcKill = 53,
+    /// guest 内 DNS（`getaddrinfo`）：node 的 `dns.lookup` 走它，域名由 unkernel 的解析器
+    /// 换成 198.18/15 的假地址，connect 时再由内核映射到真实目标。
+    DnsResolve = 54,
 }
 
 /// 全部 op，按码位顺序排列（`from_code` 依赖这个顺序）。
@@ -118,10 +124,10 @@ pub const OPS: &[Op] = &[
     Op::ProcDump,
     Op::ProcDetail,
     Op::Kill,
-    Op::TcpConnect,
+    Op::Reserved42,
     Op::TcpListen,
-    Op::TcpAccept,
-    Op::TcpClose,
+    Op::Reserved44,
+    Op::Reserved45,
     Op::TcpUnlisten,
     Op::TcpStats,
     Op::ProcSpawn,
@@ -130,6 +136,7 @@ pub const OPS: &[Op] = &[
     Op::ProcStdin,
     Op::ProcStdinEof,
     Op::ProcKill,
+    Op::DnsResolve,
 ];
 
 impl Op {
@@ -182,10 +189,10 @@ impl Op {
             Op::ProcDump => "proc-dump",
             Op::ProcDetail => "proc-detail",
             Op::Kill => "kill",
-            Op::TcpConnect => "tcp-connect",
+            Op::Reserved42 => "reserved-42",
             Op::TcpListen => "tcp-listen",
-            Op::TcpAccept => "tcp-accept",
-            Op::TcpClose => "tcp-close",
+            Op::Reserved44 => "reserved-44",
+            Op::Reserved45 => "reserved-45",
             Op::TcpUnlisten => "tcp-unlisten",
             Op::TcpStats => "tcp-stats",
             Op::ProcSpawn => "proc-spawn",
@@ -194,6 +201,7 @@ impl Op {
             Op::ProcStdin => "proc-stdin",
             Op::ProcStdinEof => "proc-stdin-eof",
             Op::ProcKill => "proc-kill",
+            Op::DnsResolve => "dns-resolve",
         }
     }
 
@@ -205,20 +213,16 @@ impl Op {
         let op = OPS.get(usize::from(code - 1)).copied()?;
         // 防御：`OPS` 的顺序必须与码位一致，否则这里会把请求打到别的端点上。
         debug_assert_eq!(op.code(), code);
-        Some(op)
+        match op {
+            // 已删除的旧 token 平面端点：码位保留，但解码即"未知端点"。
+            Op::Reserved42 | Op::Reserved44 | Op::Reserved45 => None,
+            _ => Some(op),
+        }
     }
 
     /// TCP 桥控制面 op（`main` 用它决定交给 `tcp` 还是 `fs`）。
     pub const fn is_tcp(self) -> bool {
-        matches!(
-            self,
-            Op::TcpConnect
-                | Op::TcpListen
-                | Op::TcpAccept
-                | Op::TcpClose
-                | Op::TcpUnlisten
-                | Op::TcpStats
-        )
+        matches!(self, Op::TcpListen | Op::TcpUnlisten | Op::TcpStats)
     }
 }
 
@@ -257,10 +261,22 @@ mod tests {
 
     #[test]
     fn only_tcp_ops_are_tcp() {
-        assert!(Op::TcpConnect.is_tcp());
+        assert!(Op::TcpListen.is_tcp());
         assert!(Op::TcpStats.is_tcp());
         assert!(!Op::Ping.is_tcp());
         assert!(!Op::ProcSpawn.is_tcp());
         assert!(!Op::FdOpen.is_tcp());
+    }
+
+    #[test]
+    fn removed_token_plane_codes_decode_to_nothing() {
+        // 42/44/45 曾是 tcp-connect / tcp-accept / tcp-close：码位保留，解码必须是 None。
+        for code in [42u16, 44, 45] {
+            assert_eq!(Op::from_code(code), None, "code {code} must stay removed");
+        }
+        // 相邻的仍在用的码位不受影响（旧客户端不会打到别的端点上）。
+        assert_eq!(Op::from_code(43), Some(Op::TcpListen));
+        assert_eq!(Op::from_code(46), Some(Op::TcpUnlisten));
+        assert_eq!(Op::from_code(47), Some(Op::TcpStats));
     }
 }

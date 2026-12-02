@@ -22,6 +22,7 @@ import { createOverlayFsHost, type FsAlias } from "../fs/overlay-host.ts";
 import { normalizeAbsolute, createCwdFsHost } from "../fs/paths.ts";
 import { runEvalEntry, type RuntimeEvalSpec } from "../loader/eval-entry.ts";
 import { createNodeRuntime, type NodeRuntime } from "../index.ts";
+import { setPageFetchFallback } from "../net/http-fetch.ts";
 import { ModuleLoader, type PathModule } from "../loader/module-loader.ts";
 import { type ExecResult, type ExecSpec, type ProcessHost } from "../process/capd.ts";
 import { createVmProcessHost } from "../process/vm.ts";
@@ -110,9 +111,11 @@ export interface RuntimeWireContext {
   /** `/opt/dsh` 只读树（worker_threads 虚拟模块建独立 loader 时要同一份索引）。 */
   readonly dshIndex: { readonly mountPath: string; readonly index: DshIndex };
   readonly features: RuntimeChildFeatures | undefined;
-  /** host 级外网配置（wisp servers）；缺省只装 guest 网络。 */
+  /** host 级外网配置（出网策略）；缺省只装 guest 网络。 */
   readonly network?: {
-    readonly servers: readonly string[];
+    readonly allGuest?: boolean;
+    readonly guestCidrs?: readonly string[];
+    readonly pageFetchFallback?: boolean;
   };
   /** 附加通道（boot 帧 transfer 进来的；name → 端口）。 */
   readonly channels: Readonly<Record<string, RuntimeMessagePort>>;
@@ -469,7 +472,13 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
   const scope = options.scope;
   let childRuntime: ChildRuntime | null = null;
   /** boot 帧带来的 host 级外网配置（wire 阶段装配 external transport）。 */
-  let childNetwork: { readonly servers: readonly string[] } | undefined;
+  let childNetwork:
+    | {
+        readonly allGuest?: boolean;
+        readonly guestCidrs?: readonly string[];
+        readonly pageFetchFallback?: boolean;
+      }
+    | undefined;
   let phase: "boot" | "ready" | "started" | "exited" = "boot";
   let exitSent = false;
   /**
@@ -898,6 +907,8 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
       return;
     }
     childNetwork = frame.network;
+    // 浏览器回退的总开关在 boot 帧才到（globals 已按缺省装好）：这里把它对齐。
+    setPageFetchFallback(frame.network?.pageFetchFallback !== false);
     try {
       // 只读树**先**解析：这一步是同步的（15–30 ms），必须在 capability lane 起来之前做完。
       // transport 一建立就会发 `sync-init`，Broker 的同步循环随即开跑；把树解析放在后面，

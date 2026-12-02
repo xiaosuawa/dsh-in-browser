@@ -1,10 +1,23 @@
 /**
  * Node 语义的 `fetch`：默认走树内的 undici（`internal/deps/undici/undici`），
- * 因而经 `node:net`/`node:tls` → `NetworkRouter` → transport（wisp）出网；
- * 没有 wisp 时按 host 回退到宿主（浏览器）fetch。
+ * 因而经 `node:net`/`node:tls` → `NetworkRouter` → transport（capd 桥 / wisp）出网；
+ * 只有路由**承载不了**这个地址、且配置允许浏览器回退时，才按 host 回退到宿主 fetch。
  */
 
 import { getActiveNetworkRouter } from "../net/router.ts";
+import type { NetworkRouter } from "../net/router.ts";
+import { isPageFetchFallbackEnabled } from "../net/fallback-policy.ts";
+
+/**
+ * 节点侧能不能承载这个地址。
+ *
+ * 按路由的分类判断，而不是看"有没有 wisp"：`allGuest`（wisp / tailnet 路径）下分类恒为
+ * `guest`，出网由 guest 内核负责（wisp backend / tailnet 出口节点），此时 `external` 本来就
+ * 不存在——拿它当"节点没有出网通道"会让所有 `fetch` 悄悄落到浏览器，绕过 tailnet。
+ */
+function nodeCarries(router: NetworkRouter, host: string): boolean {
+  return router.classify(host) === "guest" ? router.guest !== undefined : router.external !== undefined;
+}
 
 /** 宿主（浏览器）fetch 的最小面。 */
 export type HostFetch = (input: unknown, init?: unknown) => Promise<unknown>;
@@ -81,8 +94,9 @@ interface FetchState {
 /**
  * 把 Node 语义的 fetch 装到 `scope.fetch`（只在浏览器 Worker 的 `installGlobals` 里调用）。
  *
- * 安装后：有 wisp → undici fetch（CORS 无关、可设 `Host`/`User-Agent`）；没有 wisp →
- * 宿主 fetch（受 CORS 约束，但官方 DeepSeek API 这类明确放行浏览器的服务仍可用）。
+ * 安装后：地址落在节点的出网通道上（capd 桥 → guest 内核，`allGuest` 时是全部地址）→
+ * undici fetch（CORS 无关、可设 `Host`/`User-Agent`）；只有没有通道可用且配置允许回退时，
+ * 才用宿主 fetch（受 CORS 约束，但官方 DeepSeek API 这类明确放行浏览器的服务仍可用）。
  * @returns 是否安装（宿主没有 fetch 时返回 false）。
  */
 export function installNodeFetchGlobals(options: FetchGlobalsOptions): boolean {
@@ -197,10 +211,13 @@ export function installNodeFetchGlobals(options: FetchGlobalsOptions): boolean {
     const url = targetUrl(input);
     const host = url === null ? null : url.hostname;
     const router = getActiveNetworkRouter();
-    const external = router?.external;
-    // 没有 external transport（没配 wisp）、输入不是绝对 http(s) URL、或该 host 已经确定只能
-    // 走浏览器：直接用宿主 fetch。
-    if (external === undefined || host === null || browserHosts.has(host)) {
+    const fallbackAllowed = fallbackEnabled && isPageFetchFallbackEnabled();
+    const carried = router !== null && host !== null && nodeCarries(router, host);
+    // 只有两种情况下直接用宿主 fetch：这个 host 已经确定只能走浏览器；或者节点侧真的承载
+    // 不了（没 guest 桥、也没 external 传输）而配置允许回退。非绝对 http(s) 的输入交给
+    // undici 自己报原生错误（`/x` → TypeError、`data:` 由 undici 处理），不拿页面当垫背。
+    const viaHostFetch = host !== null && (browserHosts.has(host) || (fallbackAllowed && !carried));
+    if (viaHostFetch) {
       try {
         return await hostResponse(input, init);
       } catch (error) {
@@ -211,6 +228,14 @@ export function installNodeFetchGlobals(options: FetchGlobalsOptions): boolean {
 
     const undiciModule = loadUndici();
     if (undiciModule === null) {
+      // undici 装不上时节点侧没有实现；允许回退才用宿主 fetch，否则如实报（不能让
+      // tailnet / wisp 路径的流量从这里落到浏览器）。
+      if (!fallbackAllowed) {
+        throw new Error(
+          "fetch: the in-tree undici implementation is unavailable and the browser fetch fallback " +
+            "is disabled by the network configuration; this request has no egress path",
+        );
+      }
       try {
         return await hostResponse(input, init);
       } catch (error) {
@@ -223,7 +248,8 @@ export function installNodeFetchGlobals(options: FetchGlobalsOptions): boolean {
     try {
       return await undiciModule.fetch(args[0], args[1]);
     } catch (error) {
-      if (!fallbackEnabled || !isTransportFailure(error)) {
+      // 非 http(s) 输入没有"宿主回退"可言；回退被禁用时错误原样抛出（tailnet 路径必须诚实失败）。
+      if (host === null || !fallbackAllowed || !isTransportFailure(error)) {
         logFailure("the node transport", host, error);
         throw error;
       }

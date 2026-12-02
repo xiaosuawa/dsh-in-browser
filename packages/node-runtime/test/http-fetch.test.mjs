@@ -146,6 +146,24 @@ test("有 external transport 时保持原生实现", async (t) => {
   assert.equal(fetchCalls, 0);
 });
 
+test("allGuest（wisp / tailnet）时保持原生实现：出网由 guest 内核负责", async (t) => {
+  t.after(() => uninstallNetworkRouter());
+  installNetworkRouter(createNetworkRouter({ guest: transport, allGuest: true }));
+  const { httpsModule, requireFn } = makeModules();
+  let fetchCalls = 0;
+  installHttpFetchFallback({
+    require: requireFn,
+    fetch: async () => {
+      fetchCalls += 1;
+      return responseWith("nope");
+    },
+  });
+  // pnpm 这类客户端用的是 https.request：tailnet 路径下必须走 capd 桥，不能落到浏览器。
+  const request = httpsModule.request({ hostname: "registry.npmmirror.com", path: "/lodash" });
+  assert.deepEqual(request, { sentinel: "native-https" });
+  assert.equal(fetchCalls, 0, "allGuest 下不许用浏览器回退");
+});
+
 test("loopback 目标保持原生实现（guest 真路径）", async (t) => {
   t.after(() => uninstallNetworkRouter());
   uninstallNetworkRouter();
@@ -303,4 +321,25 @@ test("opaque 响应（无 CORS）不能伪装成空 200", async (t) => {
       }),
     (error) => error.code === "ERR_FETCH_FALLBACK" && /opaque/u.test(error.message),
   );
+});
+
+test("enabled:false：不安装回退，模块保持原生实现（彻底无网络）", async (t) => {
+  t.after(() => uninstallNetworkRouter());
+  uninstallNetworkRouter();
+  const { httpModule, requireFn } = makeModules();
+  let fetchCalls = 0;
+  assert.equal(
+    installHttpFetchFallback({
+      require: requireFn,
+      enabled: false,
+      fetch: async () => {
+        fetchCalls += 1;
+        return responseWith("nope");
+      },
+    }),
+    false,
+  );
+  const request = httpModule.request({ hostname: "example.test", path: "/x" });
+  assert.deepEqual(request, { sentinel: "native-http" });
+  assert.equal(fetchCalls, 0);
 });

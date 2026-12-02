@@ -58,10 +58,10 @@ export const CAPABILITY_OPS: readonly CapabilityOpEntry[] = [
   { code: 39, name: "proc-dump" },
   { code: 40, name: "proc-detail" },
   { code: 41, name: "kill" },
-  { code: 42, name: "tcp-connect" },
+  { code: 42, name: "reserved-42" },
   { code: 43, name: "tcp-listen" },
-  { code: 44, name: "tcp-accept" },
-  { code: 45, name: "tcp-close" },
+  { code: 44, name: "reserved-44" },
+  { code: 45, name: "reserved-45" },
   { code: 46, name: "tcp-unlisten" },
   { code: 47, name: "tcp-stats" },
   { code: 48, name: "proc-spawn" },
@@ -70,6 +70,7 @@ export const CAPABILITY_OPS: readonly CapabilityOpEntry[] = [
   { code: 51, name: "proc-stdin" },
   { code: 52, name: "proc-stdin-eof" },
   { code: 53, name: "proc-kill" },
+  { code: 54, name: "dns-resolve" },
 ];
 
 const codesByName = new Map<string, number>(CAPABILITY_OPS.map((op) => [op.name, op.code]));

@@ -2,23 +2,27 @@
  * 页面级启动配置的类型与**变化检测**。
  *
  * 从 `main.ts` 抽出来是为了能单测：Tailscale 曾经只改自己的字段时不会触发保存
- * （变化检测只认 wisp 的 mode/servers/routes），设置页显示"已保存"、重启后又变回去。
- * 这里把所有会影响下次启动的字段收在一处，保存与 `restartRequired` 共用。
+ * （变化检测只认旧 wisp 字段），设置页显示"已保存"、重启后又变回去。这里把所有会影响
+ * 下次启动的字段收在一处，保存与 `restartRequired` 共用。
+ *
+ * 网络模型（2026-12 重做）：`network.path` 三选一 + **正交**的 tailnet；出口节点只在
+ * `tailnet` 路径下出现，避免"fallback 又配了 exit node"这种语义歧义。
  */
 
+/** 公网出网路径。 */
+export type NetworkPath = "wisp" | "tailnet" | "fallback";
+/** `fallback` 路径的子模式：只有 node 走浏览器回退，或者彻底没有公网。 */
+export type NetworkFallbackMode = "node" | "none";
+
 export interface PageNetworkConfig {
-  /** `off` = guest 不装网卡；`wisp` = 经 wisp 服务器出网（guest 命令与宿主 Node 都走它）。 */
-  mode: "off" | "wisp";
-  /**
-   * wisp 服务器（`ws://` / `wss://`）。启动时交给 unkernel 的 wisp 后端；多个会竞速。
-   * 空数组 + mode=wisp 不会假装生效：`status.network.applied` 为 false。
-   */
-  servers: string[];
-  /**
-   * 没有 wisp 时的 guest 回退：`host → baseURL` 的**明文 HTTP** 路由表（unkernel `fetchRoutes`）。
-   * 只对 HTTP:80 生效；与 wisp 并存时路由优先。空表 = 不启用。
-   */
-  routes: Record<string, string>;
+  /** 公网出网路径。 */
+  path: NetworkPath;
+  /** `path === "wisp"`：wisp 服务器（`ws://` / `wss://`，至少一个）。 */
+  wispServers: string[];
+  /** `path === "fallback"`：`node` = 只有 DSH 走浏览器回退；`none` = 没有公网。 */
+  fallbackMode: NetworkFallbackMode;
+  /** `path === "tailnet"`：出口节点（设备名或 100.x）。 */
+  tailnetExitNode: string;
   /** 加入 tailnet（unkernel `NetSpec.tailscale`）；关掉时其余键保留但不生效。 */
   tailscale: PageTailscaleConfig;
 }
@@ -36,8 +40,6 @@ export interface PageTailscaleConfig {
   authKey: string;
   /** 节点名（tailnet 里显示成 `<hostname>.<tailnet>.ts.net`）；空 = 由 unkernel 决定。 */
   hostname: string;
-  /** 出口节点（设备名或 100.x 地址）；空 = 不用。 */
-  exitNode: string;
   /** 同时接受 peer 通告的子网路由（tailscaled 的 `--accept-routes`）。 */
   acceptRoutes: boolean;
   /** headscale 的 control 地址；空 = Tailscale 官方 control。 */
@@ -55,16 +57,8 @@ export interface PageConfig {
   cpus: number;
   /** guest 内存（MiB）。下次启动生效；分配失败时内核会回退，以 `status.vm.memoryMiB` 为准。 */
   memoryMiB: number;
-  /** guest 网络（wisp）。下次启动生效。 */
+  /** guest 网络。下次启动生效。 */
   network: PageNetworkConfig;
-}
-
-/** 路由表的稳定比较键（键排序后拼接，避免对象属性顺序影响"是否需要重启"）。 */
-export function routesKey(routes: Record<string, string>): string {
-  return Object.entries(routes)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([host, base]) => `${host}\u0001${base}`)
-    .join("\u0000");
 }
 
 /** tailnet 配置的稳定比较键；每个字段都影响下次启动，不能漏（尤其 authKey/controlURL）。 */
@@ -73,31 +67,33 @@ export function tailscaleKey(config: PageTailscaleConfig): string {
     config.enabled ? "1" : "0",
     config.authKey,
     config.hostname,
-    config.exitNode,
     config.acceptRoutes ? "1" : "0",
     config.controlURL,
+  ].join("\u0001");
+}
+
+/** 网络配置的稳定比较键：路径、wisp 列表、fallback 子模式、出口节点、tailnet 全都要算。 */
+export function networkKey(network: PageNetworkConfig): string {
+  return [
+    network.path,
+    network.wispServers.join("\u0000"),
+    network.fallbackMode,
+    network.tailnetExitNode,
+    tailscaleKey(network.tailscale),
   ].join("\u0001");
 }
 
 /**
  * 两次配置之间真正变化的顶层键。
  *
- * `network` 是复合键：wisp 模式、服务器、HTTP 路由与 tailnet 任一变化都算网络变化。
- * 保存（`config.set`）与"重启后生效"都只认这一份判断，避免出现"设置页说保存了、其实
- * 因为只改了 Tailscale 而没有落盘"这种分叉。
+ * `network` 是复合键：路径、wisp 服务器、fallback 子模式、出口节点与 tailnet 任一变化都算
+ * 网络变化。保存（`config.set`）与"重启后生效"都只认这一份判断。
  */
 export function pageConfigChangedKeys(before: PageConfig, after: PageConfig): string[] {
   const changed: string[] = [];
   if (after.dataDiskSizeMiB !== before.dataDiskSizeMiB) changed.push("dataDiskSizeMiB");
   if (after.cpus !== before.cpus) changed.push("cpus");
   if (after.memoryMiB !== before.memoryMiB) changed.push("memoryMiB");
-  if (
-    after.network.mode !== before.network.mode ||
-    after.network.servers.join("\u0000") !== before.network.servers.join("\u0000") ||
-    routesKey(after.network.routes) !== routesKey(before.network.routes) ||
-    tailscaleKey(after.network.tailscale) !== tailscaleKey(before.network.tailscale)
-  ) {
-    changed.push("network");
-  }
+  if (networkKey(after.network) !== networkKey(before.network)) changed.push("network");
   return changed;
 }

@@ -67,12 +67,12 @@ test("capd runs as root on the low vsock ports, and new files stay the user's", 
   const line = ready[ready.length - 1];
   const info = JSON.parse(line.slice(line.indexOf("{"))) as {
     capabilityPort: number;
-    dataPort: number;
+    muxPort: number;
   };
   expect(info.capabilityPort).toBeLessThan(1024);
   expect(info.capabilityPort).toBeGreaterThan(0);
-  expect(info.dataPort).toBeLessThan(1024);
-  expect(info.dataPort).toBeGreaterThan(0);
+  expect(info.muxPort).toBeLessThan(1024);
+  expect(info.muxPort).toBeGreaterThan(0);
 
   // 经能力通道新建的文件（capd 是 root）必须仍归 uid 1000，否则用户改不了自己建的文件。
   await session.writeFile("/data/dshhome/owner-probe.txt", "probe");

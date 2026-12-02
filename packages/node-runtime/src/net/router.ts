@@ -8,6 +8,7 @@
 import { transportError } from "./transport.ts";
 import type { NetConnectOptions, NetStream, NetTransport } from "./transport.ts";
 import type { CapdListener } from "./capd-transport.ts";
+import { createDnsCache } from "./dns-cache.ts";
 
 /** `net.Server.listen` 需要的最小参数面。 */
 export interface NetListenOptions {
@@ -32,8 +33,22 @@ export interface NetworkRouterOptions {
   readonly external?: NetTransport;
   /** 额外归 guest 的主机名（精确匹配；以 `.` 开头表示后缀匹配）。 */
   readonly guestHosts?: readonly string[];
+  /** 额外归 guest 的 IPv4 网段（CIDR，例如 tailnet 的 `100.64.0.0/10`）。 */
+  readonly guestCidrs?: readonly string[];
+  /**
+   * 全部地址归 guest：guest 内核自己负责出网（wisp / tailnet exit node），
+   * 不需要 external 传输。此时 `classify` 恒为 `guest`。
+   */
+  readonly allGuest?: boolean;
   /** 自定义分类（返回 undefined 表示用默认规则）。 */
   readonly isGuestHost?: (host: string) => boolean | undefined;
+  /**
+   * guest 名字解析结果的复用时长（毫秒；默认 15000，0 = 只做单飞不做缓存）。
+   *
+   * `dns.lookup` 没有缓存，而每次解析都是一次控制面往返：一次插件安装会对同一个 registry
+   * 并发发起很多连接。缓存实现见 `dns-cache.ts`。
+   */
+  readonly dnsTtlMs?: number;
   readonly log?: (message: string) => void;
 }
 
@@ -96,6 +111,34 @@ function matchesGuestHost(host: string, extra: readonly string[] | undefined): b
   return false;
 }
 
+/** `a.b.c.d/prefix` → 网段；非法写法返回 null（调用方忽略该条）。 */
+function parseCidr(cidr: string): { base: number; mask: number } | null {
+  const [address, prefixText] = cidr.split("/");
+  if (address === undefined || prefixText === undefined) return null;
+  if (!isIPv4Literal(address)) return null;
+  const prefix = Number(prefixText);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null;
+  const parts = address.split(".").map(Number);
+  const value = ((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>> 0;
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  return { base: value & mask, mask };
+}
+
+/** 主机是 IPv4 字面量且落在任一网段内。 */
+export function matchesGuestCidr(host: string, cidrs: readonly string[] | undefined): boolean {
+  if (cidrs === undefined || cidrs.length === 0) return false;
+  const stripped = stripBrackets(host);
+  if (!isIPv4Literal(stripped)) return false;
+  const parts = stripped.split(".").map(Number);
+  const value = ((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>> 0;
+  for (const cidr of cidrs) {
+    const parsed = parseCidr(cidr);
+    if (parsed === null) continue;
+    if ((value & parsed.mask) >>> 0 === parsed.base) return true;
+  }
+  return false;
+}
+
 // 错误
 
 function guestUnavailable(
@@ -107,7 +150,7 @@ function guestUnavailable(
     "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
     `net.${syscall}: ${host}${port === undefined ? "" : `:${String(port)}`} is guest loopback, but the host` +
       " injected no guest TCP bridge (capd transport); the host must call" +
-      " installNetworkRouter(createNetworkRouter({ guest: createCapdTransport({control, openData}) }))",
+      " installNetworkRouter(createNetworkRouter({ guest: createCapdTransport({ control, openMux, createDuplex }) }))",
     port === undefined ? { host, syscall } : { host, port, syscall },
   );
 }
@@ -168,12 +211,31 @@ export function createNetworkRouter(options: NetworkRouterOptions): NetworkRoute
   const log = options.log ?? ((): void => {});
   let closed = false;
 
+  /**
+   * guest 名字解析的短缓存/单飞。
+   *
+   * 放在路由层而不是传输层：`dns.lookup` 的唯一入口就是 `resolve()`，而传输实现
+   * （capd / mux）正在改动，缓存策略与它无关。external 走 wisp 的假 IP 解析（确定性，
+   * 不需要缓存），所以只缓存 guest 这一条。
+   */
+  const guestDns =
+    guest === undefined
+      ? null
+      : createDnsCache({
+          resolve: (host) => guest.resolve(host),
+          ...(options.dnsTtlMs === undefined ? {} : { ttlMs: options.dnsTtlMs }),
+        });
+
   const classify = (host: string): RouteKind => {
+    // guest 内核自己出网（wisp / tailnet exit node）：所有地址都交给 capd，
+    // 不能落到 external（那里没有传输，只会得到"不可用"）。
+    if (options.allGuest === true) return "guest";
     const stripped = stripBrackets(host);
     const custom = options.isGuestHost?.(stripped);
     if (custom !== undefined) return custom ? "guest" : "external";
     if (isLoopbackAddress(stripped)) return "guest";
     if (matchesGuestHost(stripped, guestHosts)) return "guest";
+    if (matchesGuestCidr(stripped, options.guestCidrs)) return "guest";
     return "external";
   };
 
@@ -214,9 +276,12 @@ export function createNetworkRouter(options: NetworkRouterOptions): NetworkRoute
       requireOpen("lookup");
       const kind = classify(host);
       if (kind === "guest") {
-        // guest 侧没有 DNS（只认 localhost/IP 字面量）：交给 guest 传输自己的解析器。
-        if (guest === undefined) throw guestUnavailable(host, undefined, "lookup");
-        return guest.resolve(host);
+        // guest 侧没有系统 DNS：交给传输自己的解析器（capd `/dns-resolve`），并在这里做
+        // 单飞 + 短缓存（见 `dns-cache.ts`）。
+        const cached = guestDns;
+        if (guest === undefined || cached === null)
+          throw guestUnavailable(host, undefined, "lookup");
+        return cached.resolve(host);
       }
       if (external === undefined) {
         throw transportError(
@@ -272,6 +337,11 @@ export function createNetworkRouter(options: NetworkRouterOptions): NetworkRoute
       if (closed) return;
       closed = true;
       try {
+        guestDns?.clear();
+      } catch {
+        /* 关闭路径 best-effort */
+      }
+      try {
         guest?.close();
       } catch {
         /* 关闭路径 best-effort */
@@ -291,8 +361,8 @@ let activeRouter: NetworkRouter | null = null;
 let revision = 0;
 
 /**
- * 安装活动路由（宿主在拿到 capd 的 dataPort / 配置好 wisp 之后调用）。
- * 运行时在页面启动早期就建好，而 dataPort 与 wisp 地址晚到，所以绑定层每次建句柄时惰性取
+ * 安装活动路由（宿主在拿到 capd 的 mux 数据面 / 配置好 wisp 之后调用）。
+ * 运行时在页面启动早期就建好，而 mux 与 wisp 地址晚到，所以绑定层每次建句柄时惰性取
  * 活动路由，不重建运行时。
  */
 export function installNetworkRouter(router: NetworkRouter): () => void {

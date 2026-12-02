@@ -10,6 +10,7 @@ import { Readable } from "node:stream";
 import test from "node:test";
 
 import { installNodeFetchGlobals } from "../src/shims/fetch-globals.ts";
+import { setPageFetchFallback } from "../src/net/fallback-policy.ts";
 import {
   createNetworkRouter,
   installNetworkRouter,
@@ -34,11 +35,16 @@ function withRouter(external) {
   );
 }
 
+/** `allGuest`：wisp / tailnet 路径的形状——没有 external 传输，出网由 guest 内核负责。 */
+function withAllGuestRouter() {
+  installNetworkRouter(createNetworkRouter({ guest: transport, allGuest: true }));
+}
+
 function makeScope(browserFetch) {
   return { fetch: browserFetch };
 }
 
-test("没有 wisp（router 只有 guest）时直接用宿主 fetch", async (t) => {
+test("节点侧承载不了（只有 guest 桥、地址分类到 external）时用宿主 fetch", async (t) => {
   t.after(() => uninstallNetworkRouter());
   withRouter(undefined);
   const calls = [];
@@ -55,6 +61,58 @@ test("没有 wisp（router 只有 guest）时直接用宿主 fetch", async (t) =
   assert.deepEqual(response, { via: "browser" });
   assert.equal(undiciCalls.length, 0);
   assert.equal(calls.length, 1);
+});
+
+test("allGuest（wisp / tailnet）时所有地址都走节点，绝不悄悄落到浏览器", async (t) => {
+  t.after(() => uninstallNetworkRouter());
+  withAllGuestRouter();
+  let browserCalls = 0;
+  const scope = makeScope(async () => {
+    browserCalls += 1;
+    return { via: "browser" };
+  });
+  const undiciCalls = [];
+  installNodeFetchGlobals({
+    scope,
+    require: () => ({
+      fetch: async (input) => {
+        undiciCalls.push(input);
+        return { via: "undici" };
+      },
+    }),
+  });
+  assert.deepEqual(await scope.fetch("https://registry.npmmirror.com/lodash"), {
+    via: "undici",
+  });
+  assert.deepEqual(await scope.fetch("https://100.101.102.103:8080/x"), { via: "undici" });
+  assert.equal(browserCalls, 0, "tailnet 路径下浏览器一次都不能被当成出口");
+  assert.equal(undiciCalls.length, 2);
+});
+
+test("回退被配置禁用、节点又承载不了时如实失败（不从浏览器绕）", async (t) => {
+  t.after(() => {
+    setPageFetchFallback(true);
+    uninstallNetworkRouter();
+  });
+  withRouter(undefined);
+  setPageFetchFallback(false);
+  let browserCalls = 0;
+  const scope = makeScope(async () => {
+    browserCalls += 1;
+    return { via: "browser" };
+  });
+  installNodeFetchGlobals({
+    scope,
+    require: () => ({
+      fetch: async () => {
+        throw Object.assign(new Error("no usable transport"), {
+          code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+        });
+      },
+    }),
+  });
+  await assert.rejects(() => scope.fetch("https://api.example.test/x"), /no usable transport/u);
+  assert.equal(browserCalls, 0);
 });
 
 test("宿主 fetch 回退：请求/响应体在途时占活动计数（否则短命脚本会提前退出）", async (t) => {

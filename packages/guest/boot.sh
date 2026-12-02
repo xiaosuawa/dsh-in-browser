@@ -1,11 +1,11 @@
 #!/bin/sh
 # guest 启动脚本：补齐 node/pnpm 的绝对路径链接，然后 exec capd。
-# capd 用 `##dshweb ready {"capabilityPort":N,"dataPort":M}` 行报告两个 vsock 端口。
+# capd 用 `##dshweb ready {"capabilityPort":N,"muxPort":M}` 行报告两个 vsock 端口。
 #
 # 本脚本以 **root** 运行（VM Worker spawn 时指定 `user: "root"`）：capd 需要在 1024 以下的
-# vsock 端口监听（1017/1018，避开页面/宿主的端口抢占），而且 guest 里可能执行 `sudo node …`
-# 这类命令，root 建的文件得由 root 的 capd 读写。会话本身仍是 uid 1000（pty 由页面按默认
-# 用户 spawn）。
+# vsock 端口监听（1017 控制面 / 1019 数据面，避开页面/宿主的端口抢占），而且 guest 里可能执行
+# `sudo node …` 这类命令，root 建的文件得由 root 的 capd 读写。会话本身仍是 uid 1000（pty 由
+# 页面按默认用户 spawn）。
 
 set -e
 # kwcmd 的命令链接由 unkernel 放在 /run/kw/bin（PATH 最前）。这里补上常见的
@@ -26,11 +26,11 @@ cp /opt/dsh/bin/capd /tmp/capd
 chmod 755 /tmp/capd
 
 # 两个 vsock 端口：
-#   --vsock-port    控制面（二进制帧：文件能力 + TCP 桥的 tcp-* op）
-#   --data-port     TCP 桥数据面（裸字节流：首帧 token 行 + `OK` 应答）
-# 两者必须不同；端口号由 VM Worker 经 DSHWEB_CAP_PORT / DSHWEB_TCP_DATA_PORT 传入。
-# dataPort 必须出现在 ready 行里，VM Worker 没有它就无法建数据面连接。
+#   --vsock-port    控制面（二进制帧：文件能力 + tcp-listen/tcp-unlisten/tcp-stats）
+#   --mux-port      唯一的数据面（一条连接多路复用全部 TCP 流；旧的逐连接 token 平面已删除）
+# 两者必须不同；端口号由 VM Worker 经 DSHWEB_CAP_PORT / DSHWEB_MUX_PORT 传入。
+# muxPort 必须出现在 ready 行里，VM Worker 没有它就无法建数据面连接。
 exec /tmp/capd \
   --vsock-port "${DSHWEB_CAP_PORT:-1017}" \
-  --data-port "${DSHWEB_TCP_DATA_PORT:-1018}" \
+  --mux-port "${DSHWEB_MUX_PORT:-1019}" \
   --root /

@@ -103,7 +103,7 @@ class FakeConnection {
    * 裸 vsock 的半关闭：guest 关了 socket（FIN），capd 只把读端 EOF 传过来；客户端 readable
    * 结束，但整条 vsock 还没结束（`closed` 不 settle），之后写进来的请求被 guest 丢弃。
    *
-   * `capd-connect` 现在把 EOF 也并进 `closed`（见 `halfCloseFromServer`）；这个更底层的
+   * 预览连接器现在把 EOF 也并进 `closed`（见 `halfCloseFromServer`）；这个更底层的
    * 形状只用来测"池子的定时器也停摆"时墙钟复核能不能兜住。
    */
   peerEof() {
@@ -114,7 +114,7 @@ class FakeConnection {
     } catch {}
   }
 
-  /** `capd-connect` 交给池子的形状：对端 EOF 也并进 `closed`（池子立即回收）。 */
+  /** 预览连接器交给池子的形状：对端 EOF 也并进 `closed`（池子立即回收）。 */
   halfCloseFromServer() {
     this.peerEof();
     this.resolveClosed("closed");
@@ -565,7 +565,7 @@ test("对端 EOF 并进 closed：空闲连接在 guest 关掉时立即回收，�
   });
   try {
     assert.equal(await text(await guestFetch(connect, 43110, GET("/warm"))), "/warm");
-    // capd-connect 交给池子的形状：guest FIN → readable EOF → closed 同时 settle。
+    // 预览连接器交给池子的形状：guest FIN → readable EOF → closed 同时 settle。
     server.connections[0].halfCloseFromServer();
     await sleep(10);
     assert.equal(pool.stats.idleClosed, 1, "EOF 一到就移除，不依赖空闲定时器");

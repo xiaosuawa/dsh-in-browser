@@ -1,19 +1,19 @@
 /**
  * 页面配置变化检测：保存（`config.set`）与 restartRequired 共用这一份判断。
  *
- * 回归用例：只改 Tailscale（开关/pre-auth key/control 地址）时必须算 `network` 变化。
- * 之前的变化检测只看 wisp 的 mode/servers/routes，Tailscale 表单提交后 `changed` 为空，
- * 页面显示"已保存"但根本没写 localStorage，重启后又变回旧值。
+ * 回归用例：只改 Tailscale（开关/pre-auth key/control 地址）时必须算 `network` 变化，
+ * 否则表格提交后 `changed` 为空，页面显示"已保存"但根本没写 localStorage。
+ * 新模型（path + 正交 tailnet）下，路径、wisp 列表、fallback 子模式、出口节点任一变化
+ * 也都是网络变化。
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pageConfigChangedKeys, routesKey } from "../src/page-config.ts";
+import { pageConfigChangedKeys } from "../src/page-config.ts";
 
 const tailscale = (overrides = {}) => ({
   enabled: false,
   authKey: "",
   hostname: "",
-  exitNode: "",
   acceptRoutes: false,
   controlURL: "",
   ...overrides,
@@ -23,7 +23,13 @@ const config = (overrides = {}) => ({
   dataDiskSizeMiB: 4096,
   cpus: 2,
   memoryMiB: 2048,
-  network: { mode: "off", servers: [], routes: {}, tailscale: tailscale() },
+  network: {
+    path: "fallback",
+    wispServers: [],
+    fallbackMode: "node",
+    tailnetExitNode: "",
+    tailscale: tailscale(),
+  },
   ...overrides,
 });
 
@@ -68,19 +74,26 @@ test("changing only the pre-auth key or control URL is a network change", () => 
   assert.deepEqual(pageConfigChangedKeys(before, routed), ["network"]);
 });
 
-test("wisp server order and route object order are stable", () => {
-  const first = withNetwork(config(), { mode: "wisp", servers: ["wss://a", "wss://b"] });
-  const reordered = withNetwork(config(), { mode: "wisp", servers: ["wss://b", "wss://a"] });
-  assert.deepEqual(pageConfigChangedKeys(first, reordered), ["network"]);
+test("switching the egress path or its per-path fields is a network change", () => {
+  const before = config();
+  assert.deepEqual(
+    pageConfigChangedKeys(before, withNetwork(before, { path: "wisp", wispServers: ["wss://a"] })),
+    ["network"],
+  );
+  assert.deepEqual(pageConfigChangedKeys(before, withNetwork(before, { fallbackMode: "none" })), [
+    "network",
+  ]);
+  assert.deepEqual(
+    pageConfigChangedKeys(before, withNetwork(before, { tailnetExitNode: "my-server" })),
+    ["network"],
+  );
+});
 
-  const left = withNetwork(config(), {
-    routes: { "a.example": "http://127.0.0.1:1", "b.example": "http://127.0.0.1:2" },
-  });
-  const right = withNetwork(config(), {
-    routes: { "b.example": "http://127.0.0.1:2", "a.example": "http://127.0.0.1:1" },
-  });
-  assert.equal(routesKey(left.network.routes), routesKey(right.network.routes));
-  assert.deepEqual(pageConfigChangedKeys(left, right), []);
+test("wisp server list changes are reported (order included)", () => {
+  const first = withNetwork(config(), { path: "wisp", wispServers: ["wss://a", "wss://b"] });
+  const reordered = withNetwork(config(), { path: "wisp", wispServers: ["wss://b", "wss://a"] });
+  assert.deepEqual(pageConfigChangedKeys(first, reordered), ["network"]);
+  assert.deepEqual(pageConfigChangedKeys(first, withNetwork(first, {})), []);
 });
 
 test("several changes are reported in a stable order", () => {
@@ -90,7 +103,7 @@ test("several changes are reported in a stable order", () => {
     dataDiskSizeMiB: 8192,
     cpus: 4,
     memoryMiB: 4096,
-    network: { ...before.network, mode: "wisp", servers: ["wss://wisp.example.com/"] },
+    network: { ...before.network, path: "wisp", wispServers: ["wss://wisp.example.com/"] },
   };
   assert.deepEqual(pageConfigChangedKeys(before, after), [
     "dataDiskSizeMiB",

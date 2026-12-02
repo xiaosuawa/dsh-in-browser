@@ -103,7 +103,12 @@ export interface AsyncCapdFsHostOptions extends PathResolverOptions {
   readonly stdioHost?: FsHost;
 }
 
-/** 非批量异步请求的并发上限（capd 侧连接池 4 条，16 足够填满且不打爆队列）。 */
+/**
+ * 非批量异步请求的并发上限。
+ *
+ * 与 VM Worker 的 capability 连接池（16）对齐：装插件/解包是 16 路并发 fs，池比它小
+ * 会让多出来的调用在池门口等 5 s 后失败。
+ */
 const ASYNC_CONCURRENCY = 16;
 /** 一次 `/statv` 最多带多少个路径（与 capd 的 JSON 解析成本折中；1000 文件拆 2 次）。 */
 const MAX_STATV_BATCH_PATHS = 512;

@@ -5,17 +5,22 @@
 //! 是那个唯一真实边界，capd 是它的服务端。
 //!
 //! 传输是 **AF_VSOCK**（宿主 `vm.vsock.connect()` 直连），控制面协议是二进制帧（见
-//! `wire` 模块）；TCP 桥的数据面在第二个 vsock 端口上跑裸字节流（见 `tcp` 模块）。
+//! `wire` 模块）；TCP 的数据面是 `mux` 模块（`--mux-port`，唯一的数据面：一条 vsock
+//! 连接多路复用出站 OPEN 与入站 LISTEN/ACCEPT）。
 //!
 //! 用法：
-//!   capd --vsock-port 1017 --data-port 1018 --root /   # 生产（guest 里）
-//!   capd --tcp 127.0.0.1:1017 --root /                  # 本地/探针调试
+//!   capd --vsock-port 1017 --mux-port 1019 --root /   # 生产（guest 里）
+//!   capd --tcp 127.0.0.1:1017 --root /                # 本地/探针调试
 
 mod fs;
 mod json;
+#[cfg(target_os = "linux")]
+mod mux;
 mod ops;
 mod request;
 mod tcp;
+#[cfg(target_os = "linux")]
+mod vsock;
 mod wire;
 
 use std::io::{self, Read, Write};
@@ -25,24 +30,25 @@ const USAGE: &str = "\
 capd —— guest 侧能力守护进程
 
 用法：
-  capd --vsock-port PORT [--data-port PORT] --root DIR   # 生产（AF_VSOCK）
-  capd --tcp ADDR --root DIR                            # 本地调试（TCP，数据面不可用）
+  capd --vsock-port PORT --mux-port PORT --root DIR   # 生产（AF_VSOCK）
+  capd --tcp ADDR --root DIR                          # 本地调试（TCP，无数据面）
 
 参数：
-  --vsock-port PORT   控制面 vsock 端口（二进制帧：文件能力 + TCP 桥控制端点）
-  --data-port PORT    TCP 桥数据面 vsock 端口（需与 --vsock-port 不同；不传则数据面不可用）
-  --tcp ADDR          改用 TCP 监听（只用于宿主探针；不支持 --data-port）
+  --vsock-port PORT   控制面 vsock 端口（二进制帧：文件能力 + TCP 控制端点）
+  --mux-port PORT     多路复用数据面 vsock 端口（唯一的数据面：一条连接承载全部 TCP 流，
+                      出站 OPEN 与入站 LISTEN/ACCEPT 都走它）
+  --tcp ADDR          改用 TCP 监听（只用于宿主探针）
   --root DIR          capd 看到的根目录（生产是 /）
   -h, --help          打印这段说明
 ";
 
 /// 启动参数。
 ///
-/// 单独抽出是为了让参数解析能被 `cargo test` 覆盖：端口写错、漏值、`--tcp` 与
-/// `--data-port` 混用都不该只在真机探针里才暴露。
+/// 单独抽出是为了让参数解析能被 `cargo test` 覆盖：端口写错、漏值、控制面与数据面端口
+/// 撞车都不该只在真机探针里才暴露。
 pub struct Options {
     pub vsock_port: u32,
-    pub data_port: Option<u32>,
+    pub mux_port: Option<u32>,
     pub tcp: Option<String>,
     pub root: String,
 }
@@ -51,7 +57,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             vsock_port: 1017,
-            data_port: None,
+            mux_port: None,
             tcp: None,
             root: String::from("/"),
         }
@@ -89,34 +95,22 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
                     .ok_or_else(|| "--vsock-port requires a port number".to_string())?;
                 options.vsock_port = parse_vsock_port("--vsock-port", &raw)?;
             }
-            "--data-port" => {
+            "--mux-port" => {
                 let raw = args
                     .next()
-                    .ok_or_else(|| "--data-port requires a port number".to_string())?;
-                let port = parse_vsock_port("--data-port", &raw)?;
-                if options.tcp.is_some() {
-                    return Err(
-                        "--data-port requires AF_VSOCK; the --tcp debug mode has no data plane"
-                            .to_string(),
-                    );
-                }
+                    .ok_or_else(|| "--mux-port requires a port number".to_string())?;
+                let port = parse_vsock_port("--mux-port", &raw)?;
                 if port == options.vsock_port {
                     return Err(format!(
-                        "--data-port must differ from the control plane --vsock-port ({port})"
+                        "--mux-port must differ from the control plane --vsock-port ({port})"
                     ));
                 }
-                options.data_port = Some(port);
+                options.mux_port = Some(port);
             }
             "--tcp" => {
                 let address = args
                     .next()
                     .ok_or_else(|| "--tcp requires a listen address".to_string())?;
-                if options.data_port.is_some() {
-                    return Err(
-                        "--data-port requires AF_VSOCK; the --tcp debug mode has no data plane"
-                            .to_string(),
-                    );
-                }
                 options.tcp = Some(address);
             }
             "--root" => {
@@ -127,12 +121,6 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             "--help" | "-h" => return Ok(Command::Help),
             other => return Err(format!("unknown argument {other} (see --help)")),
         }
-    }
-    // --tcp 放在 --data-port 之后时，最后再校验一次两者互斥。
-    if options.tcp.is_some() && options.data_port.is_some() {
-        return Err(
-            "--data-port requires AF_VSOCK; the --tcp debug mode has no data plane".to_string(),
-        );
     }
     Ok(Command::Run(options))
 }
@@ -169,20 +157,19 @@ fn main() {
     let tcp = tcp::TcpService::new();
     match options.tcp {
         Some(address) => serve_tcp(&address, workspace, fds, tcp),
-        None => serve_vsock(options.vsock_port, options.data_port, workspace, fds, tcp),
+        None => serve_vsock(options.vsock_port, options.mux_port, workspace, fds, tcp),
     }
 }
 
 /// VM Worker 只认这一行（`vm-worker.ts` 的 recordGuestLine）。
 ///
-/// `dataPort` 只在起了数据面时出现；VM Worker 读它建数据面连接，读不到就按不可用报错。
-fn ready(port: u32, data_port: Option<u32>) {
-    match data_port {
-        Some(data_port) => {
-            println!("##dshweb ready {{\"capabilityPort\":{port},\"dataPort\":{data_port}}}")
-        }
-        None => println!("##dshweb ready {{\"capabilityPort\":{port}}}"),
-    }
+/// `muxPort` 只在起了多路复用数据面时出现（它是唯一的数据面）。
+fn ready(port: u32, mux_port: Option<u32>) {
+    let extra = match mux_port {
+        Some(mux_port) => format!(",\"muxPort\":{mux_port}"),
+        None => String::new(),
+    };
+    println!("##dshweb ready {{\"capabilityPort\":{port}{extra}}}");
     let _ = io::stdout().flush();
 }
 
@@ -227,12 +214,12 @@ fn serve_tcp(
 #[cfg(target_os = "linux")]
 fn serve_vsock(
     port: u32,
-    data_port: Option<u32>,
+    mux_port: Option<u32>,
     workspace: Arc<fs::Workspace>,
     fds: Arc<fs::RealmFds>,
     tcp: Arc<tcp::TcpService>,
 ) {
-    let listener = match tcp::bind_vsock(port) {
+    let listener = match vsock::bind_vsock(port) {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("capd: failed to bind vsock:{port}: {error}");
@@ -241,22 +228,19 @@ fn serve_vsock(
     };
     eprintln!("capd: listening on AF_VSOCK :{port}");
 
-    // 数据面必须在 ready 之前起来：页面拿到端口就该能连，否则第一批 connect 会
-    // 因为"没有数据面"被 ENODEV 拒掉。
-    if let Some(data_port) = data_port {
-        if let Err(error) = tcp.start_data(data_port) {
-            eprintln!(
-                "capd: failed to start the TCP bridge data plane on vsock:{data_port}: {error}"
-            );
+    // 数据面必须在 ready 之前起来：页面拿到端口就该能连，否则第一批连接会
+    // 因为"没有数据面"被拒掉。
+    if let Some(mux_port) = mux_port {
+        if let Err(error) = mux::start(mux_port, Arc::clone(&tcp)) {
+            eprintln!("capd: failed to start the mux data plane on vsock:{mux_port}: {error}");
             std::process::exit(1);
         }
-        eprintln!("capd: TCP bridge data plane listening on AF_VSOCK :{data_port}");
-        tcp.spawn_reaper();
+        eprintln!("capd: mux data plane listening on AF_VSOCK :{mux_port}");
     }
 
-    ready(port, data_port);
+    ready(port, mux_port);
     loop {
-        match tcp::accept_vsock(&listener) {
+        match vsock::accept_vsock(&listener) {
             Ok(stream) => {
                 let workspace = Arc::clone(&workspace);
                 let fds = Arc::clone(&fds);
@@ -271,7 +255,7 @@ fn serve_vsock(
 #[cfg(not(target_os = "linux"))]
 fn serve_vsock(
     _port: u32,
-    _data_port: Option<u32>,
+    _mux_port: Option<u32>,
     _workspace: Arc<fs::Workspace>,
     _fds: Arc<fs::RealmFds>,
     _tcp: Arc<tcp::TcpService>,
@@ -311,7 +295,7 @@ fn handle_connection<S: Read + Write>(
                 continue;
             }
         };
-        let reply = if tcp::is_tcp_op(request.op) {
+        let reply = if request.op == ops::Op::DnsResolve || tcp::is_tcp_op(request.op) {
             tcp.handle(&request)
         } else {
             fs::handle(&workspace, &realm_fds, &request)
@@ -343,23 +327,23 @@ mod tests {
     fn defaults_match_production() {
         let options = parse_run(&[]);
         assert_eq!(options.vsock_port, 1017);
-        assert_eq!(options.data_port, None);
+        assert_eq!(options.mux_port, None);
         assert_eq!(options.tcp, None);
         assert_eq!(options.root, "/");
     }
 
     #[test]
-    fn parses_vsock_and_data_ports() {
+    fn parses_vsock_and_mux_ports() {
         let options = parse_run(&[
             "--vsock-port",
             "43120",
-            "--data-port",
+            "--mux-port",
             "43121",
             "--root",
             "/",
         ]);
         assert_eq!(options.vsock_port, 43120);
-        assert_eq!(options.data_port, Some(43121));
+        assert_eq!(options.mux_port, Some(43121));
         assert_eq!(options.root, "/");
     }
 
@@ -372,33 +356,37 @@ mod tests {
     #[test]
     fn rejects_missing_values() {
         assert!(parse(&["--vsock-port"]).is_err());
-        assert!(parse(&["--data-port"]).is_err());
+        assert!(parse(&["--mux-port"]).is_err());
         assert!(parse(&["--tcp"]).is_err());
         assert!(parse(&["--root"]).is_err());
     }
 
     #[test]
     fn rejects_bad_ports() {
-        assert!(parse(&["--data-port", "0"]).is_err());
-        assert!(parse(&["--data-port", "abc"]).is_err());
-        assert!(parse(&["--data-port", "4294967295"]).is_err());
+        assert!(parse(&["--mux-port", "0"]).is_err());
+        assert!(parse(&["--mux-port", "abc"]).is_err());
+        assert!(parse(&["--mux-port", "4294967295"]).is_err());
         assert!(parse(&["--vsock-port", "0"]).is_err());
     }
 
     #[test]
-    fn rejects_same_control_and_data_port() {
+    fn rejects_same_control_and_mux_port() {
         // 同一个 vsock 端口既 listen 控制面又 listen 数据面必然 bind 冲突：提前报出来。
-        assert!(parse(&["--vsock-port", "43110", "--data-port", "43110"]).is_err());
+        assert!(parse(&["--vsock-port", "43110", "--mux-port", "43110"]).is_err());
     }
 
     #[test]
-    fn data_port_requires_af_vsock() {
-        assert!(parse(&["--tcp", "127.0.0.1:43110", "--data-port", "43111"]).is_err());
-        assert!(parse(&["--data-port", "43111", "--tcp", "127.0.0.1:43110"]).is_err());
-        // 只有 --tcp 是合法的本地调试模式。
+    fn tcp_debug_mode_parses() {
+        // 只有 --tcp 是合法的本地调试模式（没有 vsock，也就没有 mux 数据面）。
         let options = parse_run(&["--tcp", "127.0.0.1:43110"]);
         assert_eq!(options.tcp.as_deref(), Some("127.0.0.1:43110"));
-        assert_eq!(options.data_port, None);
+        assert_eq!(options.mux_port, None);
+    }
+
+    #[test]
+    fn data_port_is_gone() {
+        // 旧 token 数据面已删除：它不能再被当成"未知参数"混进来之后又静默生效。
+        assert!(parse(&["--data-port", "43111"]).is_err());
     }
 
     #[test]

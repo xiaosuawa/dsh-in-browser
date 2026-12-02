@@ -1,53 +1,66 @@
 /**
- * guest 网络后端的组装：
- *   - `wisp`：真 TCP（有服务器时）；
- *   - `fetchRoutes`：没有 wisp（或与 wisp 并存）时，把指定 host 的**明文 HTTP:80** 用页面
- *     fetch 代答，其它名字/连接一律拒绝。这是 guest 侧唯一的"无 wisp 回退"，只覆盖 HTTP；
- *   - `tailscale`：加入 tailnet（unkernel 的 Tailscale 节点跑在**宿主侧**，经 DERP 中继
- *     WireGuard，不需要 UDP）。tailnet 之外的流量仍旧走 `backend`，所以它可以单独存在
- *     （此时 `servers` 为空：非 tailnet 连接如实失败 "wisp server unavailable"）。
+ * guest 网络后端的组装（`network.path` 三选一 + 正交的 tailnet）。
+ *
+ *   - `wisp`：真 TCP（wisp 服务器）；tailnet 可共存，tailnet 之外的流量走 wisp。
+ *   - `tailnet`：不配 wisp backend（`servers: []`，非 tailnet 流量如实失败），
+ *     tailscale 必须带 `exitNode`——所有公网流量经出口节点，DNS 也走它。
+ *   - `fallback`：guest 没有公网 backend；只有启用 tailnet 时才装 NIC（tailnet 内可达），
+ *     没有 tailnet 就完全不装网卡（真没网络）。公网由 node 侧的浏览器回退负责。
  *
  * 内核固定跑在内层 Worker（`createKernel({ worker: true, shared: true })`），只收**纯数据**
  * 的 spec：`NetBackend` 对象不能跨线程，所以这里只产出 spec，由内层 Worker 自己
- * `wispBackend` + `fetchRoutes`。
+ * `wispBackend`。
  */
 import type { NetSpec, TailscaleSpec } from "unkernel/web";
 
+export type GuestNetworkPath = "wisp" | "tailnet" | "fallback";
+
 export interface GuestNetworkSpecOptions {
-  readonly servers: readonly string[];
-  /**
-   * `host → baseURL` 的明文 HTTP 路由表（unkernel `fetchRoutes`）。
-   * 没有 wisp 时只靠它出网；只有 HTTP:80 生效。
-   */
-  readonly routes?: Readonly<Record<string, string>>;
-  /** 加入 tailnet（`NetSpec.tailscale`）；事件由 `createKernel` 的 `onTailscale` 收。 */
+  readonly path: GuestNetworkPath;
+  /** `path === "wisp"`：至少一个服务器。 */
+  readonly wispServers?: readonly string[];
+  /** `path === "tailnet"`：出口节点（设备名或 100.x）。 */
+  readonly tailnetExitNode?: string;
+  /** 任何路径下都可以启用；缺省 = 不加入 tailnet。 */
   readonly tailscale?: TailscaleSpec;
 }
 
 /**
  * 创建内核用的网络 spec（纯数据，能跨线程）。
  *
- * unkernel `buildNet` 对 `backend.kind === "wisp"` 的 routes 走 `fetchRoutes`：没有 wisp 时
- * 只有路由表里的名字能用，且仅 HTTP:80；其它名字/连接如实失败。
+ * @returns `null` = 不装 NIC（`fallback` 且没开 tailnet 的"彻底没网络"）。
+ * @throws 配置自相矛盾（wisp 路径没有服务器、tailnet 路径没有出口节点）时，启动失败并
+ *   写清缺什么——不能悄悄降级成另一种网络。
  */
-export function createGuestNetworkSpec(options: GuestNetworkSpecOptions): NetSpec {
-  const servers = [...options.servers];
-  const routes = Object.entries(options.routes ?? {}).filter(
-    ([host, base]) => host !== "" && base !== "",
-  );
-  if (servers.length === 0 && routes.length === 0 && options.tailscale === undefined) {
-    throw new Error(
-      "guest network needs at least one wisp server, one fetch route or a tailnet; " +
-        "with none of them the guest would silently have no network",
-    );
+export function createGuestNetworkSpec(options: GuestNetworkSpecOptions): NetSpec | null {
+  const tailscale = options.tailscale;
+  if (options.path === "wisp") {
+    const servers = [...(options.wispServers ?? [])].filter((server) => server !== "");
+    if (servers.length === 0) {
+      throw new Error("network.path is 'wisp' but no wisp server is configured");
+    }
+    return {
+      kind: "net",
+      backend: { kind: "wisp", servers },
+      ...(tailscale === undefined ? {} : { tailscale }),
+    };
   }
-  return {
-    kind: "net",
-    backend: {
-      kind: "wisp",
-      servers,
-      ...(routes.length === 0 ? {} : { routes: Object.fromEntries(routes) }),
-    },
-    ...(options.tailscale === undefined ? {} : { tailscale: options.tailscale }),
-  };
+  if (options.path === "tailnet") {
+    if (tailscale === undefined) {
+      throw new Error("network.path is 'tailnet' but tailscale is not enabled");
+    }
+    const exitNode = options.tailnetExitNode?.trim() ?? "";
+    if (exitNode === "") {
+      throw new Error("network.path is 'tailnet' but no exit node is configured");
+    }
+    return {
+      kind: "net",
+      // 没有 wisp：非 tailnet 流量由内核拒绝（不会悄悄从别的通道出去）。
+      backend: { kind: "wisp", servers: [] },
+      tailscale: { ...tailscale, exitNode },
+    };
+  }
+  // fallback：只有 tailnet 时才需要网卡；没有 tailnet 就完全不装 NIC。
+  if (tailscale === undefined) return null;
+  return { kind: "net", backend: { kind: "wisp", servers: [] }, tailscale };
 }

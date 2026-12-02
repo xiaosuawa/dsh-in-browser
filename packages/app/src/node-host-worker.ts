@@ -33,7 +33,7 @@ const DSH_SCOPE = "@deepseek-ai";
  * 子进程自己的 capability 客户端（boot 帧 `capPort` 接上后就绪）。
  *
  * 网络没有独立控制通道：capd 的 `tcp-*` 本来就是控制端口上的 JSON，直接走这个客户端；
- * 数据面由 `openData(token)` 经 Broker 转交给 VM。
+ * 数据面由 `openMux()` 经 Broker 转交给 VM（一条连接多路复用全部 TCP 流）。
  */
 let capabilityClient: DshCapabilityClient | null = null;
 

@@ -106,17 +106,13 @@ export interface DshCapabilityClient {
   /** 同步 lane 单次能带的 body 上限（字节）：fs 宿主按它把大 write 分片。 */
   readonly syncBodyLimit: number;
   /**
-   * 打开一条 capd TCP 数据面连接：返回运行时侧的 MessagePort。
+   * 打开一条**多路复用**数据面（capd `--mux-port`）：一个运行时一条，之后所有
+   * `net.connect`/`net.Server.listen` 都在它上面开流（帧由 node 运行时自己编解码）。
    *
-   * 调用前必须已经用 `tcp-connect` / `tcp-accept` 拿到 token；
-   * Broker 只把这条端口的另一端转交给 VM Worker，之后 VM 在 vsock 数据端口上做
-   * `token\n → OK\n` 握手并把字节流管道过来。首帧是 `{t:"open-ok"}` 或
-   * `{t:"open-error"}`（见 `@dshweb/runtime/protocol` 的 `NetDataFrame`）。
-   *
-   * 这个方法**不等待** open-ok（调用方在端口上自己收；超时/清理也由调用方负责），
-   * 因为它不依赖任何 Duplex 实现，node-runtime 的适配层在这里上面套 `node:stream`。
+   * 不等待任何握手：VM Worker 把端口接到 capd 的 mux vsock 上；打不开时会在端口上回一帧
+   * `stream=0` 的 mux ERROR，客户端据此让整条链路失败。
    */
-  openData(token: string): MessagePort;
+  openMux(): MessagePort;
   /** 是否已经拿到 Broker 端口（主客户端在页面投递之后才为 true）。 */
   readonly connected: boolean;
   /** 本客户端两条 lane 的只读诊断（p50/p95/p99、超时次数）。 */
@@ -338,17 +334,10 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
     }
   };
 
-  const openData: DshCapabilityClient["openData"] = (token) => {
+  const openMux: DshCapabilityClient["openMux"] = () => {
     const target = requirePort();
-    if (typeof token !== "string" || token === "") {
-      throw Object.assign(new Error("openData: token must be a non-empty string"), {
-        code: "EINVAL",
-      });
-    }
     const channel = new MessageChannel();
-    target.postMessage({ type: "net-open", id: nextId++, token, port: channel.port2 }, [
-      channel.port2,
-    ]);
+    target.postMessage({ type: "net-mux", id: nextId++, port: channel.port2 }, [channel.port2]);
     return channel.port1;
   };
 
@@ -359,7 +348,7 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
     get syncBodyLimit(): number {
       return Math.max(0, dataBytes - SYNC_FRAME_RESERVE_BYTES);
     },
-    openData,
+    openMux,
     get connected(): boolean {
       return port !== null;
     },
