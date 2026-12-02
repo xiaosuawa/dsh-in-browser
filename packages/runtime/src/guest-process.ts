@@ -18,6 +18,7 @@ import {
   encodeWireResponse,
   WIRE_HEADER_BYTES,
 } from "./capability/wire.ts";
+import { signalNameOf } from "./signals.ts";
 
 /** 单条流最多缓冲的字节数（超过按 Node `maxBuffer` 语义杀掉并报 ENOBUFS，不静默截断）。 */
 const MAX_STREAM_BYTES = 8 * 1024 * 1024;
@@ -274,7 +275,7 @@ function createEntry(sub: Subprocess, log: (message: string) => void): ProcEntry
         end.type === "exit"
           ? { code: end.code, signal: null }
           : end.type === "signal"
-            ? { code: null, signal: String(end.signal) }
+            ? { code: null, signal: signalNameOf(end.signal) }
             : { code: null, signal: null };
       // ended 只在两条流读到 EXIT 后 settle；再 pumpDone 兜底一下，确保尾部数据进缓冲。
       // 退出本身不唤醒 waiters（见 ProcEntry.waiters 的说明）。

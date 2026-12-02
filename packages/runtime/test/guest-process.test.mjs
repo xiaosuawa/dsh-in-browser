@@ -206,6 +206,21 @@ test("proc-kill：信号真的送到 guest 进程", async () => {
   assert.deepEqual(killer.signals, ["SIGKILL"]);
 });
 
+test("被信号杀死的进程：wait 带回 Node 语义的信号名（不是数字字符串）", async () => {
+  const service = createGuestProcessService();
+  const killer = makeSub({ pid: 12, exit: { type: "signal", signal: 15 } });
+  const vm = vmWith({ calls: [], impl: () => Promise.resolve(killer.sub) });
+  await service.handleWire(vm, frameFor("proc-spawn", { cmd: "/bin/sleep", args: ["60"] }));
+  await tick(10);
+  const { body } = decodeReply(
+    await service.handleWire(vm, frameFor("proc-wait", { id: 12, timeoutMs: 50 })),
+  );
+  assert.equal(body.exited, true);
+  assert.equal(body.code, null);
+  // `"15"` 会让 execa 的 `signalsByName["15"].description` 抛 TypeError。
+  assert.equal(body.signal, "SIGTERM");
+});
+
 test("参数是 JSON：坏形状回 EINVAL，非 proc op 回 ENOENT（不静默降级）", async () => {
   const service = createGuestProcessService();
   const badArgs = decodeReply(

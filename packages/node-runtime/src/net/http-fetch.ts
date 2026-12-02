@@ -8,6 +8,8 @@
  * 限制（如实写在错误里，不静默成功）：
  *   - 只有 HTTP/1.1 语义子集：没有 upgrade/WebSocket、没有 HTTP/2、`Agent`/keep-alive 不生效；
  *   - 请求体会被缓冲到 `end()` 再发；响应头受浏览器 CORS 白名单约束（目标必须允许页面来源）；
+ *   - 浏览器不给 3xx：`redirect: "manual"` 只返回 opaque redirect（status 0、无头、无 body），
+ *     因此遇到它必须用 `follow` 再发一次（见 `dispatch`），否则调用方拿到的是"空 200"；
  *   - `Host`/`User-Agent` 由浏览器决定，无法透传。
  */
 
@@ -44,6 +46,8 @@ interface HeadersLike {
 interface ResponseLike {
   readonly status: number;
   readonly statusText?: string;
+  /** 浏览器 fetch 的 `Response.type`：`"basic" | "cors" | "opaque" | "opaqueredirect"`。 */
+  readonly type?: string;
   readonly headers: HeadersLike;
   readonly body: unknown;
 }
@@ -362,13 +366,32 @@ function createFetchRequest(normalized: NormalizedRequest, deps: FetchRequestDep
       }
       const body =
         chunks.length > 0 && method !== "GET" && method !== "HEAD" ? concat(chunks) : undefined;
-      const response = (await deps.fetch(url.toString(), {
+      const init: Record<string, unknown> = {
         method,
         headers,
         ...(body === undefined ? {} : { body }),
+        // 浏览器的 `manual` 对 3xx 只给 opaque redirect（status 0、无头、无 body），只有
+        // Node/undici 才还原 3xx；真正的跟随在下面那次重发里做。
         redirect: "manual",
         ...(controller === null ? {} : { signal: controller.signal }),
-      })) as ResponseLike;
+      };
+      let response = (await deps.fetch(url.toString(), init)) as ResponseLike;
+      if (response.type === "opaqueredirect") {
+        // 3xx 的状态与 `Location` 被浏览器藏起来了，没法自己拼下一跳，只能让浏览器跟随。
+        // 跨源跳转的 CORS 由浏览器在整条链上逐跳检查，与普通 fetch 一致。
+        response = (await deps.fetch(url.toString(), {
+          ...init,
+          redirect: "follow",
+        })) as ResponseLike;
+      }
+      if (response.type === "opaque" || response.status === 0) {
+        // no-cors / 无 CORS 头的响应：body 永远读不到。合成一个"空 200"会让调用方把它
+        // 当真实响应体（pnpm 的 tarball 完整性校验就是这么失败的），宁可如实报错。
+        throw new TypeError(
+          "the page fetch returned an opaque response: the target does not allow this origin " +
+            "(CORS), or the request could not be read",
+        );
+      }
       if (destroyed) {
         settleActivity();
         return;

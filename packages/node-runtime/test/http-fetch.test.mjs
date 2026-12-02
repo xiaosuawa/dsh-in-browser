@@ -245,3 +245,62 @@ test("宿主 fetch 失败时抛出可区分的 ERR_FETCH_FALLBACK", async (t) =>
     (error) => error.code === "ERR_FETCH_FALLBACK" && /CORS/u.test(error.message),
   );
 });
+
+test("浏览器把 3xx 变成 opaque redirect 时，回退层按 follow 再发一次拿到真 body", async (t) => {
+  t.after(() => uninstallNetworkRouter());
+  uninstallNetworkRouter();
+  const { httpsModule, requireFn } = makeModules();
+  const redirects = [];
+  installHttpFetchFallback({
+    require: requireFn,
+    fetch: async (_url, init) => {
+      redirects.push(init.redirect);
+      if (init.redirect === "manual") {
+        // Chromium：cross-origin 3xx 的 manual 语义就是 status 0 / 无头 / 无 body。
+        return {
+          status: 0,
+          statusText: "",
+          type: "opaqueredirect",
+          headers: { forEach() {} },
+          body: null,
+        };
+      }
+      return responseWith("tarball");
+    },
+  });
+  const request = httpsModule.request({ hostname: "registry.example.test", path: "/pkg.tgz" });
+  request.end();
+  const response = await new Promise((resolve, reject) => {
+    request.on("response", resolve);
+    request.on("error", reject);
+  });
+  assert.deepEqual(redirects, ["manual", "follow"]);
+  assert.equal(response.statusCode, 201);
+  assert.equal(await collect(response), "tarball");
+});
+
+test("opaque 响应（无 CORS）不能伪装成空 200", async (t) => {
+  t.after(() => uninstallNetworkRouter());
+  uninstallNetworkRouter();
+  const { httpsModule, requireFn } = makeModules();
+  installHttpFetchFallback({
+    require: requireFn,
+    fetch: async () => ({
+      status: 0,
+      statusText: "",
+      type: "opaque",
+      headers: { forEach() {} },
+      body: null,
+    }),
+  });
+  const request = httpsModule.request({ hostname: "cdn.example.test", path: "/pkg.tgz" });
+  request.end();
+  await assert.rejects(
+    () =>
+      new Promise((resolve, reject) => {
+        request.on("response", resolve);
+        request.on("error", reject);
+      }),
+    (error) => error.code === "ERR_FETCH_FALLBACK" && /opaque/u.test(error.message),
+  );
+});
