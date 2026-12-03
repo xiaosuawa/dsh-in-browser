@@ -1499,7 +1499,8 @@ function handleTerminalOpen(message: Extract<MainToWorker, { type: "terminal-ope
         env: {
           TERM: "xterm-256color",
           HOME: "/root",
-          PATH: "/run/kw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          // `/opt/dsh/bin` 里有 `dsh`（官方 CLI 分发器）与镜像自带工具：抢救终端也要能用。
+          PATH: "/run/kw/bin:/opt/dsh/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
           // 交互式 shell 的提示符：显式给一个，别依赖发行版默认（busybox 的默认提示符
           // 在非登录 shell 里常常就是 "$"，看不出 cwd）。
           PS1: "\\w \\$ ",
@@ -1898,6 +1899,24 @@ async function prepareNodeCommandLinks(): Promise<void> {
       "DSHWEB_BASH_WRAPPER",
       "chmod 0755 /bin/bash",
     ].join("\n"),
+    { user: "root" },
+  );
+}
+
+/**
+ * 把镜像里的 `dsh` 分发器链接到两个常见 PATH 位置。
+ *
+ * 必须等 `/opt/dsh` 挂载之后再调用：`prepareNodeCommandLinks` 在挂载前跑（node 的软链
+ * 允许目标后出现），而 `dsh` 的判据就是镜像里真的有 `bin/dsh`。capd exec 的 PATH 已含
+ * `/opt/dsh/bin`；`vm.exec`、抢救终端和 DSH 终端则按 `/usr/local/bin` 找命令。
+ * 旧镜像没有这个文件时保持安静：命令不存在本身就是诚实的失败，不该挡住启动。
+ */
+async function linkDshCommand(): Promise<void> {
+  await sh(
+    "if [ -x /opt/dsh/bin/dsh ]; then " +
+      "ln -sfn /opt/dsh/bin/dsh /usr/local/bin/dsh && " +
+      "ln -sfn /opt/dsh/bin/dsh /usr/bin/dsh; " +
+      "fi",
     { user: "root" },
   );
 }
@@ -2389,6 +2408,8 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   // `/opt/dsh` 必须先挂上：boot.sh 就在那块盘里，spawn 时 `/bin/sh` 要能打开它。
   progress("挂载 /opt/dsh");
   await mountOptDsh();
+  // 镜像挂上之后 `bin/dsh` 才可见：补 PATH 上的两条软链（`vm.exec`/终端不经过 capd 的 PATH）。
+  await linkDshCommand();
   // 数据盘挂载与 capd 启动**并行**：boot.sh/capd 只依赖 /opt/dsh，不碰 /data；
   // DSH 的 profile/HOME 在 machineReady 之后才被访问，不必挡在 capd 前面。
   progress("挂载数据盘");

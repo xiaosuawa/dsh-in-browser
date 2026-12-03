@@ -8,6 +8,7 @@
  *
  *   <image>/bin/capd            静态 musl，`boot.sh` exec 它
  *   <image>/bin/xdg-user-dir    Alpine 没有 xdg-utils，DSH 的目录选择器会调它
+ *   <image>/bin/dsh             `dsh` CLI 分发器（官方 bin.js + 数据盘 home）
  *   <image>/dshweb/boot.sh      guest 启动脚本
  *   <image>/dshweb/*.patch.yml  启动 overlay patch：插入 @dshweb/* 插件行
  *   <image>/node_modules/@dshweb/{status,preview,files}/   我们自己的 DSH client 插件
@@ -42,11 +43,23 @@ export interface ExtrasResult {
   skipped: string[];
 }
 
-/** 启动层单文件：`source` → 镜像里的 `path`。 */
-const EXTRAS_FILES: ReadonlyArray<{ source: string; path: string }> = [
-  { source: CAPD_PATH, path: "bin/capd" },
-  { source: join(REPO, "packages", "guest", "xdg-user-dir.sh"), path: "bin/xdg-user-dir" },
-  { source: join(REPO, "packages", "guest", "boot.sh"), path: "dshweb/boot.sh" },
+/** 启动层单文件：`source` → 镜像里的 `path`（`mode` 缺省沿用来源权限）。 */
+interface ExtrasFile {
+  readonly source: string;
+  readonly path: string;
+  readonly mode?: number;
+}
+
+const EXTRAS_FILES: ReadonlyArray<ExtrasFile> = [
+  { source: CAPD_PATH, path: "bin/capd", mode: 0o755 },
+  {
+    source: join(REPO, "packages", "guest", "xdg-user-dir.sh"),
+    path: "bin/xdg-user-dir",
+    mode: 0o755,
+  },
+  // 真安装里 `dsh` 是 npm 的 bin 链接；这里由分发器补上 CLI 入口与数据盘 home。
+  { source: join(REPO, "packages", "guest", "dsh.sh"), path: "bin/dsh", mode: 0o755 },
+  { source: join(REPO, "packages", "guest", "boot.sh"), path: "dshweb/boot.sh", mode: 0o644 },
 ];
 
 /**
@@ -66,7 +79,7 @@ const EXTRAS_PACKAGES: ReadonlyArray<{ source: string; path: string }> = [
  * 为什么要单独摆一份到 `dshweb/`：启动器把它当 `--patch` overlay 传给 `runProfile`
  * （见各插件 README 的「启用接线」），路径不依赖 npm 树里包的位置。
  */
-const EXTRAS_PATCHES: ReadonlyArray<{ source: string; path: string }> = [
+const EXTRAS_PATCHES: ReadonlyArray<ExtrasFile> = [
   {
     source: join(REPO, "packages", "image", "office.patch.yml"),
     path: "dshweb/office.patch.yml",
@@ -568,6 +581,8 @@ export async function installGuestExtras(
     const target = join(imageDir, extra.path);
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(extra.source, target);
+    // 显式设权限：git 只记录 644/755，而 bin 里的脚本必须可执行（Windows 检出没有执行位）。
+    if (extra.mode !== undefined) chmodSync(target, extra.mode);
     copied.push(extra.path);
   }
 

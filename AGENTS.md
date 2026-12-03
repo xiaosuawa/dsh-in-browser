@@ -23,7 +23,7 @@ packages/
   node-runtime/   Node inside the browser: vendored Node 24 lib + bindings facade + module loader
   capd/           Rust guest daemon (aarch64-musl), fs capability + AF_VSOCK
   image/          Image directory (dist/image = /opt/dsh) + index/erofs + build/probe
-  guest/          guest startup scripts boot.sh / xdg-user-dir.sh
+  guest/          guest startup scripts boot.sh / xdg-user-dir.sh / dsh.sh
   page-config/    shared page startup config (draft/validation/settings form) used by plugin-status and the rescue panel
   tools/          development-time tooling
 ```
@@ -224,6 +224,7 @@ src/
   - fd virtualization: capd `/fd-open` allocates numbers per realm starting at 3; the host has one `FdTable` per runtime (`fd = (ownerTag << 24) | index`); `close` on a local backing (tree/proc/stdio) must first be handled by the backing and only then delete the table entry.
   - finishing and cookies: extract `http://127.0.0.1:<port>/?token=…` from stdout; establish the session from the first hop's 303 + `Set-Cookie`; patching DSH to fix forbidden headers (`Host`, `Set-Cookie`) is forbidden, and the fix stays in `shims/web-globals.ts`.
   - `/usr/bin/node` is the kwbox wrapper; `process.versions`' `nbytes`/`merve` match the pinned Node `24.22.3` (`amaro`/`sqlite` are deliberately omitted).
+  - **the guest `dsh` command** is a dispatcher in the image (`packages/guest/dsh.sh` → `/opt/dsh/bin/dsh`), not a second launcher: it writes a tiny `/tmp/.dshweb-dsh-cli.<uid>.mjs` that imports the official `bin.js` by absolute path and calls its exported `runCli()`, then execs `/usr/bin/node` on it with `DSH_HOME=/data/dshhome` and the launcher PATH; `linkDshCommand` (after `/opt/dsh` is mounted) also links it into `/usr/local/bin` and `/usr/bin`. The indirection exists because the official `bin.js` self-run (`import.meta.main` + relative dynamic import of `.dsh-chunks`) does not settle when the entry itself is the read-only-tree path; `runCli()` keeps the official argv/exit semantics. The web shell still boots DSH through the managed child runtime; the dispatcher exists so terminal/bash-tool commands (`dsh --version`, `dsh plugin --profile web …`, `dsh --dump-config`, `dsh headless …`) read the same tree, home and profile as the running instance. Do not route the launcher through it: the managed launch registry is keyed by `exec.script` = `bin.js`.
 
 ---
 
@@ -315,6 +316,6 @@ Constraints:
 2. `http2` loads, but real frames/nghttp2 report unavailable.
 3. `crypto` asymmetric and TLS server are stubs; `zlib` zstd encoding emits store frames and brotli is decompression only. The TLS client supports the three `tls.connect` call forms and `new TLSSocket(stream)`; without a server name it does not handshake and errors on use.
 4. WebSocket supports only single frames (continuation frames are dropped); AsyncLocalStorage is an approximate context.
-5. `packages/guest` contains only `boot.sh` and `xdg-user-dir.sh`.
+5. `packages/guest` contains only `boot.sh`, `xdg-user-dir.sh` and `dsh.sh`.
 6. `worker_threads` supports file paths and `{eval: true}` (`__filename` is `[worker eval]`, and `execArgv` containing `--input-type=module` executes as ESM); it does not support spawning threads inside a thread (`ERR_THREAD_SPAWN_UNSUPPORTED`), `data:` URLs, `postMessageToThread`, `receiveMessageOnPort` or `BroadcastChannel`.
 7. The network stack does not support IPv6, UDP, unix sockets, TLS server or HTTP/2 yet.

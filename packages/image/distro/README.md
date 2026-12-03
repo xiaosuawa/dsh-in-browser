@@ -7,7 +7,7 @@
 
 - 上游 release 的 Alpine 只有 busybox sh；DSH 的 bash 工具/终端需要真 bash。
 - bash/bubblewrap 作为 apk 装进 distro rootfs（`/bin/bash`、`/usr/bin/bwrap`），镜像树只保留
-  capd / xdg-user-dir / boot.sh。VM Worker 的 `/bin/bash` wrapper 会先检测 `BASH_VERSINFO`，
+  capd / xdg-user-dir / dsh / boot.sh。VM Worker 的 `/bin/bash` wrapper 会先检测 `BASH_VERSINFO`，
   真 bash 存在时不覆盖；旧版本留在数据盘 overlay upper 层（`/data/distros/*/upper/bin/bash`）
   的 wrapper 会在每次冷启动时按标记清掉，否则它会把镜像里的真 bash 一直遮住。
 - **pnpm 10 也在 distro rootfs**（不是 `/opt/dsh` 树容器）：它是系统级命令，按 npm 全局布局

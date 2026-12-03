@@ -3,6 +3,6 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "进镜像的 guest 侧内容：boot.sh（补 node/pnpm 绝对路径链接、exec capd）",
+  "description": "进镜像的 guest 侧内容：boot.sh（补 node/pnpm 绝对路径链接、exec capd）、dsh.sh（guest 的 dsh CLI 分发器）、xdg-user-dir.sh",
   "license": "GPL-3.0-or-later"
 }

@@ -36,3 +36,23 @@ test("a swallowed exit sentinel still exits with the requested code", async ({ s
   const result = await session.exec(`/run/kw/bin/node -e "${script}"`);
   expect(result.code).toBe(6);
 });
+
+test("exposes the official dsh CLI on the data-disk home", async ({ session }) => {
+  // 真安装把 npm bin 链接到 PATH；镜像里由 /opt/dsh/bin/dsh 分发器补上，两个常见
+  // PATH 位置（capd exec 的 /opt/dsh/bin 与 vm.exec 的 /usr/local/bin）都要能解析。
+  const version = await session.exec("dsh --version");
+  expect(version.error).toBeUndefined();
+  expect(version.code).toBe(0);
+  expect(version.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/u);
+
+  // `--dump-config` 只组合 profile、不挂载树：能成功说明 CLI 读到了 Web 实例
+  // `$DSH_HOME/profiles/web`（同一个数据盘 home），而不是在会话用户的 ~/.dsh 里新建一棵。
+  const dump = await session.exec("dsh --profile web --dump-config");
+  expect(dump.error).toBeUndefined();
+  expect(dump.code).toBe(0);
+  expect(dump.stdout).toContain("@deepseek-ai/dsh-base");
+  const leaked = await session.exec(
+    'for dir in /root/.dsh /data/home/.dsh /home/user/.dsh; do [ -e "$dir" ] && echo "leaked $dir"; done; echo done',
+  );
+  expect(leaked.stdout).not.toContain("leaked");
+});
