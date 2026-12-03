@@ -784,7 +784,13 @@ export class MuxConnection {
 
   #onOpenErr(frame: MuxFrame): void {
     const pending = this.#pending.get(frame.stream);
-    if (pending === undefined) return;
+    if (pending === undefined) {
+      // 超时之后迟到的 OPEN_ERR：`connect` 的超时分支只清 `#pending`，流状态还留着。
+      // 不在这里清掉就是每条超时的 OPEN 泄漏一个 `StreamState`（`#streams` 只由
+      // OPEN_OK/OPEN_ERR/远端关闭/`#failAll` 删除）。
+      this.#streams.delete(frame.stream);
+      return;
+    }
     this.#pending.delete(frame.stream);
     globalThis.clearTimeout(pending.timer as number);
     this.#streams.delete(frame.stream);

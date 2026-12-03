@@ -28,13 +28,18 @@ import {
   type GuestSocket,
 } from "./bridge.ts";
 import { MuxConnection, waitForMuxReady } from "@dshweb/node-runtime/net/mux";
-import type { MessageDuplexHandlers, MessagePortLike, MuxStream } from "@dshweb/node-runtime/net/mux";
+import type {
+  MessageDuplexHandlers,
+  MessagePortLike,
+  MuxStream,
+} from "@dshweb/node-runtime/net/mux";
 import { clearTailscaleState, loadTailscaleState, saveTailscaleState } from "./tailscale-state.ts";
 import {
   createPageAssetsReceiver,
   completePtyOpenSync,
   decodeGuestCommandFrame,
   encodeGuestCommandFrame,
+  GUEST_COMMAND_MAX_CHUNK,
   GUEST_COMMAND_MAX_PROCS,
   GUEST_PTY_MAX,
   type CapabilityRequest,
@@ -887,7 +892,7 @@ async function pumpGuestStdin(proc: GuestNodeProc, max: number): Promise<void> {
   state.wants += 1;
   if (state.reading || state.done) return;
   state.reading = true;
-  const limit = max > 0 ? max : 16 * 1024;
+  const limit = max > 0 ? max : GUEST_COMMAND_MAX_CHUNK;
   try {
     while (state.wants > 0 && !state.done) {
       state.wants -= 1;
@@ -2759,6 +2764,8 @@ function createPreviewStream(handlers: MessageDuplexHandlers): MuxStream & {
 } {
   let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
   let ended = false;
+  /** 已经给 capd 发过 CLOSE（整条流作废）；与 `ended`（读端结束）是两件事。 */
+  let torn = false;
   let resolveClosed = (): void => {};
   const closed = new Promise<void>((resolve) => {
     resolveClosed = resolve;
@@ -2772,6 +2779,23 @@ function createPreviewStream(handlers: MessageDuplexHandlers): MuxStream & {
       /* 已经关了 */
     }
     resolveClosed();
+  };
+  /**
+   * 整条流作废：先结束读端，再让 mux 侧发 `CLOSE`。
+   *
+   * **必须真的发 CLOSE**：`MuxConnection` 里"流关闭"只有 `handlers.destroy` 一条路
+   * （`mux.ts` 的 `#createStreamDuplex`）。以前这里只 `end()`，于是池子回收一条预览连接
+   * （空闲 3 s / 淘汰 / 失败）之后 capd 那边的流永远留着：guest fd 泄漏、`MAX_STREAMS`
+   * 逐个被吃掉，而且 capd 的"没有活动流就断开 vsock"永远不会成立 —— 预览 mux 的连接
+   * 生命周期跟文档里写的完全不一样。
+   */
+  const tear = (error: Error | null): void => {
+    if (torn) return;
+    torn = true;
+    end();
+    handlers.destroy(error, () => {
+      /* mux 侧只把错误回给调用方；这里没有调用方需要它 */
+    });
   };
   const readable = new ReadableStream<Uint8Array>({
     start: (c) => {
@@ -2799,9 +2823,7 @@ function createPreviewStream(handlers: MessageDuplexHandlers): MuxStream & {
         });
       }),
     abort: (reason) => {
-      handlers.destroy(reason instanceof Error ? reason : null, () => {
-        /* 已经关了 */
-      });
+      tear(reason instanceof Error ? reason : null);
     },
   });
   return {
@@ -2824,11 +2846,11 @@ function createPreviewStream(handlers: MessageDuplexHandlers): MuxStream & {
         return false;
       }
     },
-    destroy: () => {
-      end();
+    destroy: (error?: Error) => {
+      tear(error ?? null);
     },
     close: () => {
-      end();
+      tear(null);
     },
   };
 }
@@ -2874,10 +2896,62 @@ function previewMuxConnection(): Promise<MuxConnection> {
 
 /** 预览连接器：在 mux 上 OPEN guest 的 `127.0.0.1:<port>`，池负责借还。 */
 const connectPreview: GuestConnect = async (port) => {
-  const mux = await previewMuxConnection();
-  const stream = await mux.connect("127.0.0.1", port);
-  return stream as unknown as GuestSocket;
+  const open = async (): Promise<GuestSocket> => {
+    const mux = await previewMuxConnection();
+    return (await mux.connect("127.0.0.1", port)) as unknown as GuestSocket;
+  };
+  try {
+    return await open();
+  } catch (error) {
+    if (!isPreviewConnectRetryable(error)) throw error;
+    // 请求一个字节都没写出去（OPEN 都没成功），换一条新数据面重试是安全的。
+    dropPreviewMux(`OPEN 127.0.0.1:${String(port)} failed: ${errorText(error)}`);
+    return await open();
+  }
 };
+
+/**
+ * 这些建连失败说明"这条 mux 已经不可信，但请求肯定没到 guest"，可以重试一次。
+ *
+ * 典型来源：`MuxConnection.connect` 的 5 s 超时（`ETIMEDOUT`）与连接级失败
+ * （`ERR_TRANSPORT_CLOSED`/`ECONNRESET`/`EPIPE`）。`ECONNREFUSED` 之类是 guest 真的拒绝，
+ * 重试没有意义，原样上报。
+ */
+const PREVIEW_CONNECT_RETRY_CODES: ReadonlySet<string> = new Set([
+  "ETIMEDOUT",
+  "ERR_TRANSPORT_CLOSED",
+  "ECONNRESET",
+  "EPIPE",
+]);
+
+function isPreviewConnectRetryable(error: unknown): boolean {
+  const code: unknown =
+    error !== null && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  return typeof code === "string" && PREVIEW_CONNECT_RETRY_CODES.has(code);
+}
+
+/**
+ * 作废整条预览 mux 数据面（下次请求重新建 vsock + 重新握手）。
+ *
+ * 为什么必须整体作废：`MuxConnection.connect` 超时只清 `#pending`，连接对象**仍然是
+ * "活的"**（`closed` 为 false）。capd 已经消失时（空闲拆除、guest 重启、页面冻结后对端
+ * 没了），之后的每个 OPEN 帧都 post 进那条死管道 —— `MessagePort` 对已关闭端口是**静默
+ * 丢弃**，于是每个请求都要干等 5 s 再 502，直到那条迟到的 `mux-error` 终于被处理。
+ * 作废之后第一次失败仍然会付 5 s（那是唯一能发现对端消失的手段），但请求本身会重试成功。
+ */
+function dropPreviewMux(reason: string): void {
+  const stale = previewMuxReady;
+  // 在建连中的 promise 也一并丢掉：它的握手同样属于那条已经不可信的数据面。
+  previewMux = null;
+  previewMuxReady = null;
+  if (stale === null) return;
+  log(`[proxy] dropping the preview mux data plane: ${reason}`);
+  try {
+    stale.close();
+  } catch {
+    // 已经关了。
+  }
+}
 
 const previewPool = new GuestConnectionPool({
   connect: connectPreview,
