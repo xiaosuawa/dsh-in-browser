@@ -19,8 +19,7 @@
   },
   "dependencies": {
     "@dshweb/node-runtime": "workspace:*",
-    "pnpm": "10.18.3",
-    "unkernel": "catalog:"
+    "pnpm": "10.18.3"
   },
   "devDependencies": {
     "npm": "10.9.4",

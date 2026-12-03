@@ -38,7 +38,7 @@ export interface LoweredTreeStats {
   readonly ms: number;
 }
 
-/** 读本目录的 `package.json` 作为子树的上下文（与 `tree-blob.ts` 的遍历规则一致）。 */
+/** 读本目录的 `package.json` 作为子树的上下文（与镜像索引的遍历规则一致）。 */
 function manifestContextOf(
   dir: string,
   inherited: PackageContext | undefined,

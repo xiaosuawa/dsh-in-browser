@@ -6,9 +6,9 @@
  * 症状会伪装成"文件莫名其妙丢了"。
  *
  *   dsh/            **输入**：npm 原样的 DSH 树，构建期只读（`node_modules` 不进 git）。
- *   .work/deps/     **输入**：capd 的交叉编译产物（进树容器的 `bin/capd`）。
+ *   .work/deps/     **输入**：capd 的交叉编译产物（装进镜像的 `bin/capd`）。
  *   dist/image/     **产物**：唯一的最终镜像目录，就是 guest 里的 `/opt/dsh`；
- *                   `pnpm image:blob` 把它封成树容器。
+ *                   索引与 erofs 由 `image:index` / `image:erofs` 从降级树生成。
  *
  * 从本文件（`packages/image/src/paths.ts`）出发：`..` → src，`../..` → image，
  * `../../..` → packages，`../../../..` → 仓库根。
@@ -39,25 +39,6 @@ export const CAPD_PATH = resolve(GUEST_ROOT, "capd");
  */
 export const DSH_TREE = resolve(IMAGE_PKG, "dsh");
 
-/** 输入树的 `node_modules`。构建期一个字节都不写。 */
-export const DSH_NODE_MODULES = resolve(DSH_TREE, "node_modules");
-
-/**
- * 官方前端 dist —— 页面壳做静态直出时的输入。
- *
- * 它随 DSH 输入树一起装（`DSH_TREE/node_modules`），版本与镜像绑死。页面壳在
- * dev/build 时把它 emit 到站点根（`/assets/*`），于是首屏资源不走 VM。
- * 页面壳的构建配置**不 import 这里**（那边的 tsconfig 没有 Node 类型），
- * 路径是对着这里手抄的一份，改动时两边一起改。
- */
-export const DSH_FRONTEND_DIST = resolve(
-  DSH_TREE,
-  "node_modules",
-  "@deepseek-ai",
-  "dsh-web-frontend",
-  "dist",
-);
-
 /**
  * `dsh web --dump-config` 的产物 —— 构建输入（决定"哪些包算 web profile 点名的"）。
  *
@@ -83,9 +64,6 @@ export const IMAGE_DIR = resolve(DIST_DIR, "image");
  * `mkfs.erofs` 与容器索引都读它 —— guest 的 `/opt/dsh` 与宿主索引必须来自同一份字节。
  */
 export const LOWERED_DIR = resolve(WORK_DIR, "lowered");
-
-/** 镜像目录里的 `node_modules`。 */
-export const IMAGE_NODE_MODULES = resolve(IMAGE_DIR, "node_modules");
 
 /** 构建清单（放在镜像目录**外面**：它是给人看的，不该进 guest）。 */
 export const BUILD_MANIFEST = resolve(DIST_DIR, "image-manifest.json");

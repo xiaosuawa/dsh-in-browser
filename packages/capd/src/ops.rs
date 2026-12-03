@@ -21,7 +21,9 @@ pub enum Op {
     Readv = 4,
     Write = 5,
     WriteRange = 6,
-    Append = 7,
+    // 7 是**已删除**的 `append` 端点：码位保留（`from_code` 是下标查找，空洞会让后面的
+    // 码位整体错位），解码时返回 `None`，处理分支已删。
+    Reserved7 = 7,
     Stat = 8,
     Lstat = 9,
     Statv = 10,
@@ -89,7 +91,7 @@ pub const OPS: &[Op] = &[
     Op::Readv,
     Op::Write,
     Op::WriteRange,
-    Op::Append,
+    Op::Reserved7,
     Op::Stat,
     Op::Lstat,
     Op::Statv,
@@ -154,7 +156,7 @@ impl Op {
             Op::Readv => "readv",
             Op::Write => "write",
             Op::WriteRange => "write-range",
-            Op::Append => "append",
+            Op::Reserved7 => "reserved-7",
             Op::Stat => "stat",
             Op::Lstat => "lstat",
             Op::Statv => "statv",
@@ -214,8 +216,8 @@ impl Op {
         // 防御：`OPS` 的顺序必须与码位一致，否则这里会把请求打到别的端点上。
         debug_assert_eq!(op.code(), code);
         match op {
-            // 已删除的旧 token 平面端点：码位保留，但解码即"未知端点"。
-            Op::Reserved42 | Op::Reserved44 | Op::Reserved45 => None,
+            // 已删除的端点（append / 旧 token 平面）：码位保留，解码即"未知端点"。
+            Op::Reserved7 | Op::Reserved42 | Op::Reserved44 | Op::Reserved45 => None,
             _ => Some(op),
         }
     }
@@ -266,6 +268,14 @@ mod tests {
         assert!(!Op::Ping.is_tcp());
         assert!(!Op::ProcSpawn.is_tcp());
         assert!(!Op::FdOpen.is_tcp());
+    }
+
+    #[test]
+    fn removed_append_code_decodes_to_nothing() {
+        // 7 曾是 append：码位保留，解码必须是 None（相邻码位不移动）。
+        assert_eq!(Op::from_code(7), None, "code 7 must stay removed");
+        assert_eq!(Op::from_code(6), Some(Op::WriteRange));
+        assert_eq!(Op::from_code(8), Some(Op::Stat));
     }
 
     #[test]

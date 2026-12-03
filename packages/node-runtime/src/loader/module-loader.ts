@@ -1814,10 +1814,6 @@ export class ModuleLoader {
     return this.loadAsync(filename, formatHint);
   }
 
-  get cacheSize(): number {
-    return this.cache.size;
-  }
-
   /**
    * 订阅"一个 ESM 模块求值完成"（订阅时先回放已有的，保证顺序无关）。
    *

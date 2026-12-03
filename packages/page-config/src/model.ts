@@ -287,13 +287,16 @@ const toneOf = (
 function describeNetworkPath(net: NonNullable<MachineStatus["network"]>): string {
   const path = net.path;
   if (net.applied !== true) {
-    return path === undefined && net.mode !== "wisp" ? t("value.offNetwork") : t("value.networkIdle");
+    return path === undefined && net.mode !== "wisp"
+      ? t("value.offNetwork")
+      : t("value.networkIdle");
   }
   if (path === "tailnet") {
     return t("value.networkTailnet", {
-      exit: net.exitNode === null || net.exitNode === undefined || net.exitNode === ""
-        ? t("value.exitNodeNone")
-        : net.exitNode,
+      exit:
+        net.exitNode === null || net.exitNode === undefined || net.exitNode === ""
+          ? t("value.exitNodeNone")
+          : net.exitNode,
     });
   }
   if (path === "fallback") {

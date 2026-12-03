@@ -4,7 +4,7 @@
  *
  * `/opt/dsh` 是 guest 眼里的一棵完整目录树：9p 挂载会**盖住**整个 `/opt/dsh`，树里缺什么
  * guest 里就没有什么（`xdg-user-dir` 不在树里时，目录选择器直接报命令不存在）。
- * `dist/image` 就是 `/opt/dsh` 的全部内容，`image:blob` 只负责编码：
+ * `dist/image` 就是 `/opt/dsh` 的全部内容，`image:index` / `image:erofs` 只负责编码：
  *
  *   <image>/bin/capd            静态 musl，`boot.sh` exec 它
  *   <image>/bin/xdg-user-dir    Alpine 没有 xdg-utils，DSH 的目录选择器会调它
@@ -16,7 +16,7 @@
  * 镜像树里的同名副本，不装配它们。
  *
  * `@dshweb/*` 用真拷贝而不是硬链接：它们不是输入树里的包，而且必须**每次复制** —— 硬链接
- * 会让产物与工作区共享 inode，改完源码不重建也"生效"，但 `image:blob` 封的是产物字节，
+ * 会让产物与工作区共享 inode，改完源码不重建也"生效"，但 erofs 封的是产物字节，
  * 两棵树就悄悄不一致了。复制时跳过 `test/` 与任何 `node_modules`。
  */
 import { createHash } from "node:crypto";

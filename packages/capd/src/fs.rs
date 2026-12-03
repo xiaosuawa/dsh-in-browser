@@ -598,26 +598,6 @@ fn dispatch(
             Ok(Reply::json(format!("{{\"bytesWritten\":{written}}}")))
         }
 
-        Op::Append => {
-            let raw = request.params.required_query("path")?;
-            let (target, _) = workspace.guest_path(raw, true)?;
-            if let Some(parent) = target.parent() {
-                create_dirs_owned(parent).map_err(|error| CapError::from(error).with_path(raw))?;
-            }
-            let existed = target.exists();
-            let mut file = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(&target)
-                .map_err(|error| CapError::from(error).with_path(raw))?;
-            file.write_all(&request.body)
-                .map_err(|error| CapError::from(error).with_path(raw))?;
-            if !existed {
-                adopt_parent_owner(&target);
-            }
-            Ok(Reply::empty())
-        }
-
         Op::Stat | Op::Lstat => {
             let raw = request.params.required_query("path")?;
             let follow = request.op == Op::Stat;

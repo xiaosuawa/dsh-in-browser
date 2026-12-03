@@ -14,9 +14,7 @@ import {
 import { BrotliDecompressBuffer as brotliDecompressBytes } from "../codec/brotli.ts";
 import { Decompress as FzstdDecompress, decompress as fzstdDecompress } from "fzstd";
 import { encodeZstdFrame } from "../codec/zstd.ts";
-import { toBytes as toBytesView, utf8Encode } from "../bytes.ts";
-
-type Bytes = Uint8Array;
+import { type Bytes, toBytes as toBytesView, utf8Encode } from "../bytes.ts";
 
 /** 运行时 `node:buffer` 的 `Buffer` 构造器上真正用到的面（避免引入 Node 类型）。 */
 interface NodeBuffer {

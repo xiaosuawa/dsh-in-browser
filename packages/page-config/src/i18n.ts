@@ -16,9 +16,6 @@ export const locale = createPluginLocale(NS, { zh, en });
 /** 组件与纯函数用的翻译入口。 */
 export const t = locale.t;
 
-/** 当前界面语言 id（给 `toLocale*` 这类格式化用）。 */
-export const pageConfigLocale = locale.locale;
-
 /** DSH 设置页：把字典挂到 client 的 `locale` 服务上（服务缺席时保持浏览器语言兜底）。 */
 export const attachPageConfigLocale = (ctx: Parameters<typeof locale.attach>[0]): void => {
   locale.attach(ctx);

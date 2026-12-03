@@ -5,7 +5,16 @@
  */
 import { createFsBinding, createFsDirBinding } from "./fs/binding.ts";
 import type { AsyncFsHost } from "./fs/capd.ts";
-import type { FsHost } from "./fs/host.ts";
+import {
+  DIRENT_BLOCK,
+  DIRENT_CHAR,
+  DIRENT_DIR,
+  DIRENT_FILE,
+  DIRENT_FIFO,
+  DIRENT_LINK,
+  DIRENT_SOCKET,
+  type FsHost,
+} from "./fs/host.ts";
 import { NODE_CLI_OPTIONS } from "./cli-options.generated.ts";
 import { createHttpParserBinding } from "./codec/http-parser.ts";
 import { createCaresGetAddrInfo } from "./net/cares-wrap.ts";
@@ -94,13 +103,13 @@ const FS_CONSTANTS_LINUX = {
   COPYFILE_FICLONE_FORCE: 4,
   UV_FS_SYMLINK_DIR: 1,
   UV_FS_SYMLINK_JUNCTION: 2,
-  UV_DIRENT_FILE: 1,
-  UV_DIRENT_DIR: 2,
-  UV_DIRENT_LINK: 3,
-  UV_DIRENT_FIFO: 4,
-  UV_DIRENT_SOCKET: 5,
-  UV_DIRENT_CHAR: 6,
-  UV_DIRENT_BLOCK: 7,
+  UV_DIRENT_FILE: DIRENT_FILE,
+  UV_DIRENT_DIR: DIRENT_DIR,
+  UV_DIRENT_LINK: DIRENT_LINK,
+  UV_DIRENT_FIFO: DIRENT_FIFO,
+  UV_DIRENT_SOCKET: DIRENT_SOCKET,
+  UV_DIRENT_CHAR: DIRENT_CHAR,
+  UV_DIRENT_BLOCK: DIRENT_BLOCK,
 };
 
 const FS_CONSTANTS_WIN32 = {
@@ -845,9 +854,6 @@ function transportHandleClass(
     }
     get isStreamBase(): boolean {
       return true;
-    }
-    get _externalStream(): null {
-      return null;
     }
     constructor(mode?: unknown) {
       const { what, missing } = describe(mode);

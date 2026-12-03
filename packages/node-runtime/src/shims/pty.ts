@@ -49,7 +49,6 @@ export interface NodePtySpawnOptions {
   readonly uid?: number;
   readonly gid?: number;
   readonly useConptyDll?: boolean;
-  readonly handleFlowControl?: boolean;
 }
 
 /** 真 PTY 后端：VM Worker 的 `vm.spawn(..., {pty:true})` 实现见 {@link createNodePtyBackend}。 */

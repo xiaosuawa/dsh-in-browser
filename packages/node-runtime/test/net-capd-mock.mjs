@@ -83,7 +83,12 @@ function createMuxChannel(server, streamId) {
         server.sendFrame(streamId, MUX_FIN, 1, EMPTY);
         return;
       }
-      server.sendFrame(streamId, MUX_DATA, 0, chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+      server.sendFrame(
+        streamId,
+        MUX_DATA,
+        0,
+        chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk),
+      );
     },
     destroy(error) {
       if (this.destroyed) return;
@@ -550,7 +555,7 @@ class MockMuxServer {
 }
 
 /** 一个连接：guest 侧的两个端点（出站连接对 / 入站连接对）。 */
-export function createMockCapdBridge(options = {}) {
+export function createMockCapdBridge(_options = {}) {
   const bridge = {
     /** 测试可改：下一次 OPEN 直接返回这个错误（等价 guest connect 失败）。 */
     connectError: null,

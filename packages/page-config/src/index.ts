@@ -10,4 +10,3 @@ export * from "./i18n.ts";
 export * from "./model.ts";
 export * from "./settings.tsx";
 export * from "./styles.ts";
-export * from "./i18n.ts";

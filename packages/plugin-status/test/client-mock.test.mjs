@@ -680,10 +680,7 @@ test("设置：改 vCPU/服务器并保存，restartRequired 显示为重启提�
   assert.equal(call.payload.memoryMiB, 2048);
   assert.equal(call.payload.dataDiskSizeMiB, 4096);
   assert.equal(call.payload.network.path, "wisp");
-  assert.deepEqual([...call.payload.network.wispServers], [
-    "wss://a.example/",
-    "wss://b.example/",
-  ]);
+  assert.deepEqual([...call.payload.network.wispServers], ["wss://a.example/", "wss://b.example/"]);
   assert.equal(call.payload.network.fallbackMode, "node");
   assert.equal(call.payload.network.tailnetExitNode, "xiaosu-pc", "出口节点随草稿一起保存");
   assert.equal("mode" in call.payload.network, false, "v2 配置不再有 mode");
@@ -1000,7 +997,11 @@ test("纯函数：草稿/patch/校验/状态投影", () => {
       controlURL: "https://headscale.example.com",
     },
   );
-  assert.equal("exitNode" in tailscalePatch.network.tailscale, false, "出口节点属于路径，不属于 tailscale");
+  assert.equal(
+    "exitNode" in tailscalePatch.network.tailscale,
+    false,
+    "出口节点属于路径，不属于 tailscale",
+  );
 
   assert.deepEqual(
     [...internals.parseServers(" wss://a \nwss://b, wss://a\n")],

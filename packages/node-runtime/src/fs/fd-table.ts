@@ -100,19 +100,6 @@ export class FdTable {
     return this.#entries.size;
   }
 
-  /** 诊断：按 kind 统计打开数。 */
-  countByKind(): Record<FdKind, number> {
-    const counts: Record<FdKind, number> = {
-      capd: 0,
-      tree: 0,
-      proc: 0,
-      stdio: 0,
-      prefetch: 0,
-    };
-    for (const entry of this.#entries.values()) counts[entry.kind] += 1;
-    return counts;
-  }
-
   /** 运行时销毁时清空（stdio 的 0/1/2 不在这张表里）。 */
   clear(): void {
     this.#entries.clear();

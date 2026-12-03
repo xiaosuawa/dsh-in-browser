@@ -133,10 +133,6 @@ export function createNodeAddonShim(loader: ModuleLoader): NodeAddonShim {
         throw error;
       }
     },
-    /** 一些调用方会直接拿 `internal.import` 当函数用。 */
-    get resolveSyncSignature(): string {
-      return "v2";
-    },
   };
 
   class Module {

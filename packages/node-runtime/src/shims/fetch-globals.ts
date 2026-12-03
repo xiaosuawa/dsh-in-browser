@@ -16,7 +16,9 @@ import { isPageFetchFallbackEnabled } from "../net/fallback-policy.ts";
  * 不存在——拿它当"节点没有出网通道"会让所有 `fetch` 悄悄落到浏览器，绕过 tailnet。
  */
 function nodeCarries(router: NetworkRouter, host: string): boolean {
-  return router.classify(host) === "guest" ? router.guest !== undefined : router.external !== undefined;
+  return router.classify(host) === "guest"
+    ? router.guest !== undefined
+    : router.external !== undefined;
 }
 
 /** 宿主（浏览器）fetch 的最小面。 */

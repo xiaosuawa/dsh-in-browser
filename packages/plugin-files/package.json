@@ -30,14 +30,16 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "node ../image/src/build/client-bundles.ts"
   },
+  "dependencies": {
+    "@dshweb/plugin-kit": "workspace:*",
+    "react": "18.3.1"
+  },
   "devDependencies": {
-    "@codemirror/commands": "^6.8.1",
     "@codemirror/lang-javascript": "^6.2.3",
     "@codemirror/lang-json": "^6.0.1",
     "@codemirror/lang-markdown": "^6.3.2",
     "@codemirror/lang-yaml": "^6.1.2",
     "@codemirror/language": "^6.11.0",
-    "@codemirror/search": "^6.5.10",
     "@codemirror/state": "^6.5.2",
     "@codemirror/view": "^6.36.4",
     "@lezer/highlight": "^1.2.1",

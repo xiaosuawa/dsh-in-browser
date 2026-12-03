@@ -124,22 +124,4 @@ export function createIndexContent(files, dirs = []) {
   };
 }
 
-/** 索引记录（从同一份 files 生成；`hints` 可覆盖 format/lowered）。 */
-export function recordsOf(files, hints = {}) {
-  const encoder = new TextEncoder();
-  return Object.entries(files).map(([path, content], index) => ({
-    path,
-    type: "f",
-    mode: 0o644,
-    size: encoder.encode(content).byteLength,
-    mtimeMs: 1_700_000_000_000 + index,
-    ...hints[path],
-  }));
-}
-
-/** 目录记录（索引需要目录节点存在，`readdir` 才走得通）。 */
-export function dirRecord(path, mtimeMs = 1_700_000_000_000) {
-  return { path, type: "d", mode: 0o755, size: 0, mtimeMs };
-}
-
 export { DIRENT_DIR, DIRENT_FILE, errnoOf };

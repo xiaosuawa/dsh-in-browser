@@ -9,6 +9,3 @@ export const locale = createPluginLocale(NS, { zh, en });
 
 /** 组件与纯函数用的翻译入口。 */
 export const t = locale.t;
-
-/** 当前界面语言 id（给 `toLocale*` 这类格式化用）。 */
-export const currentLocale = locale.locale;

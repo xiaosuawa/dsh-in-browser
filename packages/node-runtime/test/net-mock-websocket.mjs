@@ -26,12 +26,6 @@ export function u32(value) {
   return bytes;
 }
 
-export function u16(value) {
-  const bytes = new Uint8Array(2);
-  new DataView(bytes.buffer).setUint16(0, value, true);
-  return bytes;
-}
-
 /** 组一个 Wisp 包：[type][stream id u32 LE][payload?]。 */
 export function frame(type, id, payload) {
   const length = payload === undefined ? 0 : payload.length;
@@ -85,22 +79,6 @@ export async function until(predicate, { timeout = 2000, label = "条件" } = {}
     if (Date.now() > deadline) throw new Error(`timeout after ${timeout} ms: ${label}`);
     await tick(1);
   }
-}
-
-/** 等 stream 的一个事件；非 error 事件同时把 error 转成 reject，失败信息更直接。 */
-export function onceEvent(stream, event) {
-  return new Promise((resolve, reject) => {
-    const onEvent = (...args) => {
-      if (event !== "error") stream.removeListener("error", onError);
-      resolve(args);
-    };
-    const onError = (error) => {
-      stream.removeListener(event, onEvent);
-      reject(error);
-    };
-    stream.once(event, onEvent);
-    if (event !== "error") stream.once("error", onError);
-  });
 }
 
 /**

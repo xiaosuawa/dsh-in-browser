@@ -18,7 +18,6 @@ import {
 import { createVmProcessHost } from "../process/vm.ts";
 import type { AsyncFsHost, CapabilitySyncTransport } from "../fs/capd.ts";
 import { registerPtyShim } from "../shims/native.ts";
-import type { NodePtyBackend } from "../shims/pty.ts";
 
 import { createWorkerThreadsModule, type WorkerThreadsRuntime } from "../threads/worker-threads.ts";
 import { createProcFsHost, type ProcFsOptions } from "../fs/procfs.ts";
@@ -87,12 +86,6 @@ export interface AssembleRuntimeOptions {
     readonly aliases?: readonly FsAlias[];
   };
   /**
-   * 真 PTY 后端：node-pty 的 `spawn` 转给 VM 的 unkernel Pty。
-   * 不传 = 失败（`NodePtyUnavailableError`）。宿主通常用 {@link setDefaultPtyBackend}
-   * 注入；这里显式传的优先级更高（探针/测试）。
-   */
-  readonly ptyBackend?: NodePtyBackend;
-  /**
    * `/proc` 虚拟视图：终端 inspector 的高频探测走 capd 批量快照。
    * `false` = 关闭（探针/单测/宿主 fs 后端不需要）。默认开启。
    */
@@ -114,18 +107,6 @@ export interface AssembledRuntime {
    */
   readonly asyncFs?: AsyncFsHost;
   smoke(): RuntimeSmoke;
-}
-
-/**
- * 进程级的默认 PTY 后端（单例）：宿主在创建 bootstrap 之前注入一次，node-runtime
- * 不需要知道"当前是哪个应用"。`AssembleRuntimeOptions.ptyBackend` 仍然优先。
- * 不设置 = 失败（`NodePtyUnavailableError`）。
- */
-let defaultPtyBackend: NodePtyBackend | undefined;
-
-/** 设置/清除默认 PTY 后端（宿主在创建 bootstrap 之前调用）。 */
-export function setDefaultPtyBackend(backend: NodePtyBackend | undefined): void {
-  defaultPtyBackend = backend;
 }
 
 /**
@@ -290,11 +271,10 @@ export function assembleRuntime(options: AssembleRuntimeOptions): AssembledRunti
   runtime.setModuleLoader(loader);
   // 诊断入口（只读计数，不改行为）：e2e/Playwright 可以直接从 Worker 里取。
   (globalThis as { __dshwebModuleStats?: () => unknown }).__dshwebModuleStats = () => loader.stats;
-  // `node-pty` 是原生模块（pty.node），浏览器里加载不了：装一个纯 JS 假面，把失败
-  // 变成可行动的错，而不是 native 加载噪声。传了真后端就转给 VM 的 unkernel Pty，
-  // 没传则诚实失败（探针/单测/默认）。
-  const ptyBackend = options.ptyBackend ?? defaultPtyBackend;
-  registerPtyShim(loader, ptyBackend === undefined ? {} : { backend: ptyBackend });
+  // `node-pty` 是原生模块（pty.node），浏览器里加载不了：这里装一个纯 JS 假面，把失败
+  // 变成可行动的错，而不是 native 加载噪声。真后端由宿主的 `pty` RuntimeExtension 注入
+  // （`createNodePtyShim({ backend })`），不在装配层做全局单例。
+  registerPtyShim(loader);
 
   // `node:worker_threads`：真线程需要宿主注入 spawner/端口工厂。宿主路径（子运行时）由
   // node-host-worker 注入真模块；assembleRuntime 是测试夹具/探针/宿主 transport 的入口，

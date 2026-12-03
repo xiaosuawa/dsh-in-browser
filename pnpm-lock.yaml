@@ -96,9 +96,6 @@ importers:
       pnpm:
         specifier: 10.18.3
         version: 10.18.3
-      unkernel:
-        specifier: 'catalog:'
-        version: 0.3.0-261130-3ef745b
     devDependencies:
       npm:
         specifier: 10.9.4
@@ -142,10 +139,14 @@ importers:
         version: 18.3.1
 
   packages/plugin-files:
+    dependencies:
+      '@dshweb/plugin-kit':
+        specifier: workspace:*
+        version: link:../plugin-kit
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
     devDependencies:
-      '@codemirror/commands':
-        specifier: ^6.8.1
-        version: 6.11.2
       '@codemirror/lang-javascript':
         specifier: ^6.2.3
         version: 6.2.5
@@ -161,9 +162,6 @@ importers:
       '@codemirror/language':
         specifier: ^6.11.0
         version: 6.13.1
-      '@codemirror/search':
-        specifier: ^6.5.10
-        version: 6.7.3
       '@codemirror/state':
         specifier: ^6.5.2
         version: 6.7.6
@@ -183,7 +181,14 @@ importers:
         specifier: 18.3.1
         version: 18.3.1
 
-  packages/plugin-preview: {}
+  packages/plugin-preview:
+    dependencies:
+      '@dshweb/plugin-kit':
+        specifier: workspace:*
+        version: link:../plugin-kit
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
 
   packages/plugin-status:
     dependencies:

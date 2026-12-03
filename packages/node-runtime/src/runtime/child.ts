@@ -13,7 +13,7 @@ import {
   createCapdFsHost,
   type CapabilitySyncTransport,
 } from "../fs/capd.ts";
-import { FdTable } from "../fs/fd-table.ts";
+import { DEFAULT_FD_TAG, FdTable } from "../fs/fd-table.ts";
 import { type FsHost } from "../fs/host.ts";
 import { createTreeLocalRoute } from "../fs/local-route.ts";
 import { parseDshIndex, type DshIndex } from "../fs/dsh-index.ts";
@@ -264,7 +264,7 @@ interface ChildRuntimeOptions {
 function createChildRuntime(options: ChildRuntimeOptions): ChildRuntime {
   const diagnostic = options.onLog ?? (() => {});
   // 运行时唯一一张 fd 表：capd 的真 fd 在这里换号，stdio/proc/树/预取共用它。
-  const fdTable = new FdTable(options.fdOwnerTag ?? 1);
+  const fdTable = new FdTable(options.fdOwnerTag ?? DEFAULT_FD_TAG);
   const capdFs = createCapdFsHost(options.transport, fdTable);
   const treeFs = createIndexFsHost(options.dshIndex, DSH_MOUNT, capdFs, fdTable);
   // DSH profile 的 `node_modules/<scope>` 是软链，overlay 是纯词法前缀路由；

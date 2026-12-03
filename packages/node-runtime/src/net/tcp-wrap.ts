@@ -211,10 +211,6 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       return false;
     }
 
-    get _externalStream(): null {
-      return null;
-    }
-
     getAsyncId(): number {
       return this.#asyncId;
     }

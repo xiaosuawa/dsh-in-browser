@@ -1,5 +1,6 @@
 /**
- * 构建流水线：**算保留集合 → 打包计划 → 装配镜像目录**，然后交给 `tree-blob.ts` 封装。
+ * 构建流水线：**算保留集合 → 打包计划 → 装配镜像目录**，再交给 `image:index` /
+ * `image:erofs` 生成索引与只读镜像。
  *
  * 输入树（`dsh/node_modules`）**只读**：rolldown 从所有入口反向追踪依赖图，能内联的内联、
  * 位置敏感的整包原样保留，直接装配出**唯一**的最终镜像目录。不需要"重装一份"——装配本来
@@ -259,6 +260,3 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
     if (!result.ok) process.exitCode = 1;
   });
 }
-
-// `image:build` 之后还要封容器、拷资源，页面才能加载。
-export const BLOB_HINT = `next: pnpm image:blob (pack ${IMAGE_DIR} into the tree container), then pnpm --filter @dshweb/app worker:assets`;

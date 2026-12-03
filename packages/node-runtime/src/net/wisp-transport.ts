@@ -29,8 +29,6 @@ export interface NetResolver {
   resolve(host: string): Promise<string[]>;
   /** 反查：`resolve` 分配出去的地址还原成主机名；不是假地址返回 undefined。 */
   reverse(address: string): string | undefined;
-  /** 是否只是路由用的假地址（诊断/上层决定可信度）。 */
-  readonly fake: boolean;
 }
 
 function isIPv4Literal(host: string): boolean {
@@ -43,26 +41,8 @@ function isIPv4Literal(host: string): boolean {
   return true;
 }
 
-function ipv4ToUint32(address: string): number {
-  const parts = address.split(".");
-  return (
-    ((Number(parts[0]) << 24) |
-      (Number(parts[1]) << 16) |
-      (Number(parts[2]) << 8) |
-      Number(parts[3])) >>>
-    0
-  );
-}
-
 function uint32ToIPv4(value: number): string {
   return `${value >>> 24}.${(value >>> 16) & 0xff}.${(value >>> 8) & 0xff}.${value & 0xff}`;
-}
-
-/** 是否是本模块 fake resolver 会发出的地址段。 */
-export function isWispFakeAddress(address: string): boolean {
-  if (!isIPv4Literal(address)) return false;
-  const value = ipv4ToUint32(address);
-  return value >= FAKE_BASE && value < FAKE_BASE + FAKE_SIZE;
 }
 
 /**
@@ -95,7 +75,6 @@ export function createFakeIpResolver(): NetResolver {
   };
 
   return {
-    fake: true,
     async resolve(host: string): Promise<string[]> {
       if (typeof host !== "string" || host.length === 0) {
         throw transportError("EINVAL", "dns lookup: host must be a non-empty string", {

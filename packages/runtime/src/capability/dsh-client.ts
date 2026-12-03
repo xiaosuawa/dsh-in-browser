@@ -366,38 +366,6 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
 }
 
 /**
- * 主客户端：先建好（端口到达前 `fetch` 会明确报错），等页面把 Broker 端口 transfer 进来。
- * 生成的 worker 自己还有普通 `message` 监听器，所以握手帧必须在自己的监听器里消费掉。
- */
-export function installDshCapabilityClient(scope: {
-  addEventListener(
-    type: "message",
-    listener: (event: MessageEvent<unknown> & { stopImmediatePropagation(): void }) => void,
-  ): void;
-  postMessage(message: unknown, transfer?: Transferable[]): void;
-}): DshCapabilityClient {
-  const client = createCapabilityClient();
-  const onMessage = (event: MessageEvent<unknown>): void => {
-    const message = event.data as { type?: string; port?: MessagePort };
-    if (message?.type !== "dshweb-cap-port" && message?.type !== "dshweb-cap-failed") return;
-    // The official worker installed its own `message` listener during the
-    // dynamic import. Its tunnel parser rejects unknown tunnel frames, so the
-    // handshake must consume the event before that parser sees it.
-    event.stopImmediatePropagation();
-    if (message?.type === "dshweb-cap-port" && message.port instanceof MessagePort) {
-      client.attach(message.port);
-      return;
-    }
-    if (message?.type === "dshweb-cap-failed") {
-      // 端口永远不会来了；已发出的 fetch 立刻失败（sync 自己会超时）。
-      client.fail(new Error("capability transport failed"));
-    }
-  };
-  scope.addEventListener("message", onMessage);
-  return client;
-}
-
-/**
  * 子运行时客户端：端口来自 boot 帧，直接接上并 `sync-init`。
  *
  * 子进程用 `SYNC_DATA_BYTES_SUB`（2 MiB）—— 它和 DSH 主客户端各有独立 lane。

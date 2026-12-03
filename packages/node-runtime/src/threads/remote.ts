@@ -30,13 +30,6 @@ export interface RemoteThreadSpawnRequest {
   readonly environment?: ThreadEnvironment;
 }
 
-/** 子 → 父：停一个线程。 */
-export interface RemoteThreadTerminateRequest {
-  readonly t: "thread-terminate";
-  readonly threadId: number;
-  readonly code: number;
-}
-
 /** 父 → 子：线程已起好，`port` 是 user lane 的一端（随消息转移）。 */
 export interface RemoteThreadSpawnOk {
   readonly t: "thread-spawn-ok";
@@ -70,11 +63,6 @@ export interface RemoteThreadPostRequest {
   readonly reqId: number;
   readonly value: unknown;
 }
-
-export type RemoteThreadChildMessage =
-  RemoteThreadSpawnRequest | RemoteThreadTerminateRequest | RemoteThreadPostRequest;
-export type RemoteThreadParentMessage =
-  RemoteThreadSpawnOk | RemoteThreadSpawnError | RemoteThreadExit | RemoteThreadError;
 
 export interface RemoteThreadSpawn {
   readonly filename: string;

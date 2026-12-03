@@ -207,11 +207,6 @@ export function encodeUtf8(text: string): Uint8Array {
   return new TextEncoder().encode(text);
 }
 
-/** 文件主要用哪种行尾；保存时原样写回，不做转换。 */
-export function detectLineEnding(text: string): "\r\n" | "\n" {
-  return text.includes("\r\n") ? "\r\n" : "\n";
-}
-
 /** 行数（末尾换行不多算一行，与编辑器行号一致）。 */
 export function countLines(text: string): number {
   if (text === "") return 1;

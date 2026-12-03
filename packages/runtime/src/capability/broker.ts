@@ -181,11 +181,6 @@ export class CapabilityBroker {
     this.handleNetMux = options.handleNetMux;
   }
 
-  /** 当前注册的客户端数（诊断用）。 */
-  get clientCount(): number {
-    return this.clients.size;
-  }
-
   /**
    * 注册一条客户端 lane（宿主侧调用：端口由宿主建，另一端随 boot 帧 transfer）。
    *

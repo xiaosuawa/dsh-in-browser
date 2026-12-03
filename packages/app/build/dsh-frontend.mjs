@@ -6,7 +6,7 @@
  */
 
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { extname, join, normalize, relative, resolve } from "node:path";
+import { extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const APP_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
@@ -143,9 +143,4 @@ export function dshFrontend() {
       });
     },
   };
-}
-
-/** 供构建脚本/自检使用：把相对路径规整成站点路径。 */
-export function normalizePath(pathname) {
-  return normalize(pathname).split("\\").join("/");
 }

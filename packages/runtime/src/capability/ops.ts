@@ -23,7 +23,9 @@ export const CAPABILITY_OPS: readonly CapabilityOpEntry[] = [
   { code: 4, name: "readv" },
   { code: 5, name: "write" },
   { code: 6, name: "write-range" },
-  { code: 7, name: "append" },
+  // 7 是已删除的 `append`：码位保留（capd 的 `from_code` 是下标查找，空洞会错位），
+  // 解码时按未知端点处理。
+  { code: 7, name: "reserved-7" },
   { code: 8, name: "stat" },
   { code: 9, name: "lstat" },
   { code: 10, name: "statv" },
@@ -88,9 +90,4 @@ export function opcodeOf(op: string): number {
 /** 码位 → op 名；未知码位返回 `null`（调用方决定报错还是拒绝整帧）。 */
 export function opNameOf(code: number): string | null {
   return namesByCode.get(code) ?? null;
-}
-
-/** TCP 桥控制面 op（`tcp-*`；与 `ops.rs` 的 `Op::is_tcp` 同集合）。 */
-export function isTcpOp(op: string): boolean {
-  return op.startsWith("tcp-");
 }

@@ -2,7 +2,14 @@
  * `@dshweb/status` 的浏览器半边。源码在 `src/client/`，由 `packages/image` 的
  * `build/client-bundles.ts` 打成 `lib/client.js`：单文件经典脚本、只 `require('react')`。
  */
-import { StatusSection, STYLE_TEXT } from "./app.tsx";
+import {
+  CONTROL_MISSING,
+  HISTORY_LIMIT,
+  POLL_INTERVAL_MS,
+  StatusSection,
+  STYLE_ID,
+  STYLE_TEXT,
+} from "./app.tsx";
 import { errorText, resolveControl } from "./api.ts";
 import {
   TABS,
@@ -21,11 +28,6 @@ import { en, NS, zh } from "./locales.ts";
 
 const SECTION_ID = "dshweb";
 const SECTION_ORDER = 25;
-const SECTION_LABEL = "DSH in Browser";
-const STYLE_ID = "@dshweb/status/SettingsSection.module.css";
-const POLL_INTERVAL_MS = 2000;
-const HISTORY_LIMIT = 60;
-const CONTROL_MISSING = "control.missing";
 
 interface PluginContext {
   readonly slots: {
@@ -53,12 +55,8 @@ export function apply(ctx: PluginContext): void {
     attachPageConfigLocale(sub);
   };
   if (typeof ctx.inject === "function") {
-    // TEMP-DEBUG
-    console.info("[i18n-debug] status apply: scheduling ctx.inject(['locale'])");
     ctx.inject(["locale"], attach);
   } else {
-    // TEMP-DEBUG
-    console.info("[i18n-debug] status apply: no ctx.inject, attaching directly");
     attach(ctx);
   }
 
@@ -82,7 +80,6 @@ export const inject = ["slots"] as const;
 export const __internals = {
   SECTION_ID,
   SECTION_ORDER,
-  SECTION_LABEL,
   POLL_INTERVAL_MS,
   HISTORY_LIMIT,
   STYLE_ID,

@@ -8,13 +8,7 @@ import type { AsyncFsHost, FsStatFsExtras } from "./capd.ts";
 import { errnoFromCode } from "../errno.ts";
 import { encodeString, utf8Decode, utf8Encode } from "../bytes.ts";
 import {
-  DIRENT_BLOCK,
-  DIRENT_CHAR,
   DIRENT_DIR,
-  DIRENT_FILE,
-  DIRENT_FIFO,
-  DIRENT_LINK,
-  DIRENT_SOCKET,
   type FsDirent,
   type FsHost,
   type FsStats,
@@ -1050,13 +1044,3 @@ export function createFsDirBinding(host: FsHost, asyncFs?: AsyncFsHost): Record<
     },
   };
 }
-
-export const DIRENT = {
-  FILE: DIRENT_FILE,
-  DIR: DIRENT_DIR,
-  LINK: DIRENT_LINK,
-  FIFO: DIRENT_FIFO,
-  SOCKET: DIRENT_SOCKET,
-  CHAR: DIRENT_CHAR,
-  BLOCK: DIRENT_BLOCK,
-};

@@ -280,16 +280,6 @@ export class WorkerMachine {
     return result.promise;
   }
 
-  /** 试连一个 guest 端口，报告成不成（调试用）。 */
-  async probeConnect(port: number): Promise<{ ok: boolean; detail: string }> {
-    const id = this.nextId++;
-    const result = deferred<{ ok: boolean; detail: string }>();
-    this.probes.set(id, result.resolve);
-    const message: MainToWorker = { type: "connect-probe", id, port };
-    this.worker.postMessage(message);
-    return result.promise;
-  }
-
   /**
    * 采一次机器指标（监控面板用）。
    *
@@ -487,7 +477,6 @@ export class WorkerMachine {
     number,
     (value: { stdout: string; stderr: string; code: number | null; error?: string }) => void
   >();
-  private readonly probes = new Map<number, (value: { ok: boolean; detail: string }) => void>();
   private readonly metricsRequests = new Map<number, ReturnType<typeof deferred<VmMetrics>>>();
   private readonly tailscaleRequests = new Map<
     number,
@@ -559,12 +548,6 @@ export class WorkerMachine {
                 error: message.error,
               },
         );
-        return;
-      }
-      case "connect-probe-result": {
-        const resolve = this.probes.get(message.id);
-        this.probes.delete(message.id);
-        resolve?.({ ok: message.ok, detail: message.detail });
         return;
       }
       case "data-disk-result": {

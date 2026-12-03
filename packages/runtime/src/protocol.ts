@@ -129,8 +129,6 @@ export type MainToWorker =
       readonly ok: boolean;
       readonly error?: string;
     }
-  /** 试连一个 guest 端口，只看成不成（调试用）。 */
-  | { readonly type: "connect-probe"; readonly id: number; readonly port: number }
   /**
    * 数据盘维护（导出 / 摘盘）。
    *
@@ -286,13 +284,6 @@ export type WorkerToMain =
       readonly ok: boolean;
       readonly pid?: number;
       readonly message?: string;
-    }
-  /** 试连一个 guest 端口的结果：`ok` 或真实错误。 */
-  | {
-      readonly type: "connect-probe-result";
-      readonly id: number;
-      readonly ok: boolean;
-      readonly detail: string;
     }
   /**
    * `tailscale` 的回执：`ok` 时带最新快照（`forget` 之后没有任何节点，快照为 null）。
@@ -745,17 +736,6 @@ export const GUEST_COMMAND_VERSION = 1;
 export const GUEST_COMMAND_MAX_CHUNK = 16 * 1024;
 /** 同时存活的 guest 命令进程上限：一个进程 = 一个子 Worker = 一个线程，不能无限开。 */
 export const GUEST_COMMAND_MAX_PROCS = 16;
-
-/**
- * 帧族：
- *
- *  - `cmd`：guest 里的 `node` 命令（VM Worker 的 addCommand handler）；
- *  - `pty`：真 PTY（DSH 的终端面板 → VM Worker 的 `vm.spawn(...,{pty:true})`）。
- *
- * 两族复用同一条页面预建的 VM↔DSH 直连端口，靠 `kind` 区分。**解码方遇到不认识的
- * kind 返回 `null`**，不要当成坏帧。
- */
-export type GuestCommandKind = "cmd" | "pty";
 
 /**
  * 执行体：脚本文件，或 `-e/-p` 的源码。

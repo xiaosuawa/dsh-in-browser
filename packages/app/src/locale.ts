@@ -22,9 +22,6 @@ export type ShellLocale = string;
 /** 一份语言的字典：扁平键 → 模板字符串。 */
 export type Dictionary = Readonly<Record<string, string>>;
 
-/** 翻译函数：`{name}` 占位由 `params` 填充；缺失的键原样返回键名。 */
-export type Translate = (key: string, params?: Record<string, unknown>) => string;
-
 /** 语言偏好的存储键：`?lang=` 显式指定后写在这里，刷新仍生效。 */
 export const SHELL_LOCALE_STORAGE_KEY = "dshweb-locale";
 
@@ -81,7 +78,8 @@ export const SHELL_ZH: Dictionary = {
   "config.warn.serversDropped": "network.servers 有 {count} 项为空/非法/重复，已忽略",
   "config.warn.serversOverLimit": "最多保存 {max} 个 wisp 服务器，多的已忽略",
   "config.warn.routesDropped": "network.routes 有 {count} 项 host/baseURL 非法，已忽略",
-  "config.warn.wispWithoutServers": "wisp 路径还没有服务器地址：本次启动不会装网卡（applied=false）",
+  "config.warn.wispWithoutServers":
+    "wisp 路径还没有服务器地址：本次启动不会装网卡（applied=false）",
   "config.warn.tailnetExitNodeRequired": "仅 tailnet 路径没有出口节点：公网不会生效",
   "config.warn.tailnetNeedsTailscale": "仅 tailnet 路径没有启用 Tailscale：网络不会生效",
   "config.warn.tailscaleWithoutAuthKey":

@@ -133,11 +133,9 @@ export {
   createRemoteThreadHost,
   createRemoteWorkerClass,
   type RemoteThreadChildChannel,
-  type RemoteThreadChildMessage,
   type RemoteThreadHandle,
   type RemoteThreadHost,
   type RemoteThreadHostOptions,
-  type RemoteThreadParentMessage,
   type RemoteThreadSpawn,
   type RemoteThreadSpawnRequest,
   type RemoteWorker,
@@ -298,7 +296,6 @@ export {
 export {
   assembleRuntime,
   assembleThreadRuntime,
-  setDefaultPtyBackend,
   type RuntimeAssets,
   type AssembledRuntime,
   type AssembleRuntimeOptions,
@@ -910,8 +907,4 @@ export {
   type NetStream,
   type NetTransport,
 } from "./net/transport.ts";
-export {
-  createWispTransport,
-  createFakeIpResolver,
-  isWispFakeAddress,
-} from "./net/wisp-transport.ts";
+export { createWispTransport, createFakeIpResolver } from "./net/wisp-transport.ts";

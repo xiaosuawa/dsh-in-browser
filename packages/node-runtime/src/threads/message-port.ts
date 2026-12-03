@@ -262,11 +262,3 @@ export function nodeMessagePortEndpoint(port: {
     handle: port,
   };
 }
-
-/** 把一组原生端口包装成 `NodeMessagePort`（跨线程适配器用）。 */
-export function wrapNodeMessagePorts(
-  natives: readonly unknown[],
-  wrap: (native: unknown) => NodeMessagePort,
-): readonly NodeMessagePort[] {
-  return natives.map(wrap);
-}

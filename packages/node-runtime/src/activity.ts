@@ -17,8 +17,6 @@ export interface ActivityTracker {
   /** 当前已空闲时立即 resolve；否则等到活动计数下一次归零时 resolve。 */
   whenIdle(): Promise<void>;
   snapshot(): ActivitySnapshot;
-  /** 诊断标签（单测断言用）。 */
-  readonly kinds: readonly string[];
 }
 
 export function createActivityTracker(): ActivityTracker {
@@ -70,9 +68,6 @@ export function createActivityTracker(): ActivityTracker {
         total: [...counts.values()].reduce((sum, value) => sum + value, 0),
         byKind: Object.fromEntries(counts),
       };
-    },
-    get kinds(): readonly string[] {
-      return [...counts.keys()];
     },
   };
 }

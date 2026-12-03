@@ -9,12 +9,7 @@
 
 import { TransportError, isTransportError, transportError } from "./transport.ts";
 import { MuxConnection, waitForMuxReady } from "./mux.ts";
-import type {
-  MessageDuplex,
-  MessageDuplexHandlers,
-  MessagePortLike,
-  MuxListener,
-} from "./mux.ts";
+import type { MessageDuplex, MessageDuplexHandlers, MessagePortLike, MuxListener } from "./mux.ts";
 import type { NetConnectOptions, NetErrorCode, NetStream, NetTransport } from "./transport.ts";
 
 // 控制面
@@ -242,30 +237,6 @@ function isIPv4Literal(host: string): boolean {
     if (Number(part) > 255) return false;
   }
   return true;
-}
-
-/**
- * `connect` 的目标地址：capd 的 `Params::host` 直接接受 `localhost` 与 IPv4 字面量，所以不要
- * 把 `localhost` 改写成 `127.0.0.1`（改写会改变调用方观察到的 remoteAddress）。
- * 非 loopback / IPv6 在路由层就不该走到这里，明确报错而不是把怪 host 发给 capd。
- */
-function normalizeConnectHost(host: string, port: number): string {
-  const lowered = stripBrackets(host.toLowerCase());
-  if (lowered === "localhost" || lowered === "localhost.") return host;
-  if (isIPv4Literal(lowered)) return lowered;
-  if (lowered === "::1" || lowered === "0:0:0:0:0:0:0:1") {
-    throw transportError(
-      "ENETUNREACH",
-      `${ROUTE_HINT}: IPv6 target ${host}:${String(port)} is not supported; the guest bridge binds IPv4 loopback only`,
-      { host, port, syscall: "connect" },
-    );
-  }
-  throw transportError(
-    "EINVAL",
-    `${ROUTE_HINT}: only guest loopback addresses (127.0.0.1/localhost) are accepted, got ${host}:${String(port)};` +
-      " non-loopback targets are routed by NetworkRouter to the external transport",
-    { host, port, syscall: "connect" },
-  );
 }
 
 /**

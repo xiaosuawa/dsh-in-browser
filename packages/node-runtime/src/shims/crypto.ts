@@ -6,9 +6,13 @@
 import { hmac } from "@noble/hashes/hmac.js";
 import { md5, sha1 } from "@noble/hashes/legacy.js";
 import { sha224, sha256, sha384, sha512 } from "@noble/hashes/sha2.js";
-import { concatBytes, decodeBytes, encodeString, toBytes as toBytesView } from "../bytes.ts";
-
-type Bytes = Uint8Array;
+import {
+  type Bytes,
+  concatBytes,
+  decodeBytes,
+  encodeString,
+  toBytes as toBytesView,
+} from "../bytes.ts";
 
 type Hasher = ((bytes: Bytes) => Bytes) & { create(): unknown };
 

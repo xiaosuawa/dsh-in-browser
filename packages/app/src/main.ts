@@ -3036,8 +3036,8 @@ async function main(): Promise<void> {
       void answerOpenPath(request);
     },
   });
-  // 排障入口：`__dshweb.exec("ps")` / `probeConnect(...)`。只在浏览器自动化
-  // （Playwright 置 navigator.webdriver）下暴露，避免普通页面把机器执行面挂到全局。
+  // 排障入口：`__dshweb.exec("ps")`。只在浏览器自动化（Playwright 置 navigator.webdriver）
+  // 下暴露，避免普通页面把机器执行面挂到全局。
   if (navigator.webdriver) (globalThis as { __dshweb?: WorkerMachine }).__dshweb = machine;
 
   // 页面可见性：隐藏时让 VM 暂停 cmd 心跳（整页冻结时宿主 Worker 也停摆）。

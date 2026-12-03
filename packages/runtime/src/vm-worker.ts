@@ -3466,28 +3466,6 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
     })();
     return;
   }
-  if (msg.type === "connect-probe") {
-    const id = msg.id;
-    void (async () => {
-      try {
-        if (vm === null) throw new Error("machine is not running");
-        // 探针走预览用的同一条数据面（capd TCP），不再穿 kwtty：能用它连上，预览就能连上。
-        const socket = await connectPreview(msg.port);
-        try {
-          socket.close();
-        } catch {}
-        post({ type: "connect-probe-result", id, ok: true, detail: "ok" });
-      } catch (error) {
-        post({
-          type: "connect-probe-result",
-          id,
-          ok: false,
-          detail: errorText(error),
-        });
-      }
-    })();
-    return;
-  }
   // Tailscale 节点控制：节点在本线程，页面只能经这里问。私钥（state）不出本线程。
   if (msg.type === "tailscale") {
     const id = msg.id;

@@ -149,9 +149,6 @@ export function readWholeFile(host: FsHost, path: string): Uint8Array {
   }
 }
 
-/** 单次 `readv` 的字节预算：超过它的文件退回分片读（与模块加载器原来的上限一致）。 */
-export const READV_MAX_BYTES = 1024 * 1024;
-
 /** 读错误的 Node 形状（`code`/`errno`/`syscall`/`path`）：批量读单条失败时用它，别抛裸 Error。 */
 const readFailure = (code: string, syscall: string, path: string): Error =>
   Object.assign(new Error(`${code}: ${syscall} '${path}'`), {

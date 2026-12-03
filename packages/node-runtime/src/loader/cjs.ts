@@ -154,10 +154,6 @@ export class BuiltinLoader {
   setOverride(id: string, exports: unknown): void {
     this.overrides = new Map(this.overrides).set(id.replace(/^node:/u, ""), exports);
   }
-
-  get loadedIds(): string[] {
-    return [...this.cache.keys()];
-  }
 }
 
 /**

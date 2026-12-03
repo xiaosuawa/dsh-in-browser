@@ -30,5 +30,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "node ../image/src/build/client-bundles.ts"
   },
+  "dependencies": {
+    "@dshweb/plugin-kit": "workspace:*",
+    "react": "18.3.1"
+  },
   "license": "GPL-3.0-or-later"
 }
