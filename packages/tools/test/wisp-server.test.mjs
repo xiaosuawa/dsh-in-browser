@@ -4,14 +4,17 @@
  * 拒绝未授权目标。不依赖外网：目标 TCP 服务就在测试进程里。
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 
 import { createWispClient } from "../../node-runtime/src/net/wisp.ts";
 import { startWispServer } from "../src/wisp-server.mjs";
 
 const HEADER = 5;
+const WISP_CLI = fileURLToPath(new URL("../src/wisp-server.mjs", import.meta.url));
 
 const withTimeout = (promise, ms, label) =>
   Promise.race([
@@ -156,4 +159,24 @@ test("--allow 白名单：未授权目标返回 BLOCKED_BY_PROXY", async () => {
     await wisp.close();
     await echo.close();
   }
+});
+
+test("CLI 缺少选项值时报错，不静默回落到默认值", () => {
+  for (const args of [["--host"], ["--port"], ["--credit"], ["--allow"]]) {
+    const result = spawnSync(process.execPath, [WISP_CLI, ...args], { encoding: "utf8" });
+    assert.equal(result.status, 1, `${args.join(" ")} should exit with code 1`);
+    assert.match(result.stderr, /requires a value \(see --help\)/u);
+  }
+  // 下一个 token 是另一个选项时，不能被当成上一个选项的值吞掉。
+  const swallowed = spawnSync(process.execPath, [WISP_CLI, "--host", "--port"], {
+    encoding: "utf8",
+  });
+  assert.equal(swallowed.status, 1);
+  assert.match(swallowed.stderr, /--host requires a value/u);
+});
+
+test("CLI --help 仍然正常退出", () => {
+  const result = spawnSync(process.execPath, [WISP_CLI, "--help"], { encoding: "utf8" });
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /usage: pnpm wisp/u);
 });
