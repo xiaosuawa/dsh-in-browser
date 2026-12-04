@@ -29,9 +29,11 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { NPM_ROOTFS_PACKAGE, resolveNpmPackageRoot, stageNpmRootfs } from "../src/build/npm.ts";
+import { canCreateSymlinks } from "./lib/symlink-probe.mjs";
 
 test("npm 10 写进 rootfs：剪 man/docs/node-gyp、minify、npm/npx 指向真 CLI、能跑 --version", async () => {
   const root = mkdtempSync(join(tmpdir(), "dshweb-npm-rootfs-"));
+  const canLink = canCreateSymlinks();
   try {
     // 幂等性：先放一个 stale 文件，staging 必须先清掉（版本升级不残留）。
     const stale = join(root, NPM_ROOTFS_PACKAGE, "stale.txt");
@@ -81,16 +83,36 @@ test("npm 10 写进 rootfs：剪 man/docs/node-gyp、minify、npm/npx 指向真 
     const meta = JSON.parse(readFileSync(join(root, "usr/local/share/doc/npm/npm.json"), "utf8"));
     assert.deepEqual(meta.bin, ["npm", "npx"]);
     assert.equal(meta.entry, "/usr/local/lib/node_modules/npm/bin/npm-cli.js");
-    if (process.platform !== "win32") {
-      assert.equal(lstatSync(join(root, "usr/local/bin/npm")).isSymbolicLink(), true);
-      assert.equal(
-        readlinkSync(join(root, "usr/local/bin/npm")),
-        "../lib/node_modules/npm/bin/npm-cli.js",
+    // bin 入口：能建 symlink 就必须指向真 CLI（Windows 的 readlink 返回反斜杠形式，
+    // 用 join() 拼出平台相符的期望值）；不能建时必须留下 skipped 记录、不留半成品。
+    const binLinks = [
+      ["npm", join("..", "lib", "node_modules", "npm", "bin", "npm-cli.js")],
+      ["npx", join("..", "lib", "node_modules", "npm", "bin", "npx-cli.js")],
+    ];
+    const binSkipped = result.skipped.filter((entry) =>
+      entry.includes(join("usr", "local", "bin")),
+    );
+    if (canLink) {
+      assert.deepEqual(
+        binSkipped,
+        [],
+        `bin symlinks should not be skipped: ${binSkipped.join(", ")}`,
       );
+      for (const [name, target] of binLinks) {
+        const path = join(root, "usr/local/bin", name);
+        assert.equal(lstatSync(path).isSymbolicLink(), true, `${name} should be a symlink`);
+        assert.equal(readlinkSync(path), target, `${name} should point at the real CLI`);
+      }
+    } else {
       assert.equal(
-        readlinkSync(join(root, "usr/local/bin/npx")),
-        "../lib/node_modules/npm/bin/npx-cli.js",
+        binSkipped.length,
+        binLinks.length,
+        "both bin symlinks must be reported skipped",
       );
+      assert.equal(process.platform, "win32", "Linux builds must create the bin symlinks");
+      for (const [name] of binLinks) {
+        assert.equal(existsSync(join(root, "usr/local/bin", name)), false);
+      }
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -8,7 +8,8 @@
  *
  * `npm`/`npx` 不在这里：它们是真 npm，由 `npm.test.mjs` 覆盖。
  *
- * Windows 没有 symlink 权限，测试只断言文件；Linux 上才断言链接。
+ * Windows 上能否建 symlink 取决于开发者模式 / 组策略，所以按实际能力断言（见
+ * `lib/symlink-probe.mjs`）：能建就校验目标，不能建就要求两条都记进 skipped 且不留链接。
  */
 import assert from "node:assert/strict";
 import {
@@ -25,14 +26,20 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { stagePnpmRootfs } from "../src/build/pnpm.ts";
+import { canCreateSymlinks } from "./lib/symlink-probe.mjs";
 
 const makeRoot = () => mkdtempSync(join(tmpdir(), "dshweb-pnpm-rootfs-"));
 
 test("pnpm 10 写进 rootfs：npm 全局布局 + 包装脚本", () => {
   const root = makeRoot();
   try {
+    const canLink = canCreateSymlinks();
     const result = stagePnpmRootfs(root, () => {});
-    assert.equal(result.skipped.length, process.platform === "win32" ? 2 : 0);
+    assert.equal(
+      result.skipped.length,
+      canLink ? 0 : 2,
+      `staging skipped: ${result.skipped.join(", ")}`,
+    );
     for (const relative of [
       "usr/local/lib/node_modules/pnpm/pnpm.js",
       "usr/local/lib/node_modules/pnpm/pnpx.js",
@@ -63,14 +70,23 @@ test("pnpm 10 写进 rootfs：npm 全局布局 + 包装脚本", () => {
       /manage_package_manager_versions/u,
     );
 
-    if (process.platform !== "win32") {
-      assert.equal(lstatSync(join(root, "usr/local/bin/pnpm")).isSymbolicLink(), true);
-      assert.equal(
-        readlinkSync(join(root, "usr/local/bin/pnpm")),
-        "../lib/node_modules/pnpm/pnpm.js",
-      );
-    } else {
-      assert.equal(result.skipped.length, 2, "Windows should skip exactly 2 symlinks");
+    // bin 入口：链接目标必须指向包装脚本（Windows 的 readlink 返回反斜杠形式，用
+    // join() 拼出平台相符的期望值）。
+    const links = [
+      ["pnpm", join("..", "lib", "node_modules", "pnpm", "pnpm.js")],
+      ["pnpx", join("..", "lib", "node_modules", "pnpm", "pnpx.js")],
+    ];
+    for (const [name, target] of links) {
+      const path = join(root, "usr/local/bin", name);
+      if (canLink) {
+        assert.equal(lstatSync(path).isSymbolicLink(), true, `${name} should be a symlink`);
+        assert.equal(readlinkSync(path), target, `${name} should point into node_modules`);
+      } else {
+        assert.equal(existsSync(path), false, `${name} must not exist without symlink support`);
+      }
+    }
+    if (!canLink) {
+      assert.equal(process.platform, "win32", "Linux builds must create the bin symlinks");
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
