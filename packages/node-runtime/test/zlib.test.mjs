@@ -107,3 +107,124 @@ test("brotli：解压真实 br 数据（纯 JS brotli 解码器）", async () =>
   await done;
   assert.equal(decoder.decode(Buffer.concat(chunks)), text);
 });
+
+/**
+ * 用宿主真 zlib 造一条"服务端每写一段就 sync flush"的压缩流，返回每段对应的压缩字节。
+ *
+ * 这正是 `fetch` 遇到 `content-encoding` 的真实形态：网关每吐一个 SSE 事件就 flush 一次，
+ * 解压端必须"边到边解"。压缩端用宿主的真 zlib（不是被测的 shim）。
+ * @param {"gzip" | "deflate" | "deflateRaw"} format - 压缩格式。
+ * @param {readonly string[]} parts - 逐段写入的明文。
+ * @returns {Promise<{ segments: Buffer[] }>} 每段对应的压缩字节。
+ */
+async function flushedSegments(format, parts) {
+  const host = await import("node:zlib");
+  const compressor =
+    format === "gzip"
+      ? host.createGzip({ flush: host.constants.Z_SYNC_FLUSH })
+      : format === "deflate"
+        ? host.createDeflate({ flush: host.constants.Z_SYNC_FLUSH })
+        : host.createDeflateRaw({ flush: host.constants.Z_SYNC_FLUSH });
+  const emitted = [];
+  compressor.on("data", (chunk) => emitted.push(chunk));
+  const segments = [];
+  for (const text of parts) {
+    const before = emitted.length;
+    await new Promise((resolve) => {
+      compressor.write(text, () => compressor.flush(host.constants.Z_SYNC_FLUSH, resolve));
+    });
+    segments.push(Buffer.concat(emitted.slice(before)));
+  }
+  await new Promise((resolve) => compressor.end(resolve));
+  return { segments };
+}
+
+/**
+ * 断言"每喂一段就吐一段"：`end()` 之前数据必须已经到下游。
+ * @param {object} stream - 运行时的解压 Transform。
+ * @param {readonly Buffer[]} segments - 逐段压缩字节。
+ * @param {readonly string[]} expected - 逐段明文。
+ */
+async function assertStreamsPerSegment(stream, segments, expected) {
+  const decoded = [];
+  stream.on("data", (chunk) => decoded.push(String(chunk)));
+  const ended = new Promise((resolve) => stream.on("end", resolve));
+  for (const [index, segment] of segments.entries()) {
+    const before = decoded.length;
+    stream.write(segment);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(
+      decoded.slice(before),
+      [expected[index]],
+      `第 ${index + 1} 段必须在 end 之前就解出来（攒到 EOF 再解 = 一条 SSE 变成最后一次性吐完）`,
+    );
+  }
+  stream.end();
+  await ended;
+  assert.deepEqual(decoded, expected);
+}
+
+test("createGunzip 增量解压：每喂一段就吐一段，不等 EOF", async () => {
+  const zlib = runtime.require("node:zlib");
+  const parts = ["event-1 ", "event-2 ", "event-3 "];
+  const { segments } = await flushedSegments("gzip", parts);
+  assert.ok(segments.length === parts.length && segments.every((segment) => segment.length > 0));
+  await assertStreamsPerSegment(
+    zlib.createGunzip({
+      flush: zlib.constants.Z_SYNC_FLUSH,
+      finishFlush: zlib.constants.Z_SYNC_FLUSH,
+    }),
+    segments,
+    parts,
+  );
+});
+
+test("createInflate / createInflateRaw 增量解压（zlib 包装与裸 DEFLATE 各一条）", async () => {
+  const zlib = runtime.require("node:zlib");
+  const parts = ["tick-1 ", "tick-2 "];
+  const zlibStream = await flushedSegments("deflate", parts);
+  await assertStreamsPerSegment(zlib.createInflate(), zlibStream.segments, parts);
+  const rawStream = await flushedSegments("deflateRaw", parts);
+  await assertStreamsPerSegment(zlib.createInflateRaw(), rawStream.segments, parts);
+});
+
+test("createUnzip 按魔数选 gzip / zlib", async () => {
+  const zlib = runtime.require("node:zlib");
+  const host = await import("node:zlib");
+  const text = "unzip detects the wrapper";
+  for (const compressed of [
+    host.gzipSync(text),
+    host.deflateSync(text),
+    zlib.gzipSync(text),
+    zlib.deflateSync(text),
+  ]) {
+    const stream = zlib.createUnzip();
+    const chunks = [];
+    stream.on("data", (chunk) => chunks.push(String(chunk)));
+    const ended = new Promise((resolve) => stream.on("end", resolve));
+    // 分两块喂：头两个字节判魔数，剩下的照常流式解。
+    stream.write(compressed.subarray(0, 1));
+    stream.write(compressed.subarray(1));
+    stream.end();
+    await ended;
+    assert.equal(chunks.join(""), text);
+  }
+});
+
+test("deflate/inflate 是 zlib 包装，deflateRaw/inflateRaw 是裸 DEFLATE（与真 Node 互通）", async () => {
+  const zlib = runtime.require("node:zlib");
+  const host = await import("node:zlib");
+  const text = encoder.encode("wrapper check ".repeat(16));
+  // 运行时产的字节交给真 Node 解：命名一旦错位（zlib 当裸流）这里直接炸。
+  assert.equal(decoder.decode(host.inflateSync(zlib.deflateSync(text))), decoder.decode(text));
+  assert.equal(
+    decoder.decode(host.inflateRawSync(zlib.deflateRawSync(text))),
+    decoder.decode(text),
+  );
+  // 真 Node 产的字节交给运行时解。
+  assert.equal(decoder.decode(zlib.inflateSync(host.deflateSync(text))), decoder.decode(text));
+  assert.equal(
+    decoder.decode(zlib.inflateRawSync(host.deflateRawSync(text))),
+    decoder.decode(text),
+  );
+});

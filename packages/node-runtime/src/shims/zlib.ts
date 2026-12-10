@@ -10,6 +10,11 @@ import {
   gzipSync as fflateGzip,
   inflateSync as fflateInflate,
   deflateSync as fflateDeflate,
+  zlibSync as fflateZlib,
+  unzlibSync as fflateUnzlib,
+  Gunzip as FflateGunzip,
+  Inflate as FflateInflate,
+  Unzlib as FflateUnzlib,
 } from "fflate";
 import { BrotliDecompressBuffer as brotliDecompressBytes } from "../codec/brotli.ts";
 import { Decompress as FzstdDecompress, decompress as fzstdDecompress } from "fzstd";
@@ -135,38 +140,27 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
     return BufferImpl.isBuffer(bytes) ? bytes : (BufferImpl.from(bytes) as Bytes);
   };
 
-  /** 用"攒齐再压"实现 Node 的 Transform 流：DSH 的持久化文件都很小，先保证语义。 */
-  const createTransform = (
-    compress: (bytes: Bytes) => Bytes,
-    options?: { flush?: number },
-  ): unknown => {
-    const chunks: Bytes[] = [];
-    const stream = new Transform({
-      transform(chunk: unknown, _encoding: unknown, callback: () => void) {
-        chunks.push(toBytes(chunk));
-        callback();
-      },
-      flush(callback: () => void) {
-        const joined = chunks.reduce((total, chunk) => total + chunk.length, 0);
-        const merged = new Uint8Array(joined);
-        let offset = 0;
-        for (const chunk of chunks) {
-          merged.set(chunk, offset);
-          offset += chunk.length;
-        }
-        // 流输出也必须是 Buffer：下游常见 `chunk.toString('hex')`、`Buffer.concat(chunks)`。
-        (this as unknown as { push(chunk: unknown): unknown }).push(toNodeBytes(compress(merged)));
-        callback();
-      },
-    });
-    if (options?.flush !== undefined) void options.flush;
-    // ── minizlib 兼容（npm 的 tar / minipass-fetch 用它解 HTTP `content-encoding: gzip`）──
-    // minizlib 直接插 node:zlib 的内部：取 `stream._handle` 并临时 no-op 它的 `close`，
-    // 然后调 `stream._processChunk(chunk, flushFlag)`，自己把每次返回的 Buffer 拼起来。
-    // 我们的 zlib 是纯 JS、没有原生 handle —— 给一个空 handle + 同步 `_processChunk`：
-    // 攒到能解开就把结果返回（并清空），还解不开就返回空 Buffer 继续攒。
-    // 没有这两样，npm 一解 gzip 响应就抛 "Cannot read properties of undefined (reading 'close')"。
-    const compat = stream as unknown as {
+  /** zlib 流选项里我们真正会读的字段（`flush` 是"每次写完就吐"，`finishFlush` 决定收尾语义）。 */
+  interface ZlibStreamOptions {
+    readonly flush?: number;
+    readonly finishFlush?: number;
+  }
+
+  /**
+   * minizlib 兼容（npm 的 tar / minipass-fetch 用它解 HTTP `content-encoding: gzip`）。
+   *
+   * minizlib 直接插 node:zlib 的内部：取 `stream._handle` 并临时 no-op 它的 `close`，
+   * 然后调 `stream._processChunk(chunk, flushFlag)`，自己把每次返回的 Buffer 拼起来。
+   * 我们的 zlib 是纯 JS、没有原生 handle —— 给一个空 handle + 同步 `_processChunk`：
+   * 攒到能解开就把结果返回（并清空），还解不开就返回空 Buffer 继续攒。
+   * 没有这两样，npm 一解 gzip 响应就抛 "Cannot read properties of undefined (reading 'close')"。
+   *
+   * `_processChunk` 与 Transform 的读侧**各用各的状态**（`pending` + one-shot 解码器 vs
+   * 增量解码器）：minizlib 只走 `_processChunk`、普通流只走 `_transform`，不会同时用；
+   * 混用只会重复出数据，不共享状态才不会互相破坏。
+   */
+  const attachMinizlibCompat = (stream: unknown, oneShot: (bytes: Bytes) => Bytes): void => {
+    const compat = stream as {
       _handle?: { close?: () => void };
       _processChunk?: (chunk: unknown, flushFlag?: number) => unknown;
       close?: () => void;
@@ -188,7 +182,7 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
         offset += item.length;
       }
       try {
-        const out = toNodeBytes(compress(merged));
+        const out = toNodeBytes(oneShot(merged));
         pending.length = 0;
         return out;
       } catch {
@@ -196,7 +190,148 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
         return toNodeBytes(new Uint8Array(0));
       }
     };
+  };
+
+  /** 用"攒齐再压"实现 Node 的 Transform 流：DSH 的持久化文件都很小，先保证语义。 */
+  const createTransform = (
+    compress: (bytes: Bytes) => Bytes,
+    options?: ZlibStreamOptions,
+  ): unknown => {
+    const chunks: Bytes[] = [];
+    const stream = new Transform({
+      transform(chunk: unknown, _encoding: unknown, callback: () => void) {
+        chunks.push(toBytes(chunk));
+        callback();
+      },
+      flush(callback: () => void) {
+        const joined = chunks.reduce((total, chunk) => total + chunk.length, 0);
+        const merged = new Uint8Array(joined);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.length;
+        }
+        // 流输出也必须是 Buffer：下游常见 `chunk.toString('hex')`、`Buffer.concat(chunks)`。
+        (this as unknown as { push(chunk: unknown): unknown }).push(toNodeBytes(compress(merged)));
+        callback();
+      },
+    });
+    if (options?.flush !== undefined) void options.flush;
+    attachMinizlibCompat(stream, compress);
     return stream;
+  };
+
+  /** fflate 的流式解码器（`Gunzip`/`Unzlib`/`Inflate` 同形）。 */
+  interface FlateDecoder {
+    push(chunk: Uint8Array, final?: boolean): void;
+  }
+
+  /** 造一个增量解码器：`ondata` 每解出一段就回调一次（`final` 表示这一段之后流已结束）。 */
+  type FlateDecoderFactory = (ondata: (data: Uint8Array, final: boolean) => void) => FlateDecoder;
+
+  /**
+   * 收尾时允许流不完整吗？
+   *
+   * Node 的 `finishFlush: Z_SYNC_FLUSH/Z_FULL_FLUSH` 表示"对端没给完整尾部也接受"（undici
+   * 给解压流传的正是 `Z_SYNC_FLUSH`：SSE 被中断时也要把已到的字节交出去）。fflate 的增量
+   * 解码器本身不校验 gzip 尾部，这里再兜一层，让语义与 Node 对齐。
+   */
+  const toleratesTruncatedEnd = (options?: ZlibStreamOptions): boolean =>
+    options?.finishFlush === CONSTANTS.Z_SYNC_FLUSH ||
+    options?.finishFlush === CONSTANTS.Z_FULL_FLUSH;
+
+  /**
+   * 流式解压 Transform：喂一块解一块。
+   *
+   * 这是 `fetch` 解 `content-encoding` 的必经之路（见文件头），不能攒到 EOF：
+   * 一条 SSE 的每个事件都必须立刻变成下游的 chunk。
+   *
+   * `finalizable` 决定收尾时要不要给解码器补一次 `push(空, final=true)`：
+   * fflate 的 `Unzlib` 在输入已经吃完后再收尾，会因为"结尾不足 4 字节（Adler-32）"抛
+   * `invalid zlib data`（它要求尾部还在缓冲里），所以 zlib 包装的那几条流不补 final；
+   * `Gunzip`/裸 `Inflate` 补 final 是安全的（顺带做 gzip 的 CRC/长度校验）。
+   */
+  const createDecompressStream = (
+    createDecoder: FlateDecoderFactory,
+    oneShot: (bytes: Bytes) => Bytes,
+    options?: ZlibStreamOptions,
+    finalizable = true,
+  ): unknown => {
+    /** 解码器在第一次写入时创建（`ondata` 要往流里 push，那时 `stream` 已经赋值）。 */
+    let decoder: FlateDecoder | null = null;
+    let stream: { push(chunk: unknown): boolean } | null = null;
+    /** 解码器自己已经走到流末尾（`ondata` 的 `final`）：不必再补一次 final。 */
+    let ended = false;
+    const decoderFor = (): FlateDecoder => {
+      if (decoder !== null) return decoder;
+      decoder = createDecoder((data, final) => {
+        if (final) ended = true;
+        if (data.length === 0) return;
+        // 流输出也必须是 Buffer：下游常见 `chunk.toString('hex')`、`Buffer.concat(chunks)`。
+        stream?.push(toNodeBytes(data));
+      });
+      return decoder;
+    };
+    const created = new Transform({
+      transform(chunk: unknown, _encoding: unknown, callback: (error?: Error) => void) {
+        try {
+          decoderFor().push(toBytes(chunk), false);
+          callback();
+        } catch (error) {
+          callback(error instanceof Error ? error : new Error(String(error)));
+        }
+      },
+      flush(callback: (error?: Error) => void) {
+        // 空流（204/HEAD、或 body 一个字节都没有）没有解码器可收尾。
+        if (decoder === null || ended || !finalizable) {
+          callback();
+          return;
+        }
+        try {
+          (decoder as FlateDecoder).push(new Uint8Array(0), true);
+          callback();
+        } catch (error) {
+          if (toleratesTruncatedEnd(options)) {
+            callback();
+            return;
+          }
+          callback(error instanceof Error ? error : new Error(String(error)));
+        }
+      },
+    });
+    stream = created as unknown as { push(chunk: unknown): boolean };
+    attachMinizlibCompat(created, oneShot);
+    return created;
+  };
+
+  /**
+   * `createUnzip`：先看魔数再选解码器（gzip 1f 8b / 其余按 zlib 包装），与 Node 一致。
+   * 头两个字节到齐前先攒着，不能把半截头喂给解码器。
+   */
+  const createUnzipDecoder: FlateDecoderFactory = (ondata) => {
+    let inner: FlateDecoder | null = null;
+    let header = new Uint8Array(0);
+    return {
+      push(chunk, final = false) {
+        if (inner !== null) {
+          inner.push(chunk, final);
+          return;
+        }
+        if (chunk.length > 0) {
+          const merged = new Uint8Array(header.length + chunk.length);
+          merged.set(header, 0);
+          merged.set(chunk, header.length);
+          header = merged;
+        }
+        if (header.length < 2 && !final) return;
+        const gzip = header.length >= 2 && header[0] === 0x1f && header[1] === 0x8b;
+        const decoder: FlateDecoder = gzip ? new FflateGunzip(ondata) : new FflateUnzlib(ondata);
+        const pending = header;
+        header = new Uint8Array(0);
+        inner = decoder;
+        decoder.push(pending, final);
+      },
+    };
   };
 
   const syncOnly = (name: string, run: (bytes: Bytes) => Bytes) => {
@@ -215,8 +350,12 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
 
   const gzip = syncOnly("gzip", (bytes) => fflateGzip(bytes));
   const gunzip = syncOnly("gunzip", (bytes) => fflateGunzip(bytes));
-  const deflate = syncOnly("deflate", (bytes) => fflateDeflate(bytes));
-  const inflate = syncOnly("inflate", (bytes) => fflateInflate(bytes));
+  // Node 的 wrapper 语义：`deflate`/`inflate` 是 zlib 包装，`deflateRaw`/`inflateRaw` 是裸
+  // DEFLATE。fflate 的 `deflateSync`/`inflateSync` 是裸的，`zlibSync`/`unzlibSync` 带包装。
+  const deflate = syncOnly("deflate", (bytes) => fflateZlib(bytes));
+  const inflate = syncOnly("inflate", (bytes) => fflateUnzlib(bytes));
+  const deflateRaw = syncOnly("deflateRaw", (bytes) => fflateDeflate(bytes));
+  const inflateRaw = syncOnly("inflateRaw", (bytes) => fflateInflate(bytes));
   /**
    * brotli **解压**用 `brotli/dec/decode`（registry 的 `content-encoding: br` 只解压）。
    * 压缩不引入：`brotli` 的编码器是 Emscripten 产物，浏览器构建里会走 `Browser.T`
@@ -347,21 +486,55 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
    * 实现：函数构造器返回真实 Transform 流，并把原型链接到新建的类原型上（它继承
    * Transform.prototype）——`new zlib.Gzip()` 拿到可用流，`instanceof` 也成立。
    */
-  const streamClass = (name: string, compress: (bytes: Bytes) => Bytes): unknown => {
-    const template = createTransform(compress) as object;
-    const Klass = function (this: unknown, options?: { flush?: number }): unknown {
-      const stream = createTransform(compress, options);
+  const streamClass = (name: string, make: (options?: ZlibStreamOptions) => unknown): unknown => {
+    const template = make() as object;
+    const Klass = function (this: unknown, options?: ZlibStreamOptions): unknown {
+      const stream = make(options);
       try {
         Object.setPrototypeOf(stream as object, Klass.prototype);
       } catch {
         // 原型链改不了也不影响"能用"；instanceof 会退化为 false。
       }
       return stream;
-    } as unknown as { new (options?: { flush?: number }): unknown; prototype: object };
+    } as unknown as { new (options?: ZlibStreamOptions): unknown; prototype: object };
     Klass.prototype = Object.create(Object.getPrototypeOf(template));
     Object.defineProperty(Klass, "name", { value: name, configurable: true });
     return Klass;
   };
+
+  /** `createGunzip`：增量解 gzip（fetch 的 `content-encoding: gzip` 走这里，必须流式）。 */
+  const gunzipStream = (options?: ZlibStreamOptions): unknown =>
+    createDecompressStream(
+      (ondata) => new FflateGunzip(ondata),
+      (bytes) => fflateGunzip(bytes),
+      options,
+    );
+  /** `createInflate`：zlib 包装（RFC 1950）的增量解压。 */
+  const inflateStream = (options?: ZlibStreamOptions): unknown =>
+    createDecompressStream(
+      (ondata) => new FflateUnzlib(ondata),
+      (bytes) => fflateUnzlib(bytes),
+      options,
+      // Unzlib 收尾时要求最后 4 字节（Adler-32）还在缓冲里，输入已经吃完就抛
+      // `invalid zlib data`；不补 final（尾部校验让位于"能流式解出来"）。
+      false,
+    );
+  /** `createInflateRaw`：裸 DEFLATE 的增量解压。 */
+  const inflateRawStream = (options?: ZlibStreamOptions): unknown =>
+    createDecompressStream(
+      (ondata) => new FflateInflate(ondata),
+      (bytes) => fflateInflate(bytes),
+      options,
+    );
+  /** 自己的 `unzip`：按魔数选 gzip / zlib（Node 的 `createUnzip` 语义）。 */
+  const unzipBytes = (bytes: Bytes): Bytes =>
+    bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b
+      ? fflateGunzip(bytes)
+      : fflateUnzlib(bytes);
+  const unzipStream = (options?: ZlibStreamOptions): unknown =>
+    // 魔数要到第一次写入才能判：zlib 分支不能补 final（见 inflateStream），gzip 分支的
+    // CRC 校验也一并让掉——"先能流式解出来"优先。
+    createDecompressStream(createUnzipDecoder, unzipBytes, options, false);
 
   return {
     constants: CONSTANTS,
@@ -369,36 +542,45 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
     gunzipSync: gunzip.sync,
     deflateSync: deflate.sync,
     inflateSync: inflate.sync,
-    deflateRawSync: deflate.sync,
-    inflateRawSync: inflate.sync,
+    deflateRawSync: deflateRaw.sync,
+    inflateRawSync: inflateRaw.sync,
     gzip: gzip.async,
     gunzip: gunzip.async,
     deflate: deflate.async,
     inflate: inflate.async,
-    deflateRaw: deflate.async,
-    inflateRaw: inflate.async,
-    createGzip: (options?: { flush?: number }) =>
+    deflateRaw: deflateRaw.async,
+    inflateRaw: inflateRaw.async,
+    createGzip: (options?: ZlibStreamOptions) =>
       createTransform((bytes) => fflateGzip(bytes), options),
-    createGunzip: (options?: { flush?: number }) =>
-      createTransform((bytes) => fflateGunzip(bytes), options),
-    createDeflate: (options?: { flush?: number }) =>
+    // 解压方向是**增量**的：见 `createDecompressStream` 与文件头。
+    createGunzip: gunzipStream,
+    createDeflate: (options?: ZlibStreamOptions) =>
+      createTransform((bytes) => fflateZlib(bytes), options),
+    createInflate: inflateStream,
+    createDeflateRaw: (options?: ZlibStreamOptions) =>
       createTransform((bytes) => fflateDeflate(bytes), options),
-    createInflate: (options?: { flush?: number }) =>
-      createTransform((bytes) => fflateInflate(bytes), options),
-    createDeflateRaw: (options?: { flush?: number }) =>
-      createTransform((bytes) => fflateDeflate(bytes), options),
-    createInflateRaw: (options?: { flush?: number }) =>
-      createTransform((bytes) => fflateInflate(bytes), options),
+    createInflateRaw: inflateRawStream,
+    createUnzip: unzipStream,
     // zlib 的流类（`new`/`instanceof` 都要是真函数；见 streamClass 的注释）。
-    Gzip: streamClass("Gzip", (bytes) => fflateGzip(bytes)),
-    Gunzip: streamClass("Gunzip", (bytes) => fflateGunzip(bytes)),
-    Deflate: streamClass("Deflate", (bytes) => fflateDeflate(bytes)),
-    DeflateRaw: streamClass("DeflateRaw", (bytes) => fflateDeflate(bytes)),
-    Inflate: streamClass("Inflate", (bytes) => fflateInflate(bytes)),
-    InflateRaw: streamClass("InflateRaw", (bytes) => fflateInflate(bytes)),
-    Unzip: streamClass("Unzip", (bytes) => fflateGunzip(bytes)),
-    BrotliCompress: streamClass("BrotliCompress", () => brotliCompressUnavailable()),
-    BrotliDecompress: streamClass("BrotliDecompress", (bytes) => brotliDecompressBytes(bytes)),
+    Gzip: streamClass("Gzip", (options) => createTransform((bytes) => fflateGzip(bytes), options)),
+    Gunzip: streamClass("Gunzip", gunzipStream),
+    Deflate: streamClass("Deflate", (options) =>
+      createTransform((bytes) => fflateZlib(bytes), options),
+    ),
+    DeflateRaw: streamClass("DeflateRaw", (options) =>
+      createTransform((bytes) => fflateDeflate(bytes), options),
+    ),
+    Inflate: streamClass("Inflate", inflateStream),
+    InflateRaw: streamClass("InflateRaw", inflateRawStream),
+    Unzip: streamClass("Unzip", unzipStream),
+    BrotliCompress: streamClass("BrotliCompress", () =>
+      createTransform(() => brotliCompressUnavailable()),
+    ),
+    // brotli 只有整块解码器（`BrotliDecompressBuffer` 不能续跑），所以这条流仍然是
+    // "收齐再解"。undici 的 `accept-encoding` 只报 gzip/deflate，正常不会走到 br。
+    BrotliDecompress: streamClass("BrotliDecompress", (options) =>
+      createTransform((bytes) => brotliDecompressBytes(bytes), options),
+    ),
     crc32: (value: unknown, previous?: number) => crc32(toBytes(value), previous ?? 0),
     brotliCompressSync: brotliCompress.sync,
     brotliDecompressSync: brotliDecompress.sync,
