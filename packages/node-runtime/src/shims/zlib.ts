@@ -32,14 +32,24 @@ export interface ZlibShimOptions {
   readonly require: (id: string) => unknown;
 }
 
-const toBytes = (value: unknown): Bytes => {
+/**
+ * 把 zlib 的输入参数转成字节。
+ *
+ * `invalid` 是"参数类型不对"的错误工厂：Node 的 zlib 抛 `ERR_INVALID_ARG_TYPE`（名字是
+ * `buffer`），消息必须逐字一致（上游 `test-zlib-not-string-or-buffer.js` 会断言），所以
+ * 交给调用方用 `internal/errors` 生成，而不是在这里写死文案。
+ */
+const coerceBytes = (value: unknown, invalid?: (value: unknown) => Error): Bytes => {
   if (typeof value === "string") return utf8Encode(value);
   try {
     return toBytesView(value);
   } catch {
-    throw Object.assign(new TypeError("zlib: accepts only string / ArrayBuffer / TypedArray"), {
-      code: "ERR_INVALID_ARG_TYPE",
-    });
+    throw (
+      invalid?.(value) ??
+      Object.assign(new TypeError("zlib: accepts only string / ArrayBuffer / TypedArray"), {
+        code: "ERR_INVALID_ARG_TYPE",
+      })
+    );
   }
 };
 
@@ -145,6 +155,43 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
     readonly flush?: number;
     readonly finishFlush?: number;
   }
+
+  /**
+   * 参数类型错误的 Node 形状：`ERR_INVALID_ARG_TYPE`，名字固定是 `buffer`。
+   *
+   * 用 Node 自己的错误构造器生成（`internal/errors` 的 `invalidArgTypeHelper` 会补
+   * "Received undefined / an instance of Array / type boolean (true)"这类尾巴），上游
+   * `test-zlib-not-string-or-buffer.js` 是逐字断言消息的 —— 手写文案过不了。
+   */
+  const invalidArgument = (value: unknown): Error => {
+    try {
+      const errors = options.require("internal/errors") as {
+        codes?: {
+          ERR_INVALID_ARG_TYPE?: new (name: string, expected: string[], actual: unknown) => Error;
+        };
+      };
+      const InvalidArgumentType = errors.codes?.ERR_INVALID_ARG_TYPE;
+      if (typeof InvalidArgumentType === "function") {
+        return new InvalidArgumentType(
+          "buffer",
+          ["string", "Buffer", "TypedArray", "DataView", "ArrayBuffer"],
+          value,
+        );
+      }
+    } catch {
+      // 引导早期（internal/errors 还没加载）退回同文案的 TypeError，不影响正常路径。
+    }
+    return Object.assign(
+      new TypeError(
+        'The "buffer" argument must be of type string or an instance of Buffer, TypedArray, ' +
+          `DataView, or ArrayBuffer. Received ${String(value)}`,
+      ),
+      { code: "ERR_INVALID_ARG_TYPE" },
+    );
+  };
+
+  /** 本 shim 内的统一入口：参数不合法时抛 Node 的 `ERR_INVALID_ARG_TYPE`。 */
+  const toBytes = (value: unknown): Bytes => coerceBytes(value, invalidArgument);
 
   /**
    * minizlib 兼容（npm 的 tar / minipass-fetch 用它解 HTTP `content-encoding: gzip`）。
@@ -536,6 +583,37 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
     // CRC 校验也一并让掉——"先能流式解出来"优先。
     createDecompressStream(createUnzipDecoder, unzipBytes, options, false);
 
+  /**
+   * zlib 的流类：`new zlib.Gunzip()` 与 `instanceof zlib.Gunzip` 都是 Node 的公开契约
+   * （`on-finished` 用 `stream instanceof Zlib.Gzip` 判断；上游 `test-zlib-create-raw.js`
+   * 断言 `createInflateRaw() instanceof zlib.InflateRaw`）。
+   *
+   * 所以 `createX()` 必须**构造对应的类**，不能各自直接造一个裸 Transform —— 裸 Transform
+   * 的原型上没有这个类，`instanceof` 就是 false。
+   */
+  type ZlibStreamClass = new (options?: ZlibStreamOptions) => unknown;
+  const Gzip = streamClass("Gzip", (options) =>
+    createTransform((bytes) => fflateGzip(bytes), options),
+  ) as ZlibStreamClass;
+  const Gunzip = streamClass("Gunzip", gunzipStream) as ZlibStreamClass;
+  const Deflate = streamClass("Deflate", (options) =>
+    createTransform((bytes) => fflateZlib(bytes), options),
+  ) as ZlibStreamClass;
+  const DeflateRaw = streamClass("DeflateRaw", (options) =>
+    createTransform((bytes) => fflateDeflate(bytes), options),
+  ) as ZlibStreamClass;
+  const Inflate = streamClass("Inflate", inflateStream) as ZlibStreamClass;
+  const InflateRaw = streamClass("InflateRaw", inflateRawStream) as ZlibStreamClass;
+  const Unzip = streamClass("Unzip", unzipStream) as ZlibStreamClass;
+  const BrotliCompress = streamClass("BrotliCompress", () =>
+    createTransform(() => brotliCompressUnavailable()),
+  ) as ZlibStreamClass;
+  // brotli 只有整块解码器（`BrotliDecompressBuffer` 不能续跑），所以这条流仍然是
+  // "收齐再解"。undici 的 `accept-encoding` 只报 gzip/deflate，正常不会走到 br。
+  const BrotliDecompress = streamClass("BrotliDecompress", (options) =>
+    createTransform((bytes) => brotliDecompressBytes(bytes), options),
+  ) as ZlibStreamClass;
+
   return {
     constants: CONSTANTS,
     gzipSync: gzip.sync,
@@ -550,46 +628,31 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
     inflate: inflate.async,
     deflateRaw: deflateRaw.async,
     inflateRaw: inflateRaw.async,
-    createGzip: (options?: ZlibStreamOptions) =>
-      createTransform((bytes) => fflateGzip(bytes), options),
-    // 解压方向是**增量**的：见 `createDecompressStream` 与文件头。
-    createGunzip: gunzipStream,
-    createDeflate: (options?: ZlibStreamOptions) =>
-      createTransform((bytes) => fflateZlib(bytes), options),
-    createInflate: inflateStream,
-    createDeflateRaw: (options?: ZlibStreamOptions) =>
-      createTransform((bytes) => fflateDeflate(bytes), options),
-    createInflateRaw: inflateRawStream,
-    createUnzip: unzipStream,
-    // zlib 的流类（`new`/`instanceof` 都要是真函数；见 streamClass 的注释）。
-    Gzip: streamClass("Gzip", (options) => createTransform((bytes) => fflateGzip(bytes), options)),
-    Gunzip: streamClass("Gunzip", gunzipStream),
-    Deflate: streamClass("Deflate", (options) =>
-      createTransform((bytes) => fflateZlib(bytes), options),
-    ),
-    DeflateRaw: streamClass("DeflateRaw", (options) =>
-      createTransform((bytes) => fflateDeflate(bytes), options),
-    ),
-    Inflate: streamClass("Inflate", inflateStream),
-    InflateRaw: streamClass("InflateRaw", inflateRawStream),
-    Unzip: streamClass("Unzip", unzipStream),
-    BrotliCompress: streamClass("BrotliCompress", () =>
-      createTransform(() => brotliCompressUnavailable()),
-    ),
-    // brotli 只有整块解码器（`BrotliDecompressBuffer` 不能续跑），所以这条流仍然是
-    // "收齐再解"。undici 的 `accept-encoding` 只报 gzip/deflate，正常不会走到 br。
-    BrotliDecompress: streamClass("BrotliDecompress", (options) =>
-      createTransform((bytes) => brotliDecompressBytes(bytes), options),
-    ),
+    // 工厂返回对应类的实例（`instanceof` 契约），解压方向是**增量**的（见
+    // `createDecompressStream` 与文件头）。
+    createGzip: (options?: ZlibStreamOptions) => new Gzip(options),
+    createGunzip: (options?: ZlibStreamOptions) => new Gunzip(options),
+    createDeflate: (options?: ZlibStreamOptions) => new Deflate(options),
+    createInflate: (options?: ZlibStreamOptions) => new Inflate(options),
+    createDeflateRaw: (options?: ZlibStreamOptions) => new DeflateRaw(options),
+    createInflateRaw: (options?: ZlibStreamOptions) => new InflateRaw(options),
+    createUnzip: (options?: ZlibStreamOptions) => new Unzip(options),
+    Gzip,
+    Gunzip,
+    Deflate,
+    DeflateRaw,
+    Inflate,
+    InflateRaw,
+    Unzip,
+    BrotliCompress,
+    BrotliDecompress,
     crc32: (value: unknown, previous?: number) => crc32(toBytes(value), previous ?? 0),
     brotliCompressSync: brotliCompress.sync,
     brotliDecompressSync: brotliDecompress.sync,
     brotliCompress: brotliCompress.async,
     brotliDecompress: brotliDecompress.async,
-    createBrotliCompress: (options?: { flush?: number }) =>
-      createTransform(() => brotliCompressUnavailable(), options),
-    createBrotliDecompress: (options?: { flush?: number }) =>
-      createTransform((bytes) => brotliDecompressBytes(bytes), options),
+    createBrotliCompress: (options?: ZlibStreamOptions) => new BrotliCompress(options),
+    createBrotliDecompress: (options?: ZlibStreamOptions) => new BrotliDecompress(options),
     zstdCompressSync,
     zstdDecompressSync,
     zstdCompress: zstdOneShotAsync("zstdCompress", (value, options) =>

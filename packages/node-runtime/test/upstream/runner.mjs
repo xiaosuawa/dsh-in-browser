@@ -164,10 +164,16 @@ function translateOpenFlags(flags) {
  * host transport 的路径映射层：posix 虚拟路径 ↔ 宿主平台路径。
  * 只映射"参与路径解析/落盘"的字段（见 `PATH_PARAMS`）；`symlink` 的 target 原样透传，
  * 保持"链接目标相对链接所在目录"的语义不被这层改写。
+ *
+ * `statv`/`readv` 的路径不在 params 里，而在 JSON body（`{paths}`，见
+ * `src/fs/sync-transport.ts`）：不映射这两个方法，模块加载器的批量读会直接拿虚拟路径去
+ * 问宿主 fs，每个文件都变成 ENOENT（vendored 整套在加载适配层时就死了）。
  */
 function createMappedTransport() {
   const inner = createHostTransport();
   const PATH_PARAMS = ["path", "from", "to", "existing", "next", "prefix", "cwd"];
+  const textEncoder = new TextEncoder();
+  const textDecoder = new TextDecoder();
   let cwdPath = "/work";
 
   const toReal = (value) => {
@@ -187,6 +193,21 @@ function createMappedTransport() {
     });
   };
 
+  /** `statv`/`readv` 的 body 是 `{ paths, ... }` JSON：逐个路径映射，其余字段原样保留。 */
+  const mapBodyPaths = (method, body) => {
+    if (method !== "statv" && method !== "readv") return body;
+    if (!(body instanceof Uint8Array) || body.byteLength === 0) return body;
+    let parsed;
+    try {
+      parsed = JSON.parse(textDecoder.decode(body));
+    } catch {
+      return body;
+    }
+    if (parsed === null || typeof parsed !== "object" || !Array.isArray(parsed.paths)) return body;
+    parsed.paths = parsed.paths.map((value) => (typeof value === "string" ? toReal(value) : value));
+    return textEncoder.encode(JSON.stringify(parsed));
+  };
+
   return {
     sync(method, params = {}, body = EMPTY) {
       const mapped = { ...params };
@@ -195,9 +216,10 @@ function createMappedTransport() {
       }
       // 数字 open flags 是 Linux 语义（运行时 platform=linux）：Windows 宿主上必须翻译。
       if (method === "fd-open") mapped.flags = translateOpenFlags(mapped.flags);
+      const mappedBody = mapBodyPaths(method, body);
       let result;
       try {
-        result = inner.sync(method, mapped, body);
+        result = inner.sync(method, mapped, mappedBody);
       } catch (error) {
         // 宿主错误把真实平台路径带出来（如 EEXIST 的 `error.path`）；posix 名字空间要还回去，
         // 否则用例里 `assert.strictEqual(err.path, d)` 拿虚拟路径比不过。

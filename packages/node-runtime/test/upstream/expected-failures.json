@@ -1,5 +1,5 @@
 {
-  "$comment": "当前已知的运行时语义差异：文件失败但原因已知，算 XFAIL（不拦 CI）。每条必须带 source（adapted|vendored，防止两种来源同名串档）+ 一行 reason；可选 match 是对首个失败行（name + message）的正则，原因变化时会被报成未预期失败，避免理由烂掉。修好后 runner 会报 XPASS，把条目删掉即可。tier=unsupported 的文件不在这里记（它们在 manifest 里就跳过）。shim 档（url/crypto/zlib）只算 conformance，逐字节差异不记。基线演进：task-33 第一版 38 条（2026-11-26）→ task-37 补 fs.rmSync 后 28 条：删掉 9 条 fs + 1 条 buffer（util.TextEncoder 随 defineLazyProperties 修好），fs 剩 4 条全是 upstream 宿主是 Windows 而运行时 platform=linux 的平台限制（浏览器里 guest 是 Linux，同一批用例应通过）。当前分布：url legacy 4、buffer 4、stream 1、string_decoder 2、util 3、assert 1、fs 4（Windows 宿主平台限制）、zlib 8、timers 1。",
+  "$comment": "当前已知的运行时语义差异：文件失败但原因已知，算 XFAIL（不拦 CI）。每条必须带 source（adapted|vendored，防止两种来源同名串档）+ 一行 reason；可选 match 是对首个失败行（name + message）的正则，原因变化时会被报成未预期失败，避免理由烂掉。修好后 runner 会报 XPASS，把条目删掉即可。tier=unsupported 的文件不在这里记（它们在 manifest 里就跳过）。shim 档（url/crypto/zlib）只算 conformance，逐字节差异不记。",
   "expectedFailures": [
     {
       "source": "vendored",
@@ -63,21 +63,9 @@
     },
     {
       "source": "vendored",
-      "file": "test/parallel/test-string-decoder-fuzz.js",
-      "reason": "StringDecoder 在 latin1/utf8/ucs2 随机分块下与原生 decoder 不一致（自写解码是近似实现）",
-      "match": "Mismatch"
-    },
-    {
-      "source": "vendored",
       "file": "test/parallel/test-util-format.js",
       "reason": "util.format('%o') 对自定义构造函数 + null-prototype 对象的显示名与 Node 不同（[Object: null prototype] vs [Foo: null prototype]）",
       "match": "null prototype"
-    },
-    {
-      "source": "vendored",
-      "file": "test/parallel/test-util-exception-with-host-port.js",
-      "reason": "uvException/errno 映射不完整：host/port 字段缺失导致 RangeError（\"err\" 收到 NaN），Node 会拼出带 host:port 的错误消息",
-      "match": "out of range"
     },
     {
       "source": "vendored",
@@ -123,12 +111,6 @@
     },
     {
       "source": "vendored",
-      "file": "test/parallel/test-zlib-create-raw.js",
-      "reason": "zlib 替身没有暴露 DeflateRaw/Gunzip 等 stream 构造函数（instanceof 右侧 undefined）",
-      "match": "instanceof"
-    },
-    {
-      "source": "vendored",
       "file": "test/parallel/test-zlib-empty-buffer.js",
       "reason": "zlib 替身没有 Brotli（brotliCompressSync 显式报 unavailable）",
       "match": "brotli"
@@ -144,18 +126,6 @@
       "file": "test/parallel/test-zlib-kmaxlength-rangeerror.js",
       "reason": "zlib 替身未实现 maxOutputLength/kMaxLength 的超限校验（期望 RangeError 没抛）",
       "match": "false == true"
-    },
-    {
-      "source": "vendored",
-      "file": "test/parallel/test-zlib-not-string-or-buffer.js",
-      "reason": "zlib 替身的参数校验错误消息与 Node 不同（缺 'The \"buffer\" argument must be of type ...' 文案）",
-      "match": "只接受 string"
-    },
-    {
-      "source": "vendored",
-      "file": "test/parallel/test-zlib-object-write.js",
-      "reason": "zlib 替身没有 Gunzip 构造函数（只有同步 convenience 方法）",
-      "match": "Gunzip is not a constructor"
     },
     {
       "source": "vendored",
