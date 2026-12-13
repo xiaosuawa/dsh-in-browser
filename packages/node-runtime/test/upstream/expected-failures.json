@@ -111,12 +111,6 @@
     },
     {
       "source": "vendored",
-      "file": "test/parallel/test-zlib-empty-buffer.js",
-      "reason": "zlib 替身没有 Brotli（brotliCompressSync 显式报 unavailable）",
-      "match": "brotli"
-    },
-    {
-      "source": "vendored",
       "file": "test/parallel/test-zlib-from-string.js",
       "reason": "zlib 替身没有 unzip（自动检测 gzip/deflate 的 convenience 方法）",
       "match": "unzip is not a function"
@@ -126,12 +120,6 @@
       "file": "test/parallel/test-zlib-kmaxlength-rangeerror.js",
       "reason": "zlib 替身未实现 maxOutputLength/kMaxLength 的超限校验（期望 RangeError 没抛）",
       "match": "false == true"
-    },
-    {
-      "source": "vendored",
-      "file": "test/parallel/test-zlib-zero-byte.js",
-      "reason": "zlib 替身没有 Compressor 基类/构造器（stream 面未实现）",
-      "match": "Compressor is not a constructor"
     },
     {
       "source": "vendored",

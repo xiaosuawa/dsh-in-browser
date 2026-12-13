@@ -17,6 +17,7 @@ import {
 } from "../fs/capd.ts";
 import { createVmProcessHost } from "../process/vm.ts";
 import type { AsyncFsHost, CapabilitySyncTransport } from "../fs/capd.ts";
+import type { RuntimeWasmAssets } from "./assets.ts";
 import { registerPtyShim } from "../shims/native.ts";
 
 import { createWorkerThreadsModule, type WorkerThreadsRuntime } from "../threads/worker-threads.ts";
@@ -36,7 +37,7 @@ export interface RuntimeAssets {
   readonly bytes: Uint8Array;
 }
 
-export interface AssembleRuntimeOptions {
+export interface AssembleRuntimeOptions extends RuntimeWasmAssets<Uint8Array> {
   readonly transport: CapabilitySyncTransport;
   readonly assets: RuntimeAssets;
   readonly cwd: string;
@@ -208,6 +209,8 @@ export function assembleRuntime(options: AssembleRuntimeOptions): AssembledRunti
   let runtimePid = 1;
   const runtime = createNodeRuntime({
     parts,
+    ...(options.codecWasm === undefined ? {} : { codecWasm: options.codecWasm }),
+    ...(options.tlsWasm === undefined ? {} : { tlsWasm: options.tlsWasm }),
     process: {
       version: options.assets.index.version,
       platform: options.platform ?? "linux",

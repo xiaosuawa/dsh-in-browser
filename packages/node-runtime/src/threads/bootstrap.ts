@@ -10,6 +10,7 @@
  * - `tree`（可选）：`{ mountPath, volume }`，`volume` 是 `encodeTreeBlob()` 的字节
  */
 import { assembleThreadRuntime, type AssembledRuntime } from "../runtime/assemble.ts";
+import type { RuntimeWasmAssets } from "../runtime/assets.ts";
 import type { LibIndex } from "../loader/bundle.ts";
 import { runEvalEntry } from "../loader/eval-entry.ts";
 import type { CapabilitySyncTransport } from "../fs/capd.ts";
@@ -20,7 +21,7 @@ import type { WorkerThreadsRuntime } from "./worker-threads.ts";
 /** 可跨线程传输的字节载荷：SAB 共享、ArrayBuffer/TypedArray 靠结构化克隆复制。 */
 export type ThreadBytes = SharedArrayBuffer | ArrayBuffer | ArrayBufferView;
 
-export interface ThreadBootAssets {
+export interface ThreadBootAssets extends RuntimeWasmAssets<ThreadBytes> {
   readonly index: LibIndex;
   readonly nodeLib: ThreadBytes;
 }
@@ -51,6 +52,8 @@ const bytesOf = (value: unknown, field: string): Uint8Array => {
 export interface ParsedThreadBootPayload {
   readonly assets: { readonly index: LibIndex; readonly bytes: Uint8Array };
   readonly dshIndex?: { readonly mountPath: string; readonly index: DshIndex };
+  readonly tlsWasm?: Uint8Array;
+  readonly codecWasm?: Uint8Array;
 }
 
 /**
@@ -75,6 +78,12 @@ export function parseThreadBootPayload(value: unknown): ParsedThreadBootPayload 
     return invalid("assets.index must be the lib bundle index ({version, modules, ...})");
   }
   const bytes = bytesOf(assetRecord.nodeLib, "assets.nodeLib");
+  const tlsWasm =
+    assetRecord.tlsWasm === undefined ? undefined : bytesOf(assetRecord.tlsWasm, "assets.tlsWasm");
+  const codecWasm =
+    assetRecord.codecWasm === undefined
+      ? undefined
+      : bytesOf(assetRecord.codecWasm, "assets.codecWasm");
   const rawIndex = record.dshIndex;
   let dshIndex: ParsedThreadBootPayload["dshIndex"];
   if (rawIndex !== undefined) {
@@ -91,6 +100,8 @@ export function parseThreadBootPayload(value: unknown): ParsedThreadBootPayload 
   }
   return {
     assets: { index: index as unknown as LibIndex, bytes },
+    ...(tlsWasm === undefined ? {} : { tlsWasm }),
+    ...(codecWasm === undefined ? {} : { codecWasm }),
     ...(dshIndex === undefined ? {} : { dshIndex }),
   };
 }
@@ -151,6 +162,8 @@ export function bootstrapThreadRuntime(options: ThreadBootstrapOptions): ThreadB
     stdout: { write: options.writeStdout },
     stderr: { write: options.writeStderr },
     ...(boot.dshIndex === undefined ? {} : { dshIndex: boot.dshIndex }),
+    ...(boot.tlsWasm === undefined ? {} : { tlsWasm: boot.tlsWasm }),
+    ...(boot.codecWasm === undefined ? {} : { codecWasm: boot.codecWasm }),
     proc: false,
     installGlobals: true,
     threadId: options.threadId,

@@ -19,7 +19,7 @@ type AssetKey = (typeof ASSET_KEYS)[number];
 
 interface AssetPlan {
   readonly origin: URL;
-  readonly urls: Record<"index" | "nodeLib" | "nodeLibGz" | "tlsWasm", URL>;
+  readonly urls: Record<"index" | "nodeLib" | "nodeLibGz" | "tlsWasm" | "codecWasm", URL>;
   /** `/opt/dsh` 的索引（~1 MB，单文件）；erofs 由 VM Worker 按 Range 懒读，页面不管。 */
   readonly dshIndex: RuntimeAssetEntry;
   /** 未压缩 node-lib 的字节数（生成清单时给出），用于解压后长度校验。 */
@@ -45,7 +45,7 @@ export async function loadRuntimeAssets(): Promise<PageRuntimeAssets> {
       return value;
     });
   const nodeLibFetch = fetchNodeLib(plan);
-  const [index, nodeLib, dshIndex, tlsWasm] = await Promise.all([
+  const [index, nodeLib, dshIndex, tlsWasm, codecWasm] = await Promise.all([
     track("index", fetchIndexJson(plan.urls.index)),
     track(
       "nodeLib",
@@ -55,6 +55,12 @@ export async function loadRuntimeAssets(): Promise<PageRuntimeAssets> {
     fetchSharedBytes(plan.urls.tlsWasm).catch((error) => {
       console.warn(
         `[dshweb] failed to load rustls wasm, TLS unavailable: ${errorText(error)} (${plan.urls.tlsWasm.pathname})`,
+      );
+      return undefined;
+    }),
+    fetchSharedBytes(plan.urls.codecWasm).catch((error) => {
+      console.warn(
+        `[dshweb] failed to load codec wasm, zstd/brotli unavailable: ${errorText(error)} (${plan.urls.codecWasm.pathname})`,
       );
       return undefined;
     }),
@@ -72,7 +78,13 @@ export async function loadRuntimeAssets(): Promise<PageRuntimeAssets> {
       `total ${(performance.now() - t0).toFixed(0)} ms; ` +
       `build ${BUILD_ID} index=${hashTag(plan.dshIndex.path)} nodeLib=${hashTag(plan.urls.nodeLib.pathname)}`,
   );
-  return { index, nodeLib, dshIndex, ...(tlsWasm === undefined ? {} : { tlsWasm }) };
+  return {
+    index,
+    nodeLib,
+    dshIndex,
+    ...(tlsWasm === undefined ? {} : { tlsWasm }),
+    ...(codecWasm === undefined ? {} : { codecWasm }),
+  };
 }
 
 /** 构建期嵌入的资产路径 → 绝对 URL。 */
@@ -86,6 +98,7 @@ function assetPlan(): AssetPlan {
       nodeLib: new URL(RUNTIME_ASSETS.nodeLib.path, origin),
       nodeLibGz: new URL(RUNTIME_ASSETS.nodeLibGz.path, origin),
       tlsWasm: new URL(RUNTIME_ASSETS.tlsWasm.path, origin),
+      codecWasm: new URL(RUNTIME_ASSETS.codecWasm.path, origin),
     },
     nodeLibBytes: RUNTIME_ASSETS.nodeLib.bytes,
     nodeLibGz: {
@@ -113,6 +126,7 @@ export function postPageAssets(worker: Worker, assets: PageRuntimeAssets): void 
     nodeLib: assets.nodeLib,
     dshIndex: assets.dshIndex,
     ...(assets.tlsWasm === undefined ? {} : { tlsWasm: assets.tlsWasm }),
+    ...(assets.codecWasm === undefined ? {} : { codecWasm: assets.codecWasm }),
   };
   worker.postMessage(message);
 }

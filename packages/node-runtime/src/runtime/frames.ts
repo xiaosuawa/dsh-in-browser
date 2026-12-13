@@ -87,6 +87,8 @@ export interface RuntimeBootFrame {
   readonly capLaneBytes?: number;
   /** rustls wasm 字节（父侧页面资产；可选）。 */
   readonly tlsWasm?: SharedArrayBuffer;
+  /** codec wasm 字节（zstd/brotli 的 C 参考实现；可选）。 */
+  readonly codecWasm?: SharedArrayBuffer;
   /** 父侧 host 级外网配置（出网策略 + tailnet 网段 + 浏览器回退开关）。 */
   readonly network?: {
     readonly allGuest?: boolean;

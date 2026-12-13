@@ -15,10 +15,11 @@ import {
   ThreadHost,
   type BrowserMessagePortLike,
   type BrowserWorkerLike,
+  type RuntimeWasmAssets,
   type ThreadService,
 } from "@dshweb/node-runtime";
 
-export interface DshThreadServiceAssets {
+export interface DshThreadServiceAssets extends RuntimeWasmAssets<SharedArrayBuffer | Uint8Array> {
   readonly index: unknown;
   readonly nodeLib: SharedArrayBuffer | Uint8Array;
   readonly dshIndex: SharedArrayBuffer | Uint8Array;
@@ -72,7 +73,14 @@ export function createDshThreadService(options: DshThreadServiceOptions): DshThr
       service = createThreadService({
         threadHost: host,
         boot: {
-          assets: { index: options.assets.index, nodeLib: options.assets.nodeLib },
+          assets: {
+            index: options.assets.index,
+            nodeLib: options.assets.nodeLib,
+            ...(options.assets.tlsWasm === undefined ? {} : { tlsWasm: options.assets.tlsWasm }),
+            ...(options.assets.codecWasm === undefined
+              ? {}
+              : { codecWasm: options.assets.codecWasm }),
+          },
           dshIndex: { mountPath: options.mountPath, volume: options.assets.dshIndex },
         },
         createPortPair: () => {

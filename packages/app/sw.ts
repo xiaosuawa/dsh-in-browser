@@ -264,10 +264,12 @@ const RUNTIME_ASSET_PATHS = new Set<string>([
   RUNTIME_ASSETS.nodeLib.path,
   RUNTIME_ASSETS.nodeLibGz.path,
   RUNTIME_ASSETS.tlsWasm.path,
+  RUNTIME_ASSETS.codecWasm.path,
   RUNTIME_ASSETS.distro.path,
 ]);
 
-type RuntimeFamily = "dshIndex" | "dshErofs" | "index" | "nodeLib" | "tlsWasm" | "distro";
+type RuntimeFamily =
+  "dshIndex" | "dshErofs" | "index" | "nodeLib" | "tlsWasm" | "codecWasm" | "distro";
 
 scope.addEventListener("install", (event) => {
   // `waitUntil` 不是可选的：install 事件返回后这个 worker 可以被立刻判活结束，裸的
@@ -1112,6 +1114,7 @@ function runtimeAssetFamily(pathname: string): RuntimeFamily | undefined {
   if (pathname === RUNTIME_ASSETS.nodeLib.path || pathname === RUNTIME_ASSETS.nodeLibGz.path)
     return "nodeLib";
   if (pathname === RUNTIME_ASSETS.tlsWasm.path) return "tlsWasm";
+  if (pathname === RUNTIME_ASSETS.codecWasm.path) return "codecWasm";
   if (pathname === RUNTIME_ASSETS.distro.path) return "distro";
   return undefined;
 }

@@ -8,6 +8,7 @@
 
 import type { LibIndex } from "../loader/bundle.ts";
 import { copyBytes } from "../bytes.ts";
+import type { RuntimeWasmAssets } from "./assets.ts";
 import {
   createAsyncCapdFsHost,
   createCapdFsHost,
@@ -63,7 +64,7 @@ export interface RuntimeChildScope {
   addEventListener(type: "message", listener: (event: RuntimeMessageEvent) => void): void;
 }
 
-export interface RuntimeChildOptions {
+export interface RuntimeChildOptions extends RuntimeWasmAssets<Uint8Array> {
   readonly scope: RuntimeChildScope;
   /**
    * 从 boot 帧的端口建 capability 同步传输。
@@ -79,8 +80,6 @@ export interface RuntimeChildOptions {
   ) => CapabilitySyncTransport;
   /** 单测/宿主直连：直接给同步传输，忽略 boot 帧的 capPort。 */
   readonly capability?: CapabilitySyncTransport;
-  /** rustls wasm 字节；不传时 node:tls 诚实不可用。 */
-  readonly tlsWasm?: Uint8Array;
   /** 预留：子 Worker 再起子 Worker（v1 不支持，仍接在参数上以便后续 fork 复用）。 */
   readonly spawnWorker?: () => RuntimeMessageEndpoint;
   /**
@@ -223,7 +222,7 @@ function createLoggedFsHost(base: FsHost, log: (message: string) => void): FsHos
   };
 }
 
-interface ChildRuntimeOptions {
+interface ChildRuntimeOptions extends RuntimeWasmAssets<Uint8Array> {
   readonly transport: CapabilitySyncTransport;
   readonly assets: { readonly index: LibIndex; readonly bytes: Uint8Array };
   readonly dshIndex: DshIndex;
@@ -246,8 +245,6 @@ interface ChildRuntimeOptions {
    * （emit `exit` 监听者 + 通过 `exit` 帧把码交回宿主）。见 `startRuntimeChild` 的调用点。
    */
   readonly onProcessExit?: (code: number) => void;
-  /** rustls wasm 字节；不传时 node:tls 诚实不可用。 */
-  readonly tlsWasm?: Uint8Array;
   /**
    * 诊断日志：子侧 runtime-host 的 process host 每次 exec 的输入/输出摘要。
    * 由 startRuntimeChild 接到子进程 stderr 帧上（只在 features.diagnostics 时传）。
@@ -357,6 +354,7 @@ function createChildRuntime(options: ChildRuntimeOptions): ChildRuntime {
   runtime = createNodeRuntime({
     parts: { index: options.assets.index, bytes: options.assets.bytes },
     ...(options.tlsWasm === undefined ? {} : { tlsWasm: options.tlsWasm }),
+    ...(options.codecWasm === undefined ? {} : { codecWasm: options.codecWasm }),
     process: {
       version: options.assets.index.version,
       platform: "linux",
@@ -940,6 +938,7 @@ export function startRuntimeChild(options: RuntimeChildOptions): void {
       const runtime = createChildRuntime({
         transport,
         ...(frame.tlsWasm === undefined ? {} : { tlsWasm: new Uint8Array(frame.tlsWasm) }),
+        ...(frame.codecWasm === undefined ? {} : { codecWasm: new Uint8Array(frame.codecWasm) }),
         assets: { index: frame.index, bytes: new Uint8Array(frame.nodeLib) },
         dshIndex: index,
         cwd: "/",

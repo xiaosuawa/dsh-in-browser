@@ -1,7 +1,13 @@
 /**
- * `node:zlib` 的浏览器实现（同步 + 回调 + 流）：`fflate` 实现 gzip/deflate。
- * zstd 解码用 `fzstd`（真实帧/多帧/校验和），编码由 `codec/zstd.ts` 产出合法 store 帧（有效
- * 但不压缩）；brotli 只有解码器（registry 的 `content-encoding: br`），编码诚实报不可用。
+ * `node:zlib` 的浏览器实现（同步 + 回调 + 流）：gzip/deflate 用 `fflate`（增量类），
+ * zstd/brotli 用 `assets/codec.wasm`（C 参考实现；JS 只搬运字节，见 `codec/wasm-codec.ts`）。
+ *
+ * **为什么 zstd/brotli 必须走 wasm**：`zlib.createGunzip()` 被 undici 用在
+ * `content-encoding` 的 `pipeline(body, ...decoders)` 上，解压器一旦"攒到 EOF 再解"，
+ * 整条 SSE 就会在最后一次性吐完（TTFT = 整段生成时间）。gzip/deflate 的 fflate 增量类够用；
+ * 而 brotli 没有可用的纯 JS 增量解码器、zstd 的纯 Rust 编码器还不成熟，所以这两个走参考
+ * 实现的 wasm（同样提供增量接口）。
+ *
  * 异步 one-shot 签名必须是 `fn(input[, options], callback)`：callback 一定在最后、options 可
  * 省略（`util.promisify` 依赖它），不能把 options 当回调吞掉。
  */
@@ -16,9 +22,7 @@ import {
   Inflate as FflateInflate,
   Unzlib as FflateUnzlib,
 } from "fflate";
-import { BrotliDecompressBuffer as brotliDecompressBytes } from "../codec/brotli.ts";
-import { Decompress as FzstdDecompress, decompress as fzstdDecompress } from "fzstd";
-import { encodeZstdFrame } from "../codec/zstd.ts";
+import { loadWasmCodec, type WasmCodec } from "../codec/wasm-codec.ts";
 import { type Bytes, toBytes as toBytesView, utf8Encode } from "../bytes.ts";
 
 /** 运行时 `node:buffer` 的 `Buffer` 构造器上真正用到的面（避免引入 Node 类型）。 */
@@ -30,6 +34,13 @@ interface NodeBuffer {
 export interface ZlibShimOptions {
   /** 取 Node 的 `node:stream`（流式 API 需要 Transform）。 */
   readonly require: (id: string) => unknown;
+  /**
+   * `assets/codec.wasm` 的字节（zstd/brotli 的 C 参考实现）。
+   *
+   * 不传时 zstd/brotli 的入口会抛可读的 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`：宿主要么把
+   * 资产接进来，要么明确"这个运行时没有这两个编解码器"，绝不静默降级（比如退回 store 帧）。
+   */
+  readonly wasm?: Uint8Array;
 }
 
 /**
@@ -404,59 +415,63 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
   const deflateRaw = syncOnly("deflateRaw", (bytes) => fflateDeflate(bytes));
   const inflateRaw = syncOnly("inflateRaw", (bytes) => fflateInflate(bytes));
   /**
-   * brotli **解压**用 `brotli/dec/decode`（registry 的 `content-encoding: br` 只解压）。
-   * 压缩不引入：`brotli` 的编码器是 Emscripten 产物，浏览器构建里会走 `Browser.T`
-   * 内存初始化路径（`Browser is not defined`），而 Node 的 zlib API 是同步的、没法等
-   * wasm 初始化。DSH/pnpm 都不需要写 brotli；这里诚实报不可用，不返回假数据。
+   * codec.wasm 的惰性实例化：只有真正用到 zstd/brotli 时才编译这个 1.2 MB 的模块。
+   *
+   * 没有 wasm 时抛"平台不具备"的可读错误，**不**静默退化成"能跑但不压缩"的 store 帧：
+   * 那会让调用方以为压缩生效了。
    */
-  const brotliCompressUnavailable = (): never => {
-    throw Object.assign(
-      new Error(
-        "zlib.brotliCompress: the browser runtime has no synchronous brotli encoder (decompression is available, compression is not implemented)",
-      ),
-      { code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" },
-    );
+  let codec: WasmCodec | null = null;
+  const codecFor = (name: string): WasmCodec => {
+    if (codec !== null) return codec;
+    if (options.wasm === undefined) {
+      throw Object.assign(
+        new Error(
+          `zlib.${name}: the codec wasm (zstd/brotli) is not loaded; the host must pass ` +
+            "`codecWasm` (assets/codec.wasm) into the runtime",
+        ),
+        { code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" },
+      );
+    }
+    codec = loadWasmCodec(options.wasm);
+    return codec;
   };
 
-  const brotliCompress = syncOnly("brotliCompress", brotliCompressUnavailable);
-  const brotliDecompress = syncOnly("brotliDecompress", (bytes) => brotliDecompressBytes(bytes));
+  const brotliCompress = syncOnly("brotliCompress", (bytes) =>
+    codecFor("brotliCompress").brotliCompress(bytes),
+  );
+  const brotliDecompress = syncOnly("brotliDecompress", (bytes) =>
+    codecFor("brotliDecompress").brotliDecompress(bytes),
+  );
 
   const zstdChecksumRequested = (value: unknown): boolean =>
     asZstdOptions(value)?.params?.[CONSTANTS.ZSTD_c_checksumFlag] === 1;
+
+  /** 压缩级别：Node 的 zstd 参数键是 `ZSTD_c_compressionLevel`（100），也认顶层 `level`。 */
+  const zstdLevel = (value: unknown): number => {
+    const param = asZstdOptions(value)?.params?.[CONSTANTS.ZSTD_c_compressionLevel];
+    if (typeof param === "number" && Number.isFinite(param)) return param;
+    const level = (value as { level?: unknown } | null | undefined)?.level;
+    return typeof level === "number" && Number.isFinite(level) ? level : 3;
+  };
 
   /** `finishFlush: ZSTD_e_flush` 时允许残缺帧，返回已解出的明文前缀（DSH 恢复被强杀会话的尾帧）。 */
   const zstdIncompleteAllowed = (value: unknown): boolean =>
     asZstdOptions(value)?.finishFlush === CONSTANTS.ZSTD_e_flush;
 
   const zstdCompressSync = (value: unknown, options?: unknown): unknown =>
-    toNodeBytes(encodeZstdFrame(toBytes(value), { checksum: zstdChecksumRequested(options) }));
+    toNodeBytes(
+      codecFor("zstdCompressSync").zstdCompress(toBytes(value), {
+        level: zstdLevel(options),
+        checksum: zstdChecksumRequested(options),
+      }),
+    );
 
-  const zstdDecompressSync = (value: unknown, options?: unknown): unknown => {
-    const bytes = toBytes(value);
-    try {
-      return toNodeBytes(fzstdDecompress(bytes));
-    } catch (error) {
-      // `finishFlush: ZSTD_e_flush`：允许被强杀留下的残缺尾帧，返回已解出的明文前缀。
-      if (!zstdIncompleteAllowed(options)) throw error;
-      const chunks: Uint8Array[] = [];
-      const decoder = new FzstdDecompress((chunk) => {
-        if (chunk.length > 0) chunks.push(chunk);
-      });
-      try {
-        decoder.push(bytes, true);
-      } catch {
-        // 尾帧坏掉时保留前面已经解出的部分（DSH 会话恢复的语义）。
-      }
-      const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-      const merged = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        merged.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return toNodeBytes(merged);
-    }
-  };
+  const zstdDecompressSync = (value: unknown, options?: unknown): unknown =>
+    toNodeBytes(
+      codecFor("zstdDecompressSync").zstdDecompress(toBytes(value), {
+        allowTruncated: zstdIncompleteAllowed(options),
+      }),
+    );
 
   /**
    * Node 的异步 one-shot 签名是 `fn(input[, options], callback)`；`util.promisify(fn)` 会在参数
@@ -489,43 +504,100 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
     };
   };
 
-  /** 流式 zstd 压缩：沿用"攒齐再压"的 Transform（DSH 一次写一个 artifact，内存可接受）。 */
-  const createZstdCompress = (options?: unknown): unknown =>
-    createTransform((bytes) =>
-      encodeZstdFrame(bytes, { checksum: zstdChecksumRequested(options) }),
+  /**
+   * 增量编解码 Transform 的通用骨架：`_transform` 把输入喂给 wasm、把本次产出 push 出去；
+   * `_flush` 收尾；`destroy` 释放 wasm 侧句柄。
+   *
+   * `close()` 是额外的：DSH 的 `NodePrivateZstdFrameDecoder.create()` 会探测 `_handle`，
+   * 失败后调 `stream.close()` 退回 one-shot 解码器——少了它那一行会抛
+   * "stream.close is not a function"，读会话日志直接失败。
+   */
+  const createCodecTransform = (
+    makeDecoder: () => {
+      push(chunk: Bytes): Uint8Array;
+      finish(): Uint8Array;
+      close(): void;
+    },
+  ): unknown => {
+    type CodecStream = { push(chunk: unknown): boolean; destroy(error?: Error): void };
+    let stream: CodecStream | null = null;
+    let decoder: ReturnType<typeof makeDecoder> | null = null;
+    const ensure = (): ReturnType<typeof makeDecoder> => {
+      decoder ??= makeDecoder();
+      return decoder;
+    };
+    const created = new Transform({
+      transform(chunk: unknown, _encoding: unknown, callback: (error?: Error) => void) {
+        try {
+          const out = ensure().push(toBytes(chunk));
+          if (out.byteLength > 0) stream?.push(toNodeBytes(out));
+          callback();
+        } catch (error) {
+          callback(error instanceof Error ? error : new Error(String(error)));
+        }
+      },
+      flush(callback: (error?: Error) => void) {
+        if (decoder === null) {
+          callback();
+          return;
+        }
+        try {
+          const out = (decoder as ReturnType<typeof makeDecoder>).finish();
+          if (out.byteLength > 0) stream?.push(toNodeBytes(out));
+          callback();
+        } catch (error) {
+          callback(error instanceof Error ? error : new Error(String(error)));
+        }
+      },
+      destroy(error: Error | null, callback: (error?: Error | null) => void) {
+        try {
+          decoder?.close();
+        } catch {
+          // 释放失败不影响销毁。
+        }
+        callback(error);
+      },
+    });
+    stream = created as unknown as CodecStream;
+    const compat = created as unknown as { close?: () => void };
+    if (typeof compat.close !== "function") {
+      compat.close = () => {
+        stream?.destroy();
+      };
+    }
+    return created;
+  };
+
+  /** 流式 zstd 压缩：喂一块产出一块，`finish` 时走 `ZSTD_e_end`。 */
+  const createZstdCompressStream = (options?: unknown): unknown =>
+    createCodecTransform(() =>
+      codecFor("createZstdCompress").zstdEncoder({
+        level: zstdLevel(options),
+        checksum: zstdChecksumRequested(options),
+      }),
     );
 
-  /**
-   * `createZstdDecompress` 主要是为了 Node 形状存在：DSH 的
-   * `NodePrivateZstdFrameDecoder.create()` 会 `createZstdDecompress({ chunkSize })` 探测 zlib
-   * 流的私有 `_handle`，探测失败后调 `stream.close()` 退回公共 one-shot 解码器。我们返回的是
-   * 普通 Transform（没有 `_handle`，探测必然失败），所以必须补上 `close()`，否则那一行会抛
-   * "stream.close is not a function"，读会话日志直接失败。
-   * 真正的流式解压**没有实现**，被写入就明确报错：静默只解第一帧会让拼帧容器悄悄丢数据。
-   */
-  const createZstdDecompress = (options?: unknown): unknown => {
+  /** 流式 zstd 解压：支持拼接帧（DSH 的会话容器就是一串帧）。 */
+  const createZstdDecompressStream = (options?: unknown): unknown => {
     void options;
-    const stream = new Transform({
-      transform(_chunk: unknown, _encoding: unknown, callback: (error?: Error) => void) {
-        callback(
-          Object.assign(
-            new Error(
-              "zlib.createZstdDecompress: streaming zstd decompression is not implemented (split frames with scanZstdFrames and call zstdDecompressSync / zstdDecompress)",
-            ),
-            { code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" },
-          ),
-        );
-      },
-      flush(callback: () => void) {
-        callback();
-      },
-    }) as unknown as { close?: () => void; destroy?: () => void };
-    if (typeof stream.close !== "function")
-      stream.close = () => {
-        stream.destroy?.();
-      };
-    return stream;
+    return createCodecTransform(() => codecFor("createZstdDecompress").zstdDecoder());
   };
+
+  /** 流式 brotli 压缩。 */
+  const createBrotliCompressStream = (options?: unknown): unknown => {
+    const quality = (options as { params?: Record<number, number> } | null | undefined)?.params?.[
+      CONSTANTS.BROTLI_PARAM_QUALITY
+    ];
+    return createCodecTransform(() =>
+      codecFor("createBrotliCompress").brotliEncoder({
+        ...(typeof quality === "number" ? { quality } : {}),
+      }),
+    );
+  };
+
+  /** 流式 brotli 解压：`content-encoding: br` 的 SSE 走这里，必须增量。 */
+  const createBrotliDecompressStream = (): unknown =>
+    createCodecTransform(() => codecFor("createBrotliDecompress").brotliDecoder());
 
   /**
    * Node 的 zlib 模块把 `Gzip`/`Gunzip`/… 作为**类**导出：`new` 与 `instanceof` 都有人用
@@ -605,13 +677,19 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
   const Inflate = streamClass("Inflate", inflateStream) as ZlibStreamClass;
   const InflateRaw = streamClass("InflateRaw", inflateRawStream) as ZlibStreamClass;
   const Unzip = streamClass("Unzip", unzipStream) as ZlibStreamClass;
-  const BrotliCompress = streamClass("BrotliCompress", () =>
-    createTransform(() => brotliCompressUnavailable()),
+  const BrotliCompress = streamClass("BrotliCompress", (options) =>
+    createBrotliCompressStream(options),
   ) as ZlibStreamClass;
-  // brotli 只有整块解码器（`BrotliDecompressBuffer` 不能续跑），所以这条流仍然是
-  // "收齐再解"。undici 的 `accept-encoding` 只报 gzip/deflate，正常不会走到 br。
-  const BrotliDecompress = streamClass("BrotliDecompress", (options) =>
-    createTransform((bytes) => brotliDecompressBytes(bytes), options),
+  // brotli 的编解码都由 `codec.wasm` 提供（参考实现），解码是增量的：`content-encoding: br`
+  // 的 SSE 不会在解压层攒到 EOF。
+  const BrotliDecompress = streamClass("BrotliDecompress", () =>
+    createBrotliDecompressStream(),
+  ) as ZlibStreamClass;
+  const ZstdCompress = streamClass("ZstdCompress", (options) =>
+    createZstdCompressStream(options),
+  ) as ZlibStreamClass;
+  const ZstdDecompress = streamClass("ZstdDecompress", () =>
+    createZstdDecompressStream(),
   ) as ZlibStreamClass;
 
   return {
@@ -646,6 +724,8 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
     Unzip,
     BrotliCompress,
     BrotliDecompress,
+    ZstdCompress,
+    ZstdDecompress,
     crc32: (value: unknown, previous?: number) => crc32(toBytes(value), previous ?? 0),
     brotliCompressSync: brotliCompress.sync,
     brotliDecompressSync: brotliDecompress.sync,
@@ -661,7 +741,7 @@ export function createZlibShim(options: ZlibShimOptions): Record<string, unknown
     zstdDecompress: zstdOneShotAsync("zstdDecompress", (value, options) =>
       zstdDecompressSync(value, options),
     ),
-    createZstdCompress,
-    createZstdDecompress,
+    createZstdCompress: (options?: ZlibStreamOptions) => new ZstdCompress(options),
+    createZstdDecompress: (options?: ZlibStreamOptions) => new ZstdDecompress(options),
   };
 }

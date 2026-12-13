@@ -19,6 +19,10 @@ import { createHostTransport } from "./host-transport.ts";
 const vendor = join(import.meta.dirname, "..", "..", "vendor");
 const index = JSON.parse(readFileSync(join(vendor, "index.json"), "utf8"));
 const bytes = new Uint8Array(readFileSync(join(vendor, "node-lib.bundle")));
+// zlib 的 zstd/brotli 在线程里也走同一个 codec.wasm（不再有第二套实现）。
+const codecWasm = new Uint8Array(
+  readFileSync(join(import.meta.dirname, "..", "..", "assets", "codec.wasm")),
+);
 
 const dir = mkdtempSync(join(tmpdir(), "dshweb-thread-boot-"));
 const evalMode = workerData?.mode === "eval";
@@ -26,7 +30,9 @@ const evalMode = workerData?.mode === "eval";
 const fileEntryLines = [
   'const { readFileSync } = require("node:fs");',
   'const wt = require("node:worker_threads");',
+  'const zlib = require("node:zlib");',
   "const own = readFileSync(__filename);",
+  'const zstdPlain = zlib.zstdDecompressSync(zlib.zstdCompressSync("thread zstd")).toString("utf8");',
   "wt.parentPort.postMessage({ fromEntry: wt.workerData });",
   "process.stdout.write(JSON.stringify({",
   "  threadId: process.threadId,",
@@ -34,6 +40,7 @@ const fileEntryLines = [
   "  cwd: process.cwd(),",
   "  envTag: process.env.TAG,",
   "  ownBytes: own.length,",
+  "  zstdPlain,",
   "  wt: {",
   "    isMainThread: wt.isMainThread,",
   "    threadId: wt.threadId,",
@@ -75,7 +82,7 @@ wtChannel.port2.on("message", (message) => received.push(message));
 
 const out = [];
 const boot = bootstrapThreadRuntime({
-  boot: { assets: { index, nodeLib: bytes } },
+  boot: { assets: { index, nodeLib: bytes, codecWasm } },
   transport: createHostTransport(),
   environment: { cwd: dir, env: { TAG: "boot-1" }, execArgv: [], pid: 42, hostId: "h" },
   entry,

@@ -746,7 +746,13 @@ const createChildThreadService = (
   assets: RuntimeHostAssets,
 ): DshThreadService => {
   const service = createDshThreadService({
-    assets: { index: assets.index, nodeLib: assets.nodeLib, dshIndex: assets.dshIndex },
+    assets: {
+      index: assets.index,
+      nodeLib: assets.nodeLib,
+      dshIndex: assets.dshIndex,
+      ...(assets.tlsWasm === undefined ? {} : { tlsWasm: assets.tlsWasm }),
+      ...(assets.codecWasm === undefined ? {} : { codecWasm: assets.codecWasm }),
+    },
     mountPath: DSH_TREE,
     attachClient: (clientId, port) => {
       // 线程 lane 与其它 lane 同一条路：端口转交给 VM Worker 里的 Broker 注册。
@@ -922,6 +928,7 @@ const configureGuestCommands = (page: PageRuntimeAssets | null): void => {
       nodeLib: page.nodeLib,
       dshIndex: page.dshIndex,
       ...(page.tlsWasm === undefined ? {} : { tlsWasm: page.tlsWasm }),
+      ...(page.codecWasm === undefined ? {} : { codecWasm: page.codecWasm }),
     };
   }
   ensureGuestCommandService();

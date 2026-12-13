@@ -1,12 +1,14 @@
 /**
- * `node:zlib` 假面：同步/回调/流三条路径都用 fflate 实现；brotli 明确不可用。
+ * `node:zlib` 假面：gzip/deflate 用 fflate，zstd/brotli 用 `assets/codec.wasm`（C 参考实现）。
  * 关键契约（与 Node 一致）：所有 public 返回点都是真 Buffer（`Buffer.isBuffer` 为 true、
- * `toString('utf8')` 按编码解），流 `data` 事件的 chunk 也是 Buffer。
+ * `toString('utf8')` 按编码解），流 `data` 事件的 chunk 也是 Buffer；zstd/brotli 的流是增量的。
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import hostZlib from "node:zlib";
+import { promisify } from "node:util";
 import { createNodeRuntime } from "../src/index.ts";
 
 const vendor = join(import.meta.dirname, "..", "vendor");
@@ -15,6 +17,7 @@ const bytes = new Uint8Array(readFileSync(join(vendor, "node-lib.bundle")));
 const runtime = createNodeRuntime({
   parts: { index, bytes },
   process: { version: index.version, platform: process.platform },
+  codecWasm: new Uint8Array(readFileSync(join(import.meta.dirname, "..", "assets", "codec.wasm"))),
 });
 const RuntimeBuffer = runtime.require("node:buffer").Buffer;
 
@@ -88,16 +91,15 @@ test("createGzip 流：chunk 是 Buffer，写进去的数据能被 gunzipSync �
   assert.equal(decoder.decode(zlib.gunzipSync(compressed)), "stream-data");
 });
 
-test("brotli：解压真实 br 数据（纯 JS brotli 解码器）", async () => {
+test("brotli：wasm 真压缩往返，且解压真实 br 数据", async () => {
   const zlib = runtime.require("node:zlib");
   const { brotliCompressSync: hostCompress } = await import("node:zlib");
   const text = "hello brotli ".repeat(64);
+  const packed = zlib.brotliCompressSync(text);
+  assert.ok(RuntimeBuffer.isBuffer(packed), "brotliCompressSync 应返回 Buffer");
+  assert.ok(packed.length < text.length, "必须真的压缩");
+  assert.equal(decoder.decode(hostZlib.brotliDecompressSync(packed)), text);
   assert.equal(decoder.decode(zlib.brotliDecompressSync(hostCompress(encoder.encode(text)))), text);
-  // 浏览器运行时没有同步 brotli 编码器；诚实报不可用，不返回假数据。
-  assert.throws(
-    () => zlib.brotliCompressSync(text),
-    (error) => error.code === "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
-  );
   const stream = zlib.createBrotliDecompress();
   const chunks = [];
   stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
@@ -106,6 +108,41 @@ test("brotli：解压真实 br 数据（纯 JS brotli 解码器）", async () =>
   stream.end();
   await done;
   assert.equal(decoder.decode(Buffer.concat(chunks)), text);
+});
+
+test("brotli：createBrotliCompress 流式压缩，createBrotliDecompress 增量解压", async () => {
+  const zlib = runtime.require("node:zlib");
+  // 用随机数据：压缩后体积接近原文，分块喂压缩流时解压端才会逐块产出。
+  const { randomBytes } = await import("node:crypto");
+  const plain = randomBytes(512 * 1024);
+  const packed = await new Promise((resolve, reject) => {
+    const stream = zlib.createBrotliCompress();
+    const chunks = [];
+    stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(Buffer.concat(chunks)));
+    for (let offset = 0; offset < plain.length; offset += 16 * 1024) {
+      stream.write(plain.subarray(offset, offset + 16 * 1024));
+    }
+    stream.end();
+  });
+  assert.deepEqual(Buffer.from(hostZlib.brotliDecompressSync(packed)), plain);
+  // 分块喂压缩数据：解压端必须逐块产出，不能攒到 EOF。
+  const stream = zlib.createBrotliDecompress();
+  const out = [];
+  let dataEvents = 0;
+  stream.on("data", (chunk) => {
+    dataEvents += 1;
+    out.push(Buffer.from(chunk));
+  });
+  const done = new Promise((resolve) => stream.on("end", resolve));
+  for (let offset = 0; offset < packed.length; offset += 16 * 1024) {
+    stream.write(packed.subarray(offset, offset + 16 * 1024));
+  }
+  stream.end();
+  await done;
+  assert.deepEqual(Buffer.concat(out), plain);
+  assert.ok(dataEvents > 1, `brotli 解压必须分多块（实际 ${String(dataEvents)} 块）`);
 });
 
 /**
@@ -227,4 +264,81 @@ test("deflate/inflate 是 zlib 包装，deflateRaw/inflateRaw 是裸 DEFLATE（�
     decoder.decode(zlib.inflateRawSync(host.deflateRawSync(text))),
     decoder.decode(text),
   );
+});
+
+test("zstd：真压缩往返 + checksum，且与宿主 libzstd 互通", () => {
+  const zlib = runtime.require("node:zlib");
+  const text = "hello zstd ".repeat(4096);
+  const options = { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } };
+  const packed = zlib.zstdCompressSync(text, options);
+  assert.ok(RuntimeBuffer.isBuffer(packed), "zstdCompressSync 应返回 Buffer");
+  assert.ok(packed.length < text.length, "必须真的压缩");
+  assert.equal(decoder.decode(hostZlib.zstdDecompressSync(packed)), text);
+  assert.equal(
+    decoder.decode(zlib.zstdDecompressSync(hostZlib.zstdCompressSync(encoder.encode(text)))),
+    text,
+  );
+  // 不带 checksum 也必须是合法帧。
+  const plainFrame = zlib.zstdCompressSync(text);
+  assert.equal(decoder.decode(hostZlib.zstdDecompressSync(plainFrame)), text);
+});
+
+test("zstd：promisify(zstdCompress) / zstdDecompressAsync 形态", async () => {
+  const zlib = runtime.require("node:zlib");
+  const text = "async zstd ".repeat(64);
+  const compress = promisify(zlib.zstdCompress);
+  const decompress = promisify(zlib.zstdDecompress);
+  const packed = await compress(encoder.encode(text));
+  assert.equal(decoder.decode(await decompress(packed)), text);
+});
+
+test("zstd：createZstdCompress 流式压缩，createZstdDecompress 增量解压（含拼接帧）", async () => {
+  const zlib = runtime.require("node:zlib");
+  const text = "event: delta\n\n".repeat(4096);
+  const packed = await new Promise((resolve, reject) => {
+    const stream = zlib.createZstdCompress();
+    const chunks = [];
+    stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(Buffer.concat(chunks)));
+    stream.end(encoder.encode(text));
+  });
+  assert.equal(decoder.decode(hostZlib.zstdDecompressSync(packed)), text);
+
+  const stream = zlib.createZstdDecompress();
+  // DSH 的 `NodePrivateZstdFrameDecoder.create()` 会探测 `_handle` 再回退，必须能 `close()`。
+  assert.equal(typeof stream._handle, "undefined");
+  stream.close();
+
+  const first = zlib.zstdCompressSync("first ");
+  const second = zlib.zstdCompressSync("second");
+  const frames = Buffer.concat([Buffer.from(first), Buffer.from(second)]);
+  const decoderStream = zlib.createZstdDecompress();
+  const out = [];
+  let dataEvents = 0;
+  decoderStream.on("data", (chunk) => {
+    dataEvents += 1;
+    out.push(Buffer.from(chunk));
+  });
+  const done = new Promise((resolve) => decoderStream.on("end", resolve));
+  for (let offset = 0; offset < frames.length; offset += 8) {
+    decoderStream.write(frames.subarray(offset, offset + 8));
+  }
+  decoderStream.end();
+  await done;
+  assert.equal(decoder.decode(Buffer.concat(out)), "first second");
+  assert.ok(dataEvents > 1, `zstd 解压必须分多块（实际 ${String(dataEvents)} 块）`);
+});
+
+test("zstd：残缺尾帧默认报错，finishFlush=ZSTD_e_flush 返回明文前缀", () => {
+  const zlib = runtime.require("node:zlib");
+  const text = "recover me ".repeat(256);
+  const packed = zlib.zstdCompressSync(text);
+  const truncated = packed.subarray(0, packed.length - 4);
+  assert.throws(() => zlib.zstdDecompressSync(truncated));
+  const prefix = zlib.zstdDecompressSync(truncated, {
+    finishFlush: zlib.constants.ZSTD_e_flush,
+  });
+  const decoded = decoder.decode(prefix);
+  assert.ok(text.startsWith(decoded), "必须返回已解出的明文前缀");
 });

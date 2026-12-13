@@ -19,6 +19,8 @@ declare module "virtual:runtime-assets" {
 
   export interface RuntimeAssets {
     readonly tlsWasm: RuntimeAssetEntry;
+    /** zstd + brotli 的 C 参考实现（`assets/codec.wasm`）。 */
+    readonly codecWasm: RuntimeAssetEntry;
     readonly index: RuntimeAssetEntry;
     readonly nodeLib: RuntimeAssetEntry;
     readonly nodeLibGz: RuntimeAssetEntry;

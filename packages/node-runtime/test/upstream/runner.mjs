@@ -51,6 +51,8 @@ import { createNodeTestShim } from "./node-test-shim.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG = resolve(HERE, "..", "..");
 const VENDOR = join(PKG, "vendor");
+/** 上游 zlib 的 brotli/zstd 用例走真实 codec.wasm（与浏览器运行时同一份实现）。 */
+const CODEC_WASM = new Uint8Array(readFileSync(join(PKG, "assets", "codec.wasm")));
 const VENDORED_ROOT = join(HERE, "vendored");
 const ADAPTER_VIRTUAL = "/upstream/common-vendored-adapter.js";
 const VENDORED_PARALLEL = "/upstream/vendored/test/parallel";
@@ -488,6 +490,7 @@ async function runRuntimeFile(entry, options) {
     const bootstrap = assembleRuntime({
       transport,
       assets: options.assets,
+      codecWasm: CODEC_WASM,
       cwd: "/work",
       platform: "linux",
       arch: "arm64",
@@ -927,4 +930,3 @@ main().catch((error) => {
   rmSync(WORK_ROOT, { recursive: true, force: true });
   process.exit(1);
 });
-

@@ -9,6 +9,7 @@ import { BuiltinLoader, loadPrimordials, type RequireFn } from "./loader/cjs.ts"
 import { createProcess, type ProcessHost, type ProcessShim } from "./process/process.ts";
 import type { FsHost } from "./fs/host.ts";
 import type { AsyncFsHost } from "./fs/capd.ts";
+import type { RuntimeWasmAssets } from "./runtime/assets.ts";
 import { createNativeOverrides } from "./shims/native.ts";
 import { createAmbientStore, type AmbientStore } from "./als.ts";
 import { createCryptoShim } from "./shims/crypto.ts";
@@ -301,6 +302,7 @@ export {
   type AssembleRuntimeOptions,
   type RuntimeSmoke,
 } from "./runtime/assemble.ts";
+export type { RuntimeWasmAssets } from "./runtime/assets.ts";
 export {
   createRuntimeHost,
   decodeRuntimeFrame,
@@ -378,7 +380,7 @@ export {
 } from "./codec/ws.ts";
 export type { FsHost, FsStats, FsDirent } from "./fs/host.ts";
 
-export interface NodeRuntimeOptions {
+export interface NodeRuntimeOptions extends RuntimeWasmAssets<Uint8Array> {
   readonly parts: LibParts;
   readonly process: ProcessHost;
   readonly Buffer?: unknown;
@@ -400,8 +402,6 @@ export interface NodeRuntimeOptions {
    * 它暴露给 `loadEntry()` 之后的退出判定（有 ref 的 timer/TCP/子进程时不要提前退出）。
    */
   readonly activity?: ActivityTracker;
-  /** 已编译的 rustls wasm；不传时 node:tls 不可用。 */
-  readonly tlsWasm?: Uint8Array;
   /**
    * 真异步 fs 宿主（`fs.promises`/回调形态走它）。不传时退回"microtask 包同步"。
    */
@@ -760,7 +760,13 @@ export function createNodeRuntime(options: NodeRuntimeOptions): NodeRuntime {
   );
   // `node:crypto` 在浏览器里没有 OpenSSL：哈希走 @noble/hashes，随机数走 WebCrypto。
   loader.setOverride("v8", createV8Shim());
-  loader.setOverride("zlib", createZlibShim({ require: (id: string) => loader.load(id) }));
+  loader.setOverride(
+    "zlib",
+    createZlibShim({
+      require: (id: string) => loader.load(id),
+      ...(options.codecWasm === undefined ? {} : { wasm: options.codecWasm }),
+    }),
+  );
   if (options.tlsWasm !== undefined) {
     loader.setOverride(
       "tls",

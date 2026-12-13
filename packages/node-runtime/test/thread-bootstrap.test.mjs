@@ -36,6 +36,16 @@ test("parseThreadBootPayload：缺资产/树路径不对一律 EINVAL", () => {
   });
   assert.deepEqual([...parsed.assets.bytes], [1, 2, 3]);
   assert.equal(parsed.dshIndex, undefined);
+  // codec/tls wasm 是可选项：带上就按字节透传（线程运行时用同一个 codec.wasm）。
+  const withWasm = parseThreadBootPayload({
+    assets: {
+      index: { version: "x", modules: {} },
+      nodeLib: new Uint8Array([1]),
+      codecWasm: new Uint8Array([9, 8, 7]),
+    },
+  });
+  assert.deepEqual([...(withWasm.codecWasm ?? [])], [9, 8, 7]);
+  assert.equal(withWasm.tlsWasm, undefined);
 });
 
 test("真线程里 bootstrapThreadRuntime + runEntry：线程身份/env/脚本执行", async () => {
@@ -53,6 +63,8 @@ test("真线程里 bootstrapThreadRuntime + runEntry：线程身份/env/脚本�
   assert.equal(payload.threadId, 7);
   assert.equal(payload.isMainThread, false);
   assert.equal(payload.envTag, "boot-1");
+  // 线程里的 zstd 走同一个 codec.wasm：编解码往返必须成功。
+  assert.equal(payload.zstdPlain, "thread zstd");
   assert.ok(payload.cwd.includes("dshweb-thread-boot-"), payload.cwd);
   assert.ok(payload.ownBytes > 0);
   // 线程版 node:worker_threads：Emscripten pthread 检测所需字段都必须对。

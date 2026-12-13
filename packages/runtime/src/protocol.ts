@@ -599,6 +599,8 @@ export interface PageRuntimeAssets {
   readonly dshIndex: SharedArrayBuffer;
   /** rustls wasm（可选；缺失时 node:tls 保持不可用）。 */
   readonly tlsWasm?: SharedArrayBuffer;
+  /** codec wasm（zstd/brotli 的 C 参考实现；可选；缺失时 zlib 的这两个入口报平台不可用）。 */
+  readonly codecWasm?: SharedArrayBuffer;
 }
 
 /**
@@ -695,6 +697,7 @@ export function createPageAssetsReceiver(
           nodeLib: message.nodeLib,
           dshIndex: message.dshIndex,
           ...(message.tlsWasm === undefined ? {} : { tlsWasm: message.tlsWasm }),
+          ...(message.codecWasm === undefined ? {} : { codecWasm: message.codecWasm }),
         });
         settle = null;
         return;

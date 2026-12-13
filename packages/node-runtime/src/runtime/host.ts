@@ -65,15 +65,15 @@ export interface RuntimeMessageEndpoint {
   terminate?(): void;
 }
 
+import type { RuntimeWasmAssets } from "./assets.ts";
+
 /** 子进程启动需要的 SAB 资产（页面只 fetch 一次，这里按引用转给子 Worker）。 */
-export interface RuntimeHostAssets {
+export interface RuntimeHostAssets extends RuntimeWasmAssets {
   readonly index: LibIndex;
   /** `node-lib.bundle` 的 SAB。 */
   readonly nodeLib: SharedArrayBuffer;
   /** `dsh-index.json` 的 SAB（/opt/dsh 的索引）。 */
   readonly dshIndex: SharedArrayBuffer;
-  /** rustls wasm（可选；子运行时用来装 node:tls）。 */
-  readonly tlsWasm?: SharedArrayBuffer;
 }
 
 /**
@@ -893,6 +893,7 @@ export function createRuntimeHost(options: RuntimeHostOptions): RuntimeHost {
       ...(capPort === undefined ? {} : { capPort }),
       capLaneBytes: laneBytes,
       ...(options.assets.tlsWasm === undefined ? {} : { tlsWasm: options.assets.tlsWasm }),
+      ...(options.assets.codecWasm === undefined ? {} : { codecWasm: options.assets.codecWasm }),
       ...(options.network === undefined ? {} : { network: options.network }),
       ...(spawnOptions.features === undefined ? {} : { features: spawnOptions.features }),
       ...(Object.keys(remoteChannels).length === 0 ? {} : { channels: remoteChannels }),

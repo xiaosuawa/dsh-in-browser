@@ -148,8 +148,8 @@ resetDirectory(
 );
 resetDirectory(
   OUT,
-  /^(?:index\.[0-9a-f]{16}\.json|node-lib\.[0-9a-f]{16}\.bundle(?:\.gz)?|rustls\.[0-9a-f]{16}\.wasm)$/u,
-  ["index.json", "node-lib.bundle", "rustls.wasm"],
+  /^(?:index\.[0-9a-f]{16}\.json|node-lib\.[0-9a-f]{16}\.bundle(?:\.gz)?|(?:rustls|codec)\.[0-9a-f]{16}\.wasm)$/u,
+  ["index.json", "node-lib.bundle", "rustls.wasm", "codec.wasm"],
 );
 // 旧版本的清单文件。
 rmSync(join(PUBLIC, "runtime-assets.json"), { force: true });
@@ -160,6 +160,13 @@ const assets = {
     join(APP_ROOT, "..", "node-runtime", "assets", "rustls.wasm"),
     OUT,
     "rustls",
+    ".wasm",
+    "/node-runtime",
+  ),
+  codecWasm: publish(
+    join(APP_ROOT, "..", "node-runtime", "assets", "codec.wasm"),
+    OUT,
+    "codec",
     ".wasm",
     "/node-runtime",
   ),

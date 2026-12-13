@@ -28,17 +28,18 @@ packages/
   tools/          development-time tooling
 ```
 
-| Location                             | Nature                                                              | How to rebuild                                      |
-| ------------------------------------ | ------------------------------------------------------------------- | --------------------------------------------------- |
-| `packages/image/dsh/node_modules`    | input tree (read-only)                                              | `pnpm image:tree`                                   |
-| `packages/image/dist/image`          | final image directory (= guest `/opt/dsh`)                          | `pnpm image:build`                                  |
-| `packages/image/.work/deps/capd`     | capd cross-compile output                                           | `pnpm image:capd`                                   |
-| `packages/image/dist/dsh-index.json` | `/opt/dsh` metadata index (release artifact)                        | `pnpm image:index`                                  |
-| `packages/image/dist/dsh.erofs`      | `/opt/dsh` read-only image (release artifact, mounted as wdc)       | `pnpm image:erofs`                                  |
-| `packages/image/dist/alpine.erofs`   | guest distro image (`worker:assets` publishes it under a hash name) | `packages/image/distro/build-alpine.sh`             |
-| `packages/node-runtime/vendor/`      | Node lib bundle (`index.json` + `node-lib.bundle`)                  | `pnpm --filter @dshweb/node-runtime build:lib`      |
-| `packages/node-runtime/rustls-wasm/` | Rust source of `assets/rustls.wasm` (client TLS)                    | `pnpm --filter @dshweb/node-runtime build:tls-wasm` |
-| `packages/app/public/node-runtime/`  | published copies of the two assets above                            | `pnpm worker:assets`                                |
+| Location                             | Nature                                                              | How to rebuild                                        |
+| ------------------------------------ | ------------------------------------------------------------------- | ----------------------------------------------------- |
+| `packages/image/dsh/node_modules`    | input tree (read-only)                                              | `pnpm image:tree`                                     |
+| `packages/image/dist/image`          | final image directory (= guest `/opt/dsh`)                          | `pnpm image:build`                                    |
+| `packages/image/.work/deps/capd`     | capd cross-compile output                                           | `pnpm image:capd`                                     |
+| `packages/image/dist/dsh-index.json` | `/opt/dsh` metadata index (release artifact)                        | `pnpm image:index`                                    |
+| `packages/image/dist/dsh.erofs`      | `/opt/dsh` read-only image (release artifact, mounted as wdc)       | `pnpm image:erofs`                                    |
+| `packages/image/dist/alpine.erofs`   | guest distro image (`worker:assets` publishes it under a hash name) | `packages/image/distro/build-alpine.sh`               |
+| `packages/node-runtime/vendor/`      | Node lib bundle (`index.json` + `node-lib.bundle`)                  | `pnpm --filter @dshweb/node-runtime build:lib`        |
+| `packages/node-runtime/rustls-wasm/` | Rust source of `assets/rustls.wasm` (client TLS)                    | `pnpm --filter @dshweb/node-runtime build:tls-wasm`   |
+| `packages/node-runtime/codec-wasm/`  | C source of `assets/codec.wasm` (zstd + brotli)                     | `pnpm --filter @dshweb/node-runtime build:codec-wasm` |
+| `packages/app/public/node-runtime/`  | published copies of the three assets above                          | `pnpm worker:assets`                                  |
 
 ---
 
@@ -163,7 +164,7 @@ src/
   process/                 ProcessShim, capd and vm child process hosts, generic spawn primitives
   threads/                 ThreadHost, worker_threads, message ports, remote threads
   net/                     NetworkRouter, capd mux transport, wisp transport, HTTP fetch fallback
-  codec/                   pure codecs: HTTP parser, WS frames, zstd, brotli
+  codec/                   pure codecs: HTTP parser, WS frames, codec.wasm driver (zstd/brotli)
   runtime/                 runtime-host (frame protocol + host), assembly, extension points
 ```
 
@@ -193,7 +194,7 @@ src/
   - inside a child process: run `onProcessExit` first (emit `exit` + send the exit frame), then throw `ERR_PROCESS_EXIT` to abort the current synchronous stack (`self.close()` does not abort the synchronous stack), and the exit code is handed back to `kwcmd`.
 - `loader/module-loader.ts`: acorn decides ESM; supports `import.meta.*`, export getters and package `exports`; a static import with TLA throws `ERR_REQUIRE_ASYNC_MODULE`, a dynamic `import()` supports TLA (`loadAsync()` + `asyncCache`, cycles throw `ERR_TLA_CYCLE`); source is only range-edited, never reprinted; a plain CJS `await` must also be wrapped in `__als.aw`, and ALS goes through `--async-context-frame`; `require.resolve.paths` gives the Node search chain; HMR requires `node-addon-require-builtin` to carry `loadCache` (`Map<url, {module: job}>`) and an enumerable/deletable `require.cache` (`cascaded.import` must call `loader.invalidate()` when it hits an eviction). **Cache soundness**: resolution / manifest / realpath results may only be cached across loads for paths inside the immutable `/opt/dsh` image (content-addressed, read-only); paths outside it (`/data`, `/tmp`, profile plugins, anything a pnpm/DSH/user write can touch) are re-read on every load, because there is no reliable change notification — never build a cache whose correctness assumes one. Every synchronous load opens a **prefetch frame**: after reading a module's source, its literal dependencies (`deps.ts`, regex scan — not a parser) are resolved and read in one batched `readv` (only when the batch covers at least two files), together with the `package.json` candidates of its bare specifiers; the frame also memoizes the resolutions and manifests of that load, and is destroyed when that `loadTargetSync()` returns (on the async edge a TLA module keeps it for one microtask longer, i.e. until its body's synchronous prefix — where the lowered static imports run — has finished). Prefetch is best-effort: a miss or a failed batch is exactly "no prefetch", never a semantic change.
 - `crypto`: hash/hmac use `@noble/hashes` (asymmetric/certificates/TLS server are stubs).
-- `zlib`: fflate (gzip/deflate), fzstd (zstd decoding), brotli decompression only, zstd encoding emits store frames. **Decompression streams are incremental** (`createGunzip`/`createInflate`/`createInflateRaw`/`createUnzip` emit per input chunk; `test/zlib.test.mjs` pins it): undici pipes every `content-encoding` response body through `zlib.createGunzip()` (`pipeline(this.body, ...decoders)`), so a "buffer until EOF" decompressor silently turns a compressed SSE stream into one burst at the end (TTFT = the whole generation, tok/s inflated by orders of magnitude). `createX()` must return an instance of the matching class (`createInflateRaw() instanceof zlib.InflateRaw`; `on-finished` uses the same contract), and invalid arguments must throw Node's `ERR_INVALID_ARG_TYPE` with the exact `buffer` message. Compression stays whole-buffer (DSH's persisted files are small); `createBrotliDecompress` stays whole-buffer because `brotli` only ships a buffer decoder, and zstd decompression is not implemented as a stream (it errors instead of pretending).
+- `zlib`: fflate (gzip/deflate) + `assets/codec.wasm` (zstd 1.5.7 and brotli 1.1.0 C reference implementations; the JS driver is `src/codec/wasm-codec.ts`, the source is `codec-wasm/`). **All decompression streams are incremental** (`createGunzip`/`createInflate`/`createInflateRaw`/`createUnzip`/`createBrotliDecompress`/`createZstdDecompress` emit per input chunk; `test/zlib.test.mjs` and `test/codec-wasm.test.mjs` pin it): undici pipes every `content-encoding` response body through `zlib.createGunzip()` (`pipeline(this.body, ...decoders)`), so a "buffer until EOF" decompressor silently turns a compressed SSE stream into one burst at the end (TTFT = the whole generation, tok/s inflated by orders of magnitude). `createX()` must return an instance of the matching class (`createInflateRaw() instanceof zlib.InflateRaw`; `on-finished` uses the same contract), and invalid arguments must throw Node's `ERR_INVALID_ARG_TYPE` with the exact `buffer` message. gzip/deflate compression stays whole-buffer (DSH's persisted files are small); zstd/brotli have real streaming encoders, zstd honours `ZSTD_c_checksumFlag` and `finishFlush: ZSTD_e_flush` (a truncated tail returns the decoded prefix, for DSH session recovery). The wasm reaches the runtime as `codecWasm` (page asset → boot frame → `createNodeRuntime`); **without it** zstd/brotli throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` instead of silently degrading.
 - `http` / `node:vm`: `http.listen` inside a child process really binds through capd; `node:vm` supports `Script`/`compileFunction`/`SourceTextModule`/`SyntheticModule`, and lacks `{type:'default'}`, `registerHooks` and `import.meta.resolve`.
 
 ### fetch and the egress fallback
@@ -210,6 +211,7 @@ src/
 
 ### Assembly and DSH integration
 
+- **One wasm-asset schema, two transports**: `runtime/assets.ts` (`RuntimeWasmAssets<Bytes>`) is the single list of optional wasm bytes (`tlsWasm`, `codecWasm`). `RuntimeHostAssets` (child boot frame), `ThreadBootAssets` (ThreadHost init frame), `AssembleRuntimeOptions` and `DshThreadServiceAssets` all extend it, so adding a wasm touches one interface; the two boot channels only carry it. A thread gets the same `codecWasm`/`tlsWasm` as a child, so `node:zlib` zstd/brotli and `node:tls` behave identically inside `worker_threads` (the payload accepts SAB/ArrayBuffer/TypedArray).
 - `assembleRuntime()` and `createChildRuntime()` share the same fs stack; the async lane goes through `fs/local-route.ts`. Pass `asyncFs` explicitly (`createNodeRuntime({ asyncFs })` / `BindingHost.asyncFs`), do not hang hidden properties on `FsHost`. Use `mapFsPaths(base, mapPath, { mapTarget })` for path rewriting.
 - `node-runtime` must not contain DSH logic (`@deepseek-ai` must not appear in `packages/node-runtime/src`).
 - `host-worker.ts` and `dsh-launcher.ts`:
@@ -299,7 +301,7 @@ Constraints:
 ## 9. Tests and conventions
 
 - **Type checking and unit tests**: `pnpm typecheck` covers 9 packages. `node-runtime` unit tests **must use the repo-pinned `node_modules/.bin/node` (`v24.22.3`)** and must not use an older Node from the system PATH. The suite includes `http-parser` parity and the `audit:bindings` gate.
-- **`test:upstream`** (adapted 24 + vendored 100, offline, host-mode only): the runner gives each file a clean runtime with posix virtual roots `/upstream`, `/work`, `/tmp`. The mapped transport must rewrite `statv`/`readv` paths **inside the JSON body** (`{paths}`) as well as in params — `src/fs/sync-transport.ts` puts them there, and missing that makes every vendored file die loading `common-vendored-adapter.js` with ENOENT. Only _unexpected_ failures exit non-zero; `xfail` entries live in `test/upstream/expected-failures.json` and an `XPASS` must be deleted from it in the same change. Baseline (2026-12-10): 124 files · pass 98 / xfail 23 / skip 3 / fail 0. The suite runs in Node-host mode, so it cannot see the browser path (undici/TLS/mux/capd) — those semantics need `node-runtime/test/*.test.mjs`.
+- **`test:upstream`** (adapted 24 + vendored 100, offline, host-mode only): the runner gives each file a clean runtime with posix virtual roots `/upstream`, `/work`, `/tmp` and passes the real `assets/codec.wasm`, so brotli/zstd conformance runs against the same implementation as the browser. The mapped transport must rewrite `statv`/`readv` paths **inside the JSON body** (`{paths}`) as well as in params — `src/fs/sync-transport.ts` puts them there, and missing that makes every vendored file die loading `common-vendored-adapter.js` with ENOENT. Only _unexpected_ failures exit non-zero; `xfail` entries live in `test/upstream/expected-failures.json` and an `XPASS` must be deleted from it in the same change. Baseline (2026-12-13): 124 files · pass 100 / xfail 21 / skip 3 / fail 0. The suite runs in Node-host mode, so it cannot see the browser path (undici/TLS/mux/capd) — those semantics need `node-runtime/test/*.test.mjs`.
 - **E2E**: the Playwright suite is in `test/browser/` (`pnpm test:browser` builds and runs, `pnpm test:browser:only` reuses the existing `dist`), runs against the `vite preview` production build, and each worker shares one cold-booted VM and data disk.
 - **Code style and lint**: Chinese comments, English identifiers, formal English logs/errors; `pnpm format` / `format:check`; for Rust use `cargo fmt --manifest-path packages/capd/Cargo.toml` and `packages/node-runtime/rustls-wasm/Cargo.toml`. `pnpm lint` / `lint:fix` use the narrowed `.oxlintrc.json` (do not turn on `categories.recommended` directly, since some `unicorn` rules there break semantics such as deleting while iterating).
 - **Test fixtures**: put them in `packages/node-runtime/test/lib/` (e.g. `host-transport.ts`), and do not add files to `src/` that are not part of typecheck.
@@ -307,6 +309,7 @@ Constraints:
 - **Coupled rebuilds**:
   - changing `boot.sh` / `capd`: `pnpm image:build && pnpm image:lower && pnpm image:index && pnpm image:erofs && pnpm worker:assets`.
   - changing `packages/node-runtime/rustls-wasm/`: `pnpm --filter @dshweb/node-runtime build:tls-wasm` → `node_modules/.bin/node --test packages/node-runtime/test/tls-*.test.mjs` → verify HTTPS with a real wisp (`pnpm wisp` / `pnpm test:wisp`).
+  - changing `packages/node-runtime/codec-wasm/` (or bumping the vendored zstd/brotli): `pnpm --filter @dshweb/node-runtime build:codec-wasm` → `node_modules/.bin/node --test packages/node-runtime/test/codec-wasm.test.mjs` → `pnpm worker:assets` (the wasm is published under its content hash).
 - **Misc**: the local wisp default port is `ws://127.0.0.1:6001`; guest pnpm 10's `view`/`search` pass through to real npm; `GUEST_COMMAND_MAX_PROCS = 16`.
 
 ---
@@ -315,7 +318,7 @@ Constraints:
 
 1. `child_process.fork` has no real IPC implementation; `import.meta.resolve` is missing several components; the image cannot be upgraded to pnpm 11 (it depends on `node:sqlite` and `crypto.getCurves`).
 2. `http2` loads, but real frames/nghttp2 report unavailable.
-3. `crypto` asymmetric and TLS server are stubs; `zlib` zstd encoding emits store frames and brotli is decompression only. The TLS client supports the three `tls.connect` call forms and `new TLSSocket(stream)`; without a server name it does not handshake and errors on use.
+3. `crypto` asymmetric and TLS server are stubs. The TLS client supports the three `tls.connect` call forms and `new TLSSocket(stream)`; without a server name it does not handshake and errors on use.
 4. WebSocket supports only single frames (continuation frames are dropped); AsyncLocalStorage is an approximate context.
 5. `packages/guest` contains only `boot.sh`, `xdg-user-dir.sh` and `dsh.sh`.
 6. `worker_threads` supports file paths and `{eval: true}` (`__filename` is `[worker eval]`, and `execArgv` containing `--input-type=module` executes as ESM); it does not support spawning threads inside a thread (`ERR_THREAD_SPAWN_UNSUPPORTED`), `data:` URLs, `postMessageToThread`, `receiveMessageOnPort` or `BroadcastChannel`.
