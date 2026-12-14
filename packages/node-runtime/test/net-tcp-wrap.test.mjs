@@ -240,8 +240,16 @@ test("net.Server：多条连接各自独立 + 长轮询 accept 不串线", async
   await waitUntil(() => connections.length === 2, 2000, "两条 connection");
   guests[0].connection.guestServer.write("one");
   guests[1].connection.guestServer.write("two");
-  await waitUntil(() => guests[0].connection.guestServer.bytes.toString() === "echo:one", 2000, "第一条回显");
-  await waitUntil(() => guests[1].connection.guestServer.bytes.toString() === "echo:two", 2000, "第二条回显");
+  await waitUntil(
+    () => guests[0].connection.guestServer.bytes.toString() === "echo:one",
+    2000,
+    "第一条回显",
+  );
+  await waitUntil(
+    () => guests[1].connection.guestServer.bytes.toString() === "echo:two",
+    2000,
+    "第二条回显",
+  );
 
   const closed = onceEvent(server, "close");
   for (const socket of connections) socket.destroy();

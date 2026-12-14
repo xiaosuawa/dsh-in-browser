@@ -30,7 +30,7 @@ import {
   type GuestConnection,
   type GuestVsock,
 } from "./guest-net.ts";
-import { fetchOver, type ByteDuplex } from "./guest-http/vendor/http.ts";
+import { fetchOver } from "./guest-http/vendor/http.ts";
 import { withRawHeaders, type RawHead } from "./guest-http/raw.ts";
 import { clearTailscaleState, loadTailscaleState, saveTailscaleState } from "./tailscale-state.ts";
 import {
@@ -2731,8 +2731,6 @@ function handleNetControl(control: MessagePort): void {
 
 /** 预览连接：`readable`/`writable` 就是 `fetchOver` 要的 `ByteDuplex`。 */
 type PreviewSocket = GuestConnection;
-
-
 
 /**
  * 请求方向不写 FIN（写端 `close()` 吞掉不发半关闭）。

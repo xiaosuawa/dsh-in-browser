@@ -1,3 +1,6 @@
+# 钉的是 v3.24/main/aarch64 上的**文件名**。Alpine 的 stable 分支会滚动更新（`-rN` 递增
+# 或换版本），一推新包旧文件名就从镜像上消失，构建只会得到一句 `curl: (22) ... 404`；
+# 上游一发版就重跑 `node packages/image/distro/refresh-alpine-pins.mjs` 把钉对齐到 APKINDEX。
 bash-5.3.9-r1.apk 95f4f976bdf2f4ca18ff41c32916eb6d7b12a0dae12504d55d04427460d6542f
 readline-8.3.3-r1.apk 9f0ae0923c02b0d6aba62e9173542b65396ba3f0efefcbf087ea32f1120e7b34
 libncursesw-6.6_p20260516-r0.apk 51a7aa4b3ec40b144d0801c0544e0a9f62e2a41d04b6067bb5e95786040741c6
@@ -36,12 +39,12 @@ zstd-libs-1.6.0-r1.apk 923a9b5fffbc8272ce65b67fa7f768a9e3ea55c395b36030dc11635f2
 # Python + pip（只提供解释器和包管理器，不预装任何 Python 包）。
 # v3.24.4 / main aarch64；依赖闭包来自 APKINDEX，已去掉 minirootfs 里已有的包。
 libbz2-1.0.8-r6.apk 28cb76bb6d11d2a55c3061b5fcb2ab84996412a248b2c9fe52bb710d0a2a84e7
-libffi-3.8.2-r0.apk 231d78957b26072bee17deab6cfc26c6ad3336ab52435f479ad63a2af1e6d1d4
+libffi-3.8.3-r0.apk 14553e261afcc113fef929b8bc18daa00b6e3291feec774e8503843068ebe3fd
 libgcc-15.2.0-r5.apk 369aaa6e9d099a737bad6dd3e6c2fe7bb1547ca26d22b94ee0411228f709b403
 libpanelw-6.6_p20260516-r0.apk a6912c654c821db4f8a801321709205bd482b0e515b862f2d02045e21b73d97d
 libstdc++-15.2.0-r5.apk 2302e766d4e4926038ec166ecb85837ee884576115236ddb565e3a5fca4a11d7
 mpdecimal-4.0.1-r0.apk 358959600f99f58deee30ca9089c7f6f0f1bd73cc0021e321a7dbf6f735935c6
 py3-pip-26.1.2-r1.apk 4d38cd6478c664927df62c3412f33c2b6eec0727fa2d0e7dc23433ee3090e400
-python3-3.14.10-r2.apk 5b3b31cb75a51d0b4956d128f3d737be654740590c0262c4fbd6aae2dfb2afb4
-sqlite-libs-3.53.4-r0.apk b39d8d73c1208838a436f2d481ba605b52a095f8d6ff781556eafc81cd1a13e9
-xz-libs-5.8.4-r0.apk 9be375832e747afe14f98e400e8b55d8f6fde25e41663090c81600628daab093
+python3-3.14.11-r0.apk 430933ea0553f69f602f227f6784f80c3656277372b09db084c6a905dd403872
+sqlite-libs-3.54.1-r0.apk eca7a0df6fcb81a895c2700bc862ee24ba96610f894eee9ba1ca2601473e07e9
+xz-libs-5.8.5-r0.apk 1aeb4822fb375c07d32d35170993a31a1c533b270ee6f408eb0c117b65782476

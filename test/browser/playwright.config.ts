@@ -21,6 +21,19 @@ export default defineConfig({
   forbidOnly: process.env.CI !== undefined,
   reporter: process.env.CI === undefined ? [["list"]] : [["list"], ["html", { open: "never" }]],
   globalSetup: "./global-setup.ts",
+  /**
+   * 两个 project，先后各起一次浏览器：
+   *
+   * - `platform` 只等 VM 就绪（不启动/等待 DSH），跑平台面用例，快且不被 DSH 拖累；
+   * - `dsh` 跑完整链路（VM + DSH + 预览 relay）的用例。
+   *
+   * 分成两个 project 是为了让两套夹具（`vmSession` / `session`）**先后**各起一次浏览器：
+   * 同一个 worker 里两个 worker 级夹具会同时活着，两台 VM 抢 CPU，延迟类断言就不准了。
+   */
+  projects: [
+    { name: "platform", testMatch: "**/05-platform.spec.ts" },
+    { name: "dsh", testMatch: "**/*.spec.ts", testIgnore: "**/05-platform.spec.ts" },
+  ],
   use: {
     baseURL: BASE_URL,
     // 页面壳按 `navigator.languages`/`navigator.language` 解析界面语言（`?lang=` 与

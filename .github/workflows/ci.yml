@@ -57,18 +57,23 @@ jobs:
         run: pnpm --filter @dshweb/node-runtime build:lib
 
       - name: Unit tests
+        # 每个套件都套一层 `timeout`：`node --test` 能不能退出取决于**子进程句柄是否清干净**。
+        # 用例全过、但文件里泄漏了一个 ref'd MessagePort / 定时器时（0eb34f9 的
+        # preview-mux-stale.test.mjs 就是这样），runner 会一直等下去，直到把 job 的 30 分钟
+        # 上限烧光，日志只停在最后一个 ✔ 上，看不出是谁挂的。`--test-timeout` 只覆盖
+        # "用例内部挂住"，覆盖不到这种收尾泄漏，所以两层都要。
         run: |
           set -euo pipefail
           ROOT="$PWD"
           NODE="$ROOT/node_modules/.bin/node"
           "$NODE" --version
-          "$NODE" --test packages/runtime/test/*.test.mjs
-          "$NODE" --test packages/image/test/*.test.mjs
-          "$NODE" --test packages/tools/test/*.test.mjs
-          "$NODE" --test packages/plugin-status/test/*.test.mjs
-          "$NODE" --test packages/plugin-preview/test/*.test.mjs
-          "$NODE" --test packages/plugin-files/test/*.test.mjs
-          (cd packages/node-runtime && "$NODE" --test test/*.test.mjs)
+          timeout 300 "$NODE" --test-timeout=120000 --test packages/runtime/test/*.test.mjs
+          timeout 300 "$NODE" --test-timeout=120000 --test packages/image/test/*.test.mjs
+          timeout 300 "$NODE" --test-timeout=120000 --test packages/tools/test/*.test.mjs
+          timeout 300 "$NODE" --test-timeout=120000 --test packages/plugin-status/test/*.test.mjs
+          timeout 300 "$NODE" --test-timeout=120000 --test packages/plugin-preview/test/*.test.mjs
+          timeout 300 "$NODE" --test-timeout=120000 --test packages/plugin-files/test/*.test.mjs
+          (cd packages/node-runtime && timeout 600 "$NODE" --test-timeout=120000 --test test/*.test.mjs)
 
       # capd 的 Rust 代码有一半在 `#[cfg(target_os = "linux")]` / `#[cfg(unix)]` 里：
       # 在 Windows 上 `cargo check` / `cargo test` 根本不编译那些分支，v3 协议重写时

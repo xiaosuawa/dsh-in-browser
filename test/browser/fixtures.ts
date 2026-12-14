@@ -6,7 +6,13 @@
  * Web Lock。需要"重启后仍然可用"的用例（profile patch 修复）走 `session.restart()`，
  * 数据盘保留。
  */
-import { test as base, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import {
+  test as base,
+  type Browser,
+  type BrowserContext,
+  type BrowserType,
+  type Page,
+} from "@playwright/test";
 
 import { BASE_URL } from "./env.ts";
 
@@ -187,197 +193,260 @@ async function boot(page: Page, logs: ConsoleLine[]): Promise<void> {
   console.log(`[e2e] live after ${((Date.now() - startedAt) / 1000).toFixed(1)} s`);
 }
 
-export const test = base.extend<object, { session: Session }>({
+/**
+ * 等 **VM 就绪**（`status.vm.ready`），不等 DSH。
+ *
+ * 平台面（VM、capd、exec、能力面 fs）在 DSH 起来之前就已经可用：DSH 只是跑在平台上的
+ * 第一个应用。用它做的用例因此不受 DSH 冷启动（十几秒、还会抢 CPU）影响。
+ */
+export async function waitVm(page: Page, timeoutMs = 120_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const status = (await page.evaluate(
+      () =>
+        (globalThis as { __dshwebControl?: (op?: string) => Promise<unknown> }).__dshwebControl?.(
+          "status",
+        ) as Promise<MachineStatus> | undefined,
+    )) as MachineStatus | undefined;
+    if (status?.vm.ready === true) return;
+    if (status?.phase === "failed") {
+      throw new Error(`page failed to boot: ${(status.failure ?? "").slice(0, 4000)}`);
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`the VM was not ready in ${timeoutMs} ms`);
+    }
+    await page.waitForTimeout(100);
+  }
+}
+
+/** 打开页面并等到 VM 就绪（不启动/等待 DSH），返回用掉的时间。 */
+async function bootVm(page: Page, logs: ConsoleLine[]): Promise<void> {
+  const startedAt = Date.now();
+  await page.goto(`${BASE_URL}/`, { waitUntil: "domcontentloaded", timeout: 120_000 });
+  try {
+    await waitVm(page);
+  } catch (error) {
+    const tail = logs.slice(-200).join("\n");
+    throw new Error(`${String(error)}\n\n--- console tail ---\n${tail}`);
+  }
+  console.log(`[e2e] vm ready after ${((Date.now() - startedAt) / 1000).toFixed(1)} s`);
+}
+
+/**
+ * 起一个真浏览器 + 页面。
+ *
+ * `mode` 决定等到哪一步：`live` 是完整链路（VM + DSH），`vm` 只等 VM 就绪 ——
+ * 平台面的用例（exec、能力面 fs、capd 数据面）不需要 DSH。
+ */
+async function launchSession(
+  playwright: { readonly chromium: BrowserType },
+  mode: "live" | "vm",
+): Promise<{ session: Session; browser: Browser }> {
+  const browser: Browser = await playwright.chromium.launch({
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  // 配置必须在页面脚本之前落进 localStorage（读配置发生在启动第一帧）。
+  await context.addInitScript((config) => {
+    localStorage.setItem("dshweb-config:v2", JSON.stringify(config));
+  }, PAGE_CONFIG);
+  const page = await context.newPage();
+  const logs: ConsoleLine[] = [];
+  const errors: string[] = [];
+  captureConsole(page, logs);
+  page.on("pageerror", (error) => {
+    errors.push(error.message);
+    logs.push(`[pageerror] ${error.message}`);
+  });
+
+  // DSH iframe 自己的请求（不是页面主框架的）：前端启动会拉十几个资源 + RPC 调用，
+  // 有失败就说明它没正常起来。这比"console 里有没有 error"可靠得多。
+  const frameAudit: { requests: number; failures: string[] } = { requests: 0, failures: [] };
+  page.on("response", (response) => {
+    const request = response.request();
+    if (request.frame() === page.mainFrame()) return;
+    frameAudit.requests += 1;
+    if (response.status() >= 400) {
+      const path = new URL(response.url()).pathname;
+      frameAudit.failures.push(`${String(response.status())} ${request.method()} ${path}`);
+    }
+  });
+  page.on("requestfailed", (request) => {
+    if (request.frame() === page.mainFrame()) return;
+    frameAudit.failures.push(
+      `FAILED ${new URL(request.url()).pathname} ${request.failure()?.errorText ?? ""}`.trim(),
+    );
+  });
+
+  const session: Session = {
+    page,
+    context,
+    logs,
+    errors,
+    frameAudit,
+    status: () =>
+      page.evaluate(() => (globalThis as any).__dshwebControl("status") as MachineStatus),
+    control: <T>(op: string, payload?: unknown) =>
+      page.evaluate(([name, body]) => (globalThis as any).__dshwebControl(name, body) as T, [
+        op,
+        payload,
+      ] as const),
+    exec: (command: string) =>
+      page.evaluate((text) => (globalThis as any).__dshweb.exec(text) as ExecResult, command),
+    dshLogs: () =>
+      page.evaluate(() => {
+        const entries = (globalThis as any).__dshwebDshLogs as DshLogEntry[] | undefined;
+        return entries === undefined ? [] : [...entries];
+      }),
+    readFile: (path: string) =>
+      page.evaluate(async (target) => {
+        // `fs.read` 返回 { path, stat, offset, data }：内容是 `data`，不是整个结果。
+        const result = (await (globalThis as any).__dshwebControl("fs.read", {
+          path: target,
+        })) as { data: Uint8Array };
+        return new TextDecoder().decode(result.data);
+      }, path),
+    writeFile: (path: string, text: string) =>
+      page.evaluate(
+        async ({ target, body }) => {
+          await (globalThis as any).__dshwebControl("fs.write", {
+            path: target,
+            data: new TextEncoder().encode(body),
+          });
+        },
+        { target: path, body: text },
+      ),
+    listDir: async (path: string) => {
+      const listing = (await page.evaluate(
+        (target) => (globalThis as any).__dshwebControl("fs.list", { path: target }),
+        path,
+      )) as { entries: { name: string; kind: string }[] };
+      return listing.entries.map((entry) => ({ name: entry.name, kind: entry.kind }));
+    },
+    restart: async () => {
+      const navigated = waitForReload(page);
+      await page.evaluate(() => (globalThis as any).__dshwebControl("restart"));
+      await navigated;
+      await page.waitForLoadState("domcontentloaded", { timeout: 60_000 });
+    },
+    retryFromRescue: async () => {
+      const navigated = waitForReload(page);
+      await page.getByRole("button", { name: "重新启动" }).click();
+      await navigated;
+      await page.waitForLoadState("domcontentloaded", { timeout: 60_000 });
+    },
+    waitLive: (timeoutMs?: number) => waitLive(page, timeoutMs),
+    waitFailed: (timeoutMs?: number) => waitFailed(page, timeoutMs),
+    runRescueCommand: async (command: string) => {
+      const marker = `__rescue_${Math.random().toString(36).slice(2, 8)}__`;
+      // 终端在弹窗里：没开就先点"打开终端"（打开后才会有 xterm 与 PTY）。
+      if (!(await page.locator("#rescue .boot__rescue-modal").isVisible())) {
+        await page.getByRole("button", { name: "打开终端" }).click();
+      }
+      // xterm 的键盘输入走它自己的隐藏 textarea：先点一下拿到焦点，再按真实按键输入。
+      await page.locator("#rescue .xterm").click();
+      // 等 shell 的提示符出现再打字：终端容器一挂上就能点，但 guest 里的 shell 还要
+      // 几十毫秒才起来，早打的字符会落在 pty 起来之前。
+      await page.waitForFunction(
+        () => {
+          const text =
+            (globalThis as { __dshwebRescueText?: () => string }).__dshwebRescueText?.() ?? "";
+          return text.trim() !== "";
+        },
+        undefined,
+        { timeout: 30_000 },
+      );
+      await page.keyboard.type(`${command}; echo ${marker}$?`, { delay: 15 });
+      await page.keyboard.press("Enter");
+      // 输入回显里是字面量 `$?`，只有真的执行完才会出现 `标记+数字`。
+      await page.waitForFunction(
+        (name) => {
+          const text =
+            (globalThis as { __dshwebRescueText?: () => string }).__dshwebRescueText?.() ?? "";
+          return new RegExp(`${name}\\d`).test(text);
+        },
+        marker,
+        { timeout: 60_000 },
+      );
+      const screen = (await page.evaluate(
+        () => (globalThis as { __dshwebRescueText?: () => string }).__dshwebRescueText?.() ?? "",
+      )) as string;
+      const match = new RegExp(`${marker}(\\d+)`).exec(screen);
+      return { screen, code: match === null ? Number.NaN : Number(match[1]) };
+    },
+    dshRequest: async (path: string, init) => {
+      const frame = page.frames().find((candidate) => /\/proxy\/\d+\//u.test(candidate.url()));
+      if (frame === undefined) throw new Error("the DSH iframe is not mounted yet");
+      return frame.evaluate(
+        async ({ target, options }) => {
+          const headers: Record<string, string> = { accept: "application/json" };
+          if (options.body !== undefined) headers["content-type"] = "application/json";
+          const response = await fetch(target, {
+            method: options.method ?? "GET",
+            headers,
+            ...(options.body === undefined ? {} : { body: options.body }),
+          });
+          return {
+            status: response.status,
+            contentType: response.headers.get("content-type") ?? "",
+            body: await response.text(),
+          };
+        },
+        {
+          target: path,
+          options: {
+            method: init?.method ?? "GET",
+            ...(init?.body === undefined ? {} : { body: init.body }),
+          },
+        },
+      );
+    },
+    dshFrame: async (timeoutMs = BOOT_TIMEOUT_MS) => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const frame = page.frames().find((candidate) => /\/proxy\/\d+\//u.test(candidate.url()));
+        if (frame !== undefined) return frame;
+        if (Date.now() > deadline) {
+          throw new Error(
+            `no DSH iframe; frames: ${page
+              .frames()
+              .map((f) => f.url())
+              .join(", ")}`,
+          );
+        }
+        await page.waitForTimeout(500);
+      }
+    },
+  };
+
+  await (mode === "live" ? boot(page, logs) : bootVm(page, logs));
+  return { session, browser };
+}
+
+export const test = base.extend<{ vmSession: Session }, { session: Session }>({
   session: [
     async ({ playwright }, use) => {
-      const browser: Browser = await playwright.chromium.launch({
-        args: ["--no-sandbox", "--disable-dev-shm-usage"],
-      });
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-      // 配置必须在页面脚本之前落进 localStorage（读配置发生在启动第一帧）。
-      await context.addInitScript((config) => {
-        localStorage.setItem("dshweb-config:v2", JSON.stringify(config));
-      }, PAGE_CONFIG);
-      const page = await context.newPage();
-      const logs: ConsoleLine[] = [];
-      const errors: string[] = [];
-      captureConsole(page, logs);
-      page.on("pageerror", (error) => {
-        errors.push(error.message);
-        logs.push(`[pageerror] ${error.message}`);
-      });
-
-      // DSH iframe 自己的请求（不是页面主框架的）：前端启动会拉十几个资源 + RPC 调用，
-      // 有失败就说明它没正常起来。这比"console 里有没有 error"可靠得多。
-      const frameAudit: { requests: number; failures: string[] } = { requests: 0, failures: [] };
-      page.on("response", (response) => {
-        const request = response.request();
-        if (request.frame() === page.mainFrame()) return;
-        frameAudit.requests += 1;
-        if (response.status() >= 400) {
-          const path = new URL(response.url()).pathname;
-          frameAudit.failures.push(`${String(response.status())} ${request.method()} ${path}`);
-        }
-      });
-      page.on("requestfailed", (request) => {
-        if (request.frame() === page.mainFrame()) return;
-        frameAudit.failures.push(
-          `FAILED ${new URL(request.url()).pathname} ${request.failure()?.errorText ?? ""}`.trim(),
-        );
-      });
-
-      const session: Session = {
-        page,
-        context,
-        logs,
-        errors,
-        frameAudit,
-        status: () =>
-          page.evaluate(() => (globalThis as any).__dshwebControl("status") as MachineStatus),
-        control: <T>(op: string, payload?: unknown) =>
-          page.evaluate(([name, body]) => (globalThis as any).__dshwebControl(name, body) as T, [
-            op,
-            payload,
-          ] as const),
-        exec: (command: string) =>
-          page.evaluate((text) => (globalThis as any).__dshweb.exec(text) as ExecResult, command),
-        dshLogs: () =>
-          page.evaluate(() => {
-            const entries = (globalThis as any).__dshwebDshLogs as DshLogEntry[] | undefined;
-            return entries === undefined ? [] : [...entries];
-          }),
-        readFile: (path: string) =>
-          page.evaluate(async (target) => {
-            // `fs.read` 返回 { path, stat, offset, data }：内容是 `data`，不是整个结果。
-            const result = (await (globalThis as any).__dshwebControl("fs.read", {
-              path: target,
-            })) as { data: Uint8Array };
-            return new TextDecoder().decode(result.data);
-          }, path),
-        writeFile: (path: string, text: string) =>
-          page.evaluate(
-            async ({ target, body }) => {
-              await (globalThis as any).__dshwebControl("fs.write", {
-                path: target,
-                data: new TextEncoder().encode(body),
-              });
-            },
-            { target: path, body: text },
-          ),
-        listDir: async (path: string) => {
-          const listing = (await page.evaluate(
-            (target) => (globalThis as any).__dshwebControl("fs.list", { path: target }),
-            path,
-          )) as { entries: { name: string; kind: string }[] };
-          return listing.entries.map((entry) => ({ name: entry.name, kind: entry.kind }));
-        },
-        restart: async () => {
-          const navigated = waitForReload(page);
-          await page.evaluate(() => (globalThis as any).__dshwebControl("restart"));
-          await navigated;
-          await page.waitForLoadState("domcontentloaded", { timeout: 60_000 });
-        },
-        retryFromRescue: async () => {
-          const navigated = waitForReload(page);
-          await page.getByRole("button", { name: "重新启动" }).click();
-          await navigated;
-          await page.waitForLoadState("domcontentloaded", { timeout: 60_000 });
-        },
-        waitLive: (timeoutMs?: number) => waitLive(page, timeoutMs),
-        waitFailed: (timeoutMs?: number) => waitFailed(page, timeoutMs),
-        runRescueCommand: async (command: string) => {
-          const marker = `__rescue_${Math.random().toString(36).slice(2, 8)}__`;
-          // 终端在弹窗里：没开就先点"打开终端"（打开后才会有 xterm 与 PTY）。
-          if (!(await page.locator("#rescue .boot__rescue-modal").isVisible())) {
-            await page.getByRole("button", { name: "打开终端" }).click();
-          }
-          // xterm 的键盘输入走它自己的隐藏 textarea：先点一下拿到焦点，再按真实按键输入。
-          await page.locator("#rescue .xterm").click();
-          // 等 shell 的提示符出现再打字：终端容器一挂上就能点，但 guest 里的 shell 还要
-          // 几十毫秒才起来，早打的字符会落在 pty 起来之前。
-          await page.waitForFunction(
-            () => {
-              const text =
-                (globalThis as { __dshwebRescueText?: () => string }).__dshwebRescueText?.() ?? "";
-              return text.trim() !== "";
-            },
-            undefined,
-            { timeout: 30_000 },
-          );
-          await page.keyboard.type(`${command}; echo ${marker}$?`, { delay: 15 });
-          await page.keyboard.press("Enter");
-          // 输入回显里是字面量 `$?`，只有真的执行完才会出现 `标记+数字`。
-          await page.waitForFunction(
-            (name) => {
-              const text =
-                (globalThis as { __dshwebRescueText?: () => string }).__dshwebRescueText?.() ?? "";
-              return new RegExp(`${name}\\d`).test(text);
-            },
-            marker,
-            { timeout: 60_000 },
-          );
-          const screen = (await page.evaluate(
-            () =>
-              (globalThis as { __dshwebRescueText?: () => string }).__dshwebRescueText?.() ?? "",
-          )) as string;
-          const match = new RegExp(`${marker}(\\d+)`).exec(screen);
-          return { screen, code: match === null ? Number.NaN : Number(match[1]) };
-        },
-        dshRequest: async (path: string, init) => {
-          const frame = page.frames().find((candidate) => /\/proxy\/\d+\//u.test(candidate.url()));
-          if (frame === undefined) throw new Error("the DSH iframe is not mounted yet");
-          return frame.evaluate(
-            async ({ target, options }) => {
-              const headers: Record<string, string> = { accept: "application/json" };
-              if (options.body !== undefined) headers["content-type"] = "application/json";
-              const response = await fetch(target, {
-                method: options.method ?? "GET",
-                headers,
-                ...(options.body === undefined ? {} : { body: options.body }),
-              });
-              return {
-                status: response.status,
-                contentType: response.headers.get("content-type") ?? "",
-                body: await response.text(),
-              };
-            },
-            {
-              target: path,
-              options: {
-                method: init?.method ?? "GET",
-                ...(init?.body === undefined ? {} : { body: init.body }),
-              },
-            },
-          );
-        },
-        dshFrame: async (timeoutMs = BOOT_TIMEOUT_MS) => {
-          const deadline = Date.now() + timeoutMs;
-          for (;;) {
-            const frame = page
-              .frames()
-              .find((candidate) => /\/proxy\/\d+\//u.test(candidate.url()));
-            if (frame !== undefined) return frame;
-            if (Date.now() > deadline) {
-              throw new Error(
-                `no DSH iframe; frames: ${page
-                  .frames()
-                  .map((f) => f.url())
-                  .join(", ")}`,
-              );
-            }
-            await page.waitForTimeout(500);
-          }
-        },
-      };
-
-      await boot(page, logs);
+      const launched = await launchSession(playwright, "live");
       try {
-        await use(session);
+        await use(launched.session);
       } finally {
-        await browser.close();
+        await launched.browser.close();
       }
     },
     { scope: "worker" },
+  ],
+  /** 只等 VM：不依赖 DSH 的平台面用例用它（快、不受 DSH 冷启动影响）。 */
+  vmSession: [
+    async ({ playwright }, use) => {
+      const launched = await launchSession(playwright, "vm");
+      try {
+        await use(launched.session);
+      } finally {
+        await launched.browser.close();
+      }
+    },
+    // 按用例起停：平台面用例很少，不该让第二个 VM 在整个 worker 期间和主会话抢 CPU。
+    { scope: "test" },
   ],
 });
 
