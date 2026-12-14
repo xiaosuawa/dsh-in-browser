@@ -222,7 +222,8 @@ export async function waitVm(page: Page, timeoutMs = 120_000): Promise<void> {
 /** 打开页面并等到 VM 就绪（不启动/等待 DSH），返回用掉的时间。 */
 async function bootVm(page: Page, logs: ConsoleLine[]): Promise<void> {
   const startedAt = Date.now();
-  await page.goto(`${BASE_URL}/`, { waitUntil: "domcontentloaded", timeout: 120_000 });
+  // `app=none` = 平台模式：页面只启动机器，DSH 根本不会被拉起。
+  await page.goto(`${BASE_URL}/?app=none`, { waitUntil: "domcontentloaded", timeout: 120_000 });
   try {
     await waitVm(page);
   } catch (error) {

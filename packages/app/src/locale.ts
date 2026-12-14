@@ -61,6 +61,7 @@ export const SHELL_ZH: Dictionary = {
   "notice.otherTabHoldsDataDisk": "另一个标签页持有持久数据盘。",
   "notice.opfsUnavailable": "OPFS 不可用。",
   "notice.uncleanShutdown": "上次页面未正常关闭；已从持久数据盘启动，会话和配置应仍在。",
+  "notice.platformMode": "平台模式：机器已就绪，本次启动不运行 DSH（app=none）。",
 
   // 页面配置校验的诊断（`control("config.get"/"config.set")` 的 warnings，设置页逐条原样展示）。
   // 键名、收到的值、上限这些必须原样出现在句子里 —— 用户要按它去改配置。
@@ -177,6 +178,7 @@ export const SHELL_EN: Dictionary = {
   "notice.opfsUnavailable": "OPFS is unavailable.",
   "notice.uncleanShutdown":
     "The previous page did not shut down cleanly; started from the persistent data disk, so sessions and configuration should still be there.",
+  "notice.platformMode": "Platform mode: the machine is ready and DSH is not running (app=none).",
 
   // Page-configuration diagnostics (the settings page shows these `warnings` verbatim).
   // Keys, received values and limits stay verbatim: the user fixes the configuration by them.

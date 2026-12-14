@@ -885,7 +885,8 @@ interface MachineStatus {
     storagePersisted: boolean | null;
   };
   dsh: {
-    state: "pending" | "ready" | "failed";
+    /** `disabled`：平台模式，DSH 从未启动（不是失败）。 */
+    state: "pending" | "ready" | "failed" | "disabled";
     workerReady: boolean;
     /** DSH Worker 就绪的时间戳。 */
     readyAt: number | null;
@@ -986,7 +987,8 @@ interface BootState {
   dshReadyAt: number | null;
   dshReadyMs: number | null;
   dshBootMs: number | null;
-  dshState: "pending" | "ready" | "failed";
+  /** `disabled`：平台模式（`?app=none`）下页面根本不启动 DSH。 */
+  dshState: "pending" | "ready" | "failed" | "disabled";
   dshFailure: string | null;
   storagePersisted: boolean | null;
   liveMs: number | null;
@@ -1691,6 +1693,12 @@ function setPreviewTabId(frame: HTMLIFrameElement, tabId: string): void {
 async function main(): Promise<void> {
   // 先把静态页的英文文案换成当前语言：任何一步失败之前，用户看到的就是该语言的加载页。
   localizeShellChrome();
+  /**
+   * 启动模式：`dsh`（默认：机器 + DSH）或 `none`（平台模式：只启动机器）。
+   *
+   * 用 URL 参数而不是持久化配置：只对这一次启动有效，测试和排障不用改用户保存的设置。
+   */
+  const appMode = new URLSearchParams(location.search).get("app") === "none" ? "none" : "dsh";
   const state: BootState = {
     phase: "boot",
     startedAt: Date.now(),
@@ -3120,6 +3128,26 @@ async function main(): Promise<void> {
     throw new Error("machine is not created yet: cannot install guest fetch");
   // 页面 fetch 的 /plugins/** 代取路径也走 guest 真 listener（见 createGuestFetch）。
   const pageFetch = createGuestFetch(guestFetchMachine, defaultHeaders, () => dshPort);
+
+  // 平台模式（`?app=none`）：只启动机器，不启动任何应用。
+  //
+  // 这条路径的存在不是为了测试方便：node runtime 是通用的，DSH 只是跑在它上面的第一个
+  // 应用。平台模式下 VM、命令通道（`machine.exec`）、能力面 fs 和预览 relay 全都可用，
+  // 缺的只有 DSH 本身 —— 于是"平台不依赖 DSH"这件事可以被真正跑出来，而不是只靠推论。
+  if (appMode === "none") {
+    state.dshState = "disabled";
+    ownerPreviewRelay = installPreviewRelay({
+      machine: guestFetchMachine,
+      defaultHeaders,
+      tabId: crypto.randomUUID(),
+      // 没有 DSH 前端，也就没有需要恢复的 iframe。
+      onForcedDshReconnect: () => {},
+    });
+    console.log("[dshweb] platform mode: the VM is up and DSH is not started (app=none)");
+    showNotice(t("notice.platformMode"), "info");
+    ui.ready();
+    return;
+  }
 
   let settled = false;
   /** 探测 iframe 里官方 boot page 的定时器；`load`/失败/超时都会把它收掉。 */

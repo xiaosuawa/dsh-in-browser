@@ -1,16 +1,38 @@
 /**
- * 平台面：**不依赖 DSH** 就能跑起来的那一层。
+ * 平台面：**DSH 根本不启动**也能跑起来的那一层。
  *
- * 验证的是"DSH 只是跑在平台上的第一个应用"：VM 一就绪（`status.vm.ready`），命令通道、
- * capd 能力面 fs 就已经可用，此时 DSH 还没起来。用例因此也快得多（VM 就绪 ~6.5 s，而不是
- * 等 DSH 冷启动的 ~13 s），并且不会因为 DSH 失败而连坐。
+ * 页面用 `?app=none` 启动（平台模式）：只启动机器，不拉起 DSH。VM、命令通道、能力面 fs、
+ * 预览 relay 都在 —— 这正是"node runtime 通用化"要保证的东西：DSH 只是跑在上面的第一个
+ * 应用。用例因此也快得多（VM 就绪 ~7 s，而不是等 DSH 冷启动的 ~13-30 s）。
  *
- * 复用链路的用例（`/proxy/<port>` 预览、DSH 前端）仍然要用 `session`：预览 relay 是在 DSH
- * 报 ready 之后才装上的（它要拿 DSH 的真实 authority 去拼 cookie）。
+ * 覆盖的链路和 DSH 在时完全一样：`/proxy/<port>` → SW → 页面 relay → VM worker → vsock →
+ * capd → 运行时自己的 `http.Server`。
  */
 import { expect, test } from "../fixtures.ts";
 
-test.describe.configure({ mode: "serial" });
+/** 测试专用的 guest 服务端端口（避开 DSH 与能力面用过的端口）。 */
+const PORT = 18371;
+
+/**
+ * 服务端：`/slow` 用 `setTimeout` 延迟 2.5 s（事件循环空闲），`/fast` 立即回。
+ *
+ * 写在文件里再启动，避免 `-e` 的引号穿过 PowerShell → sh → node 三层。
+ */
+const SERVER = `const http = require("http");
+const body = (res, text) => {
+  res.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" });
+  res.end(text);
+};
+http
+  .createServer((req, res) => {
+    if (req.url.startsWith("/slow")) {
+      setTimeout(() => body(res, "slow"), 2500);
+      return;
+    }
+    body(res, "fast");
+  })
+  .listen(${String(PORT)}, "127.0.0.1", () => console.log("test server ready"));
+`;
 
 /** 同步 lane 的单次往返耗时（诊断脚本，跑在被测运行时自己的事件循环里）。 */
 const LATENCY = `const fs = require("fs");
@@ -25,13 +47,14 @@ const at = (q) => values[Math.min(values.length - 1, Math.floor(values.length * 
 console.log("p50=" + at(0.5).toFixed(2) + " p95=" + at(0.95).toFixed(2));
 `;
 
-test("the platform works without DSH: VM, command channel and capability fs", async ({
-  vmSession,
-}) => {
+test.describe.configure({ mode: "serial" });
+
+test("the platform boots without DSH", async ({ vmSession }) => {
   const status = await vmSession.status();
   expect(status.vm.ready).toBe(true);
-  // 这就是结论：用例跑到这里时 DSH 还没就绪，平台面照样能用。
-  expect(status.dsh.state).not.toBe("ready");
+  // 平台模式：DSH 从未启动，而不是"启动失败"。
+  expect(status.dsh.state).toBe("disabled");
+  expect(status.phase).toBe("live");
 
   const result = await vmSession.exec("echo platform-ok; id -u");
   expect(result.error).toBeUndefined();
@@ -43,6 +66,64 @@ test("the platform works without DSH: VM, command channel and capability fs", as
   expect(await vmSession.readFile("/tmp/dshweb-platform.txt")).toBe("hello platform");
   const listing = await vmSession.listDir("/tmp");
   expect(listing.some((entry) => entry.name === "dshweb-platform.txt")).toBe(true);
+});
+
+test("preview requests are concurrent: a slow response does not block a fast one", async ({
+  vmSession,
+}) => {
+  await vmSession.writeFile("/tmp/dshweb-concurrency-server.cjs", SERVER);
+  const started = await vmSession.exec(
+    `setsid /run/kw/bin/node /tmp/dshweb-concurrency-server.cjs >/tmp/dshweb-concurrency-server.log 2>&1 </dev/null &`,
+  );
+  expect(started.error).toBeUndefined();
+
+  // 页面主框架发的请求：同源 `/proxy/<port>/`，和真实预览走完全相同的链路。
+  const probe = async (path: string): Promise<number> => {
+    try {
+      return await vmSession.page.evaluate(
+        async (target) => {
+          const response = await fetch(target, { cache: "no-store" });
+          await response.text();
+          return response.status;
+        },
+        `/proxy/${String(PORT)}${path}`,
+      );
+    } catch {
+      return 0;
+    }
+  };
+
+  const deadline = Date.now() + 30_000;
+  let ready = false;
+  while (!ready && Date.now() < deadline) {
+    ready = (await probe("/fast")) === 200;
+    if (!ready) await new Promise((done) => setTimeout(done, 250));
+  }
+  if (!ready) {
+    const log = await vmSession.readFile("/tmp/dshweb-concurrency-server.log").catch(() => "");
+    expect(ready, `the guest test server never answered:\n${log}`).toBe(true);
+  }
+
+  const result = await vmSession.page.evaluate(async (port) => {
+    // 慢请求先发出去，确保它已经占住一条连接（服务端只是在 setTimeout，事件循环是空的）。
+    const slow = fetch(`/proxy/${port}/slow`, { cache: "no-store" }).then((r) => r.text());
+    await new Promise((done) => setTimeout(done, 200));
+    const fastStartedAt = performance.now();
+    const fast = await fetch(`/proxy/${port}/fast`, { cache: "no-store" }).then((r) => r.text());
+    const fastMs = performance.now() - fastStartedAt;
+    const slowBody = await slow;
+    return { fastMs, fast, slowBody };
+  }, PORT);
+
+  expect(result.slowBody).toBe("slow");
+  expect(result.fast).toBe("fast");
+  // 并发正确时快请求是几十毫秒；链路串行时它会等满 2.5 s。
+  expect(
+    result.fastMs,
+    `a fast preview request waited ${String(Math.round(result.fastMs))} ms while a slow one was in flight`,
+  ).toBeLessThan(1200);
+
+  await vmSession.exec("pkill -f dshweb-concurrency-server.cjs || true");
 });
 
 test("the sync capability round trip stays within its budget", async ({ vmSession }) => {
