@@ -150,7 +150,7 @@ function guestUnavailable(
     "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
     `net.${syscall}: ${host}${port === undefined ? "" : `:${String(port)}`} is guest loopback, but the host` +
       " injected no guest TCP bridge (capd transport); the host must call" +
-      " installNetworkRouter(createNetworkRouter({ guest: createCapdTransport({ control, openMux, createDuplex }) }))",
+      " installNetworkRouter(createNetworkRouter({ guest: createCapdTransport({ control, openNet, createChannel, createDuplex }) }))",
     port === undefined ? { host, syscall } : { host, port, syscall },
   );
 }
@@ -215,7 +215,7 @@ export function createNetworkRouter(options: NetworkRouterOptions): NetworkRoute
    * guest 名字解析的短缓存/单飞。
    *
    * 放在路由层而不是传输层：`dns.lookup` 的唯一入口就是 `resolve()`，而传输实现
-   * （capd / mux）正在改动，缓存策略与它无关。external 走 wisp 的假 IP 解析（确定性，
+   * （capd）正在改动，缓存策略与它无关。external 走 wisp 的假 IP 解析（确定性，
    * 不需要缓存），所以只缓存 guest 这一条。
    */
   const guestDns =
@@ -361,8 +361,8 @@ let activeRouter: NetworkRouter | null = null;
 let revision = 0;
 
 /**
- * 安装活动路由（宿主在拿到 capd 的 mux 数据面 / 配置好 wisp 之后调用）。
- * 运行时在页面启动早期就建好，而 mux 与 wisp 地址晚到，所以绑定层每次建句柄时惰性取
+ * 安装活动路由（宿主在拿到 capd 的数据面 / 配置好 wisp 之后调用）。
+ * 运行时在页面启动早期就建好，而数据面与 wisp 地址晚到，所以绑定层每次建句柄时惰性取
  * 活动路由，不重建运行时。
  */
 export function installNetworkRouter(router: NetworkRouter): () => void {

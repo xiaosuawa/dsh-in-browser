@@ -1,7 +1,7 @@
 /**
- * 单测用的 capd 内存替身：控制面（HTTP/JSON）+ **mux 数据面**（一条 MessagePort 承载全部 TCP 流）。
+ * 单测用的 capd 内存替身：控制面（HTTP/JSON）+ **数据面**（一个 socket 一条 MessagePort）。
  *
- * 数据面的帧与 `src/net/mux.ts` 一一对应（`KWM1` 魔数 + 12 B 头）；这里实现 capd 的服务端
+ * 数据面的消息与 `src/net/guest-wire.ts` 一一对应；这里实现 capd 的服务端
  * 半边：
  *   - `OPEN`：在 guest 里 connect 到 127.0.0.1:<port>（只认控制面 `/tcp-listen` 建过的
  *     listener），回 `OPEN_OK`/`OPEN_ERR`；
@@ -16,33 +16,8 @@ import { EventEmitter } from "node:events";
 import { Duplex } from "node:stream";
 import { MessageChannel } from "node:worker_threads";
 
-import {
-  MUX_ACCEPT,
-  MUX_ACCEPT_OK,
-  MUX_CLOSE,
-  MUX_CREDIT,
-  MUX_DATA,
-  MUX_ERROR,
-  MUX_FIN,
-  MUX_LISTEN,
-  MUX_LISTEN_CLOSE,
-  MUX_LISTEN_ERR,
-  MUX_LISTEN_OK,
-  MUX_MAGIC,
-  MUX_OPEN,
-  MUX_OPEN_ERR,
-  MUX_OPEN_OK,
-  MuxDecoder,
-  encodeMuxFrame,
-} from "../src/net/mux.ts";
-
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
-/** capd 服务端分配的 streamId 必须带最高位（客户端 id 不带，见 `capd/src/mux.rs`）。 */
-const SERVER_ID_BIT = 0x8000_0000;
-/** mux 的初始 credit 窗口（与 `MUX_DEFAULT_WINDOW` 一致）。 */
-const MUX_WINDOW = 256 * 1024;
-const EMPTY = new Uint8Array(0);
 
 function okResponse(body) {
   return { status: 200, headers: { "content-type": "application/json" }, body };
@@ -72,42 +47,84 @@ function parseJsonPayload(payload) {
   }
 }
 
-/** mux 的写端适配：MockRemote 把 guest 侧的字节/EOF/RST 通过 `push`/`destroy` 交进来。 */
-function createMuxChannel(server, streamId) {
-  return {
-    handshaked: true,
+/** 连接的写端适配：MockRemote 把 guest 侧的字节/EOF/RST 通过 `push`/`destroy` 交进来。 */
+/**
+ * 把一条连接的 MessagePort 接到 mock 的 guest 端点：`pull` 才发一块，`write` 回 `written`。
+ *
+ * 与生产侧（`packages/runtime/src/guest-net.ts` 的 `bridgeConnection` + capd 的 `splice`）
+ * 同一套语义；MockRemote 自己不看信用窗口，所以这里只做"按拉取发送"。
+ */
+function bindPort(remote, port) {
+  const queue = [];
+  let waiting = false;
+  let finished = false;
+  const channel = {
     destroyed: false,
-    push(chunk) {
-      if (this.destroyed) return;
-      if (chunk === null) {
-        server.sendFrame(streamId, MUX_FIN, 1, EMPTY);
-        return;
-      }
-      server.sendFrame(
-        streamId,
-        MUX_DATA,
-        0,
-        chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk),
-      );
+    push(bytes) {
+      if (finished) return;
+      queue.push(bytes === null ? null : Buffer.from(bytes));
+      flush();
     },
     destroy(error) {
-      if (this.destroyed) return;
-      this.destroyed = true;
-      if (error !== undefined && error !== null) {
-        // RST：必须走 MUX_ERROR，客户端才会在流上看到 ECONNRESET（MUX_CLOSE 是"正常结束"，
-        // tcp_wrap 只从 data/end/error 事件推进，静默关闭会让 socket 永远挂着）。
-        server.sendJson(streamId, MUX_ERROR, 0, {
-          code: typeof error.code === "string" ? error.code : "ECONNRESET",
-          message: error.message ?? String(error),
-        });
-        return;
+      if (finished) return;
+      finished = true;
+      channel.destroyed = true;
+      try {
+        port.postMessage({ k: "error", message: error?.message ?? "connection reset" });
+      } catch {
+        /* 已经关了 */
       }
-      server.sendFrame(streamId, MUX_CLOSE, 0, EMPTY);
     },
   };
+  const flush = () => {
+    if (!waiting || finished) return;
+    const next = queue.shift();
+    if (next === undefined) return;
+    waiting = false;
+    if (next === null) {
+      try {
+        port.postMessage({ k: "done" });
+      } catch {
+        /* 已经关了 */
+      }
+      return;
+    }
+    const copy = next.buffer.slice(next.byteOffset, next.byteOffset + next.byteLength);
+    try {
+      port.postMessage({ k: "data", bytes: copy }, [copy]);
+    } catch {
+      /* 已经关了 */
+    }
+  };
+  port.onmessage = (event) => {
+    const message = event.data;
+    if (message === null || typeof message !== "object") return;
+    switch (message.k) {
+      case "pull":
+        waiting = true;
+        flush();
+        return;
+      case "write":
+        if (finished) return;
+        remote.receive(new Uint8Array(message.bytes));
+        port.postMessage({ k: "written" });
+        return;
+      case "end":
+        if (finished) return;
+        remote.receiveEnd();
+        port.postMessage({ k: "written" });
+        return;
+      case "close":
+        finished = true;
+        remote.receiveClose(true);
+        return;
+      default:
+        return;
+    }
+  };
+  remote.bindChannel(channel);
+  return channel;
 }
-
-/** 对端（guest socket）被复位时给宿主的错误。 */
 function resetError() {
   return Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
 }
@@ -154,7 +171,7 @@ class MockRemote extends EventEmitter {
     return this.#closed;
   }
 
-  /** guest 进程写 → Node 侧读到（走 mux 的 DATA 帧）。 */
+  /** guest 进程写 → Node 侧读到。 */
   write(data) {
     const bytes = typeof data === "string" ? textEncoder.encode(data) : new Uint8Array(data);
     if (this.#closed) return;
@@ -302,259 +319,172 @@ class MockRemote extends EventEmitter {
 }
 
 /**
- * mux 服务端（capd 侧替身）：一条假端口上收发 `src/net/mux.ts` 定义的帧。
+ * 数据面服务端（capd 侧替身）：控制端口上处理 `connect`/`listen`/`unlisten`。
  *
- * 只在单测里用；真实 capd 的实现在 `packages/capd/src/mux.rs`。
+ * 只在单测里用；真实实现在 `packages/capd/src/netproxy.rs`。
  */
-class MockMuxServer {
+class MockNetServer {
   #bridge;
-  #port = null;
-  #decoder = new MuxDecoder();
-  #handshaked = false;
+  #control = null;
   #closed = false;
-  /** 本连接上的 streamId → guest 侧端点（OPEN 的出站 socket / ACCEPT 的入站 socket）。 */
-  #streams = new Map();
-  /** 本连接收养的 capd listener id → 状态。 */
-  #listeners = new Map();
-  #nextStreamId = SERVER_ID_BIT + 1;
+  /** 运行时登记过的 guest 端口（等价 capd 侧 `—net-port` 上的 route）。 */
+  #listening = new Set();
+  /** 端口还没登记就先到的连接（注册晚于连接的情况）。 */
+  #pending = new Map();
 
   constructor(bridge) {
     this.#bridge = bridge;
   }
 
-  attach(port) {
-    this.#port = port;
-    port.onmessage = (event) => this.#onMessage(event.data);
-    port.start?.();
+  /** 运行时的控制端口（`CapdTransportOptions.openNet`）。 */
+  open() {
+    const channel = new MessageChannel();
+    // 端口默认 ref，会让 `node --test` 的子进程跑完不退出（测试里没有 event loop 需求）。
+    channel.port1.unref?.();
+    channel.port2.unref?.();
+    channel.port1.onmessage = (event) => this.#onControl(event.data);
+    channel.port1.start?.();
+    this.#control = channel.port1;
+    return channel.port2;
+  }
+
+  /** 每条连接一对端口（`CapdTransportOptions.createChannel`）。 */
+  createChannel() {
+    const channel = new MessageChannel();
+    channel.port1.unref?.();
+    channel.port2.unref?.();
+    return { port: channel.port1, other: channel.port2 };
+  }
+
+  get openStreams() {
+    return this.#bridge.connections.filter((connection) => !connection.closed).length;
   }
 
   close() {
     this.#closed = true;
-    const port = this.#port;
-    this.#port = null;
-    if (port !== null) {
-      port.onmessage = null;
+    const control = this.#control;
+    this.#control = null;
+    if (control !== null) {
+      control.onmessage = null;
       try {
-        port.close();
+        control.close();
       } catch {
         /* 已经关了 */
       }
     }
-    this.#streams.clear();
-    this.#listeners.clear();
+    this.#listening.clear();
+    this.#pending.clear();
   }
 
-  get openStreams() {
-    return this.#streams.size;
-  }
-
-  /** 模拟 capd 主动断开：给客户端发一条带内通知（与 VM Worker 的 `mux-error` 同形）。 */
-  notify(message) {
-    const port = this.#port;
-    if (port === null) return;
+  send(message, transfer) {
+    const control = this.#control;
+    if (control === null || this.#closed) return;
     try {
-      port.postMessage(message);
-    } catch {
-      /* 已经关了 */
+      control.postMessage(message, transfer ?? []);
+    } catch (error) {
+      // 端口里带 MessagePort 时必须显式 transfer；吞掉会让测试挂成"消息永不出现"。
+      console.error("[mock] send failed:", error?.message ?? error);
     }
   }
 
-  sendFrame(stream, kind, flags, payload) {
-    const port = this.#port;
-    if (port === null || this.#closed) return;
-    const frame = encodeMuxFrame(stream, kind, flags, payload ?? EMPTY);
-    try {
-      port.postMessage(frame, [frame.buffer]);
-    } catch {
-      /* 客户端已经关了端口 */
-    }
-  }
-
-  sendJson(stream, kind, flags, value) {
-    this.sendFrame(stream, kind, flags, jsonPayload(value));
-  }
-
-  #onMessage(data) {
-    if (this.#closed) return;
-    if (data instanceof Uint8Array || data instanceof ArrayBuffer) {
-      let bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-      if (bytes.byteLength === 0) return;
-      if (!this.#handshaked) {
-        // 客户端必须先发 `KWM1`；不对就直接断（与 capd 一致）。
-        if (MUX_MAGIC.some((byte, index) => bytes[index] !== byte)) {
-          this.close();
-          return;
-        }
-        this.#handshaked = true;
-        bytes = bytes.subarray(MUX_MAGIC.length);
-        if (bytes.byteLength === 0) return;
-      }
-      this.#decoder.push(bytes);
-      for (;;) {
-        const frame = this.#decoder.next();
-        if (frame === null) return;
-        this.#dispatch(frame);
-      }
-    }
-  }
-
-  #dispatch(frame) {
-    switch (frame.kind) {
-      case MUX_OPEN:
-        this.#onOpen(frame);
+  #onControl(message) {
+    if (this.#closed || message === null || typeof message !== "object") return;
+    switch (message.type) {
+      case "connect":
+        this.#connect(message);
         return;
-      case MUX_LISTEN:
-        this.#onListen(frame);
+      case "listen":
+        this.#listen(message.port);
         return;
-      case MUX_LISTEN_CLOSE:
-        this.#onListenClose(frame);
-        return;
-      case MUX_DATA:
-        this.#onData(frame);
-        return;
-      case MUX_FIN:
-        this.#onFin(frame);
-        return;
-      case MUX_CLOSE:
-        this.#onStreamEnd(frame, false);
-        return;
-      case MUX_ERROR:
-        this.#onStreamEnd(frame, true);
-        return;
-      case MUX_ACCEPT_OK:
-        // 宿主声明的接收窗口：mock 不背压，记下即可。
-        this.#bridge.acceptOks += 1;
-        return;
-      case MUX_CREDIT:
-        // 宿主归还的信用：mock 只按需发 DATA，不攒数据。
+      case "unlisten":
+        this.#listening.delete(message.port);
+        this.#bridge.unlistens.push({ port: message.port });
         return;
       default:
         return;
     }
   }
 
-  #onOpen(frame) {
-    const info = parseJsonPayload(frame.payload);
-    const port = Number(info.port);
-    const host = typeof info.host === "string" ? info.host : "127.0.0.1";
-    const injected = this.#bridge.connectError;
-    if (injected !== null) {
+  #connect(message) {
+    const failure = this.#bridge.connectError;
+    if (failure !== null) {
       this.#bridge.connectError = null;
-      this.sendJson(frame.stream, MUX_OPEN_ERR, 0, {
-        code: injected.code,
-        message: injected.message ?? "connect failed",
+      this.send({
+        type: "connect-error",
+        id: message.id,
+        code: failure.code,
+        message: failure.message ?? "connect failed",
       });
       return;
     }
-    const listener = this.#bridge.listenerByPort(port);
-    if (listener === undefined) {
-      this.sendJson(frame.stream, MUX_OPEN_ERR, 0, {
+    // guest 内核里的回环：连到本机 listener 时两个 socket 直连（capd 在 guest 里 splice）；
+    // 环回地址上没人监听就是真的 ECONNREFUSED（和 guest 内核一致）。
+    const listener = this.#bridge.listenerByPort(message.port);
+    const loopback = message.host === "localhost" || message.host.startsWith("127.");
+    if (listener === undefined && loopback) {
+      this.send({
+        type: "connect-error",
+        id: message.id,
         code: "ECONNREFUSED",
-        message: `Connection refused 127.0.0.1:${port}`,
+        message: `connect ECONNREFUSED ${message.host}:${String(message.port)}`,
       });
       return;
     }
-    const connection = this.#bridge.createConnection(listener);
-    this.#bridge.opens.push({ stream: frame.stream, host, port, connection });
-    const remote = connection.guestServer;
-    this.#streams.set(frame.stream, { remote, listener: null });
-    this.sendJson(frame.stream, MUX_OPEN_OK, 0, {
-      peer: `127.0.0.1:${port}`,
-      local: `127.0.0.1:${connection.localPort}`,
-    });
-    // 先回 OPEN_OK 再绑定：绑定会立刻把 guest 之前写出的字节发成 DATA 帧，客户端在收到
-    // OPEN_OK 之前没有 Duplex，会把它们丢掉。
-    remote.bindChannel(createMuxChannel(this, frame.stream));
+    const connection =
+      listener === undefined
+        ? this.#bridge.createOutbound(message.host, message.port)
+        : this.#bridge.createConnection(listener, { remotePort: message.port });
+    this.send({ type: "connected", id: message.id });
+    // 回环时连出的一侧是 guestClient（guestServer 已经交给监听方）。
+    bindPort(
+      listener === undefined ? connection.guestServer : connection.guestClient,
+      message.channel,
+    );
   }
 
-  #onListen(frame) {
-    const info = parseJsonPayload(frame.payload);
-    const id = Number(info.adopt);
-    const listener = this.#bridge.listeners.get(id);
-    if (listener === undefined || listener.closed) {
-      this.sendJson(frame.stream, MUX_LISTEN_ERR, 0, {
-        code: "ENOENT",
-        message: `listener ${String(id)} not found`,
-      });
-      return;
-    }
-    const state = { id, port: listener.port, closed: false };
-    this.#listeners.set(id, state);
-    this.#bridge.muxListens.push({ id, port: listener.port });
-    this.sendJson(frame.stream, MUX_LISTEN_OK, 0, { listener: id, port: listener.port });
-    // 收养之前已经连上来的连接：现在补发 ACCEPT（与 capd 的 accept 队列一致）。
-    for (const connection of listener.pending.splice(0)) this.#deliver(state, connection);
+  #listen(port) {
+    this.#listening.add(port);
+    this.#bridge.listens.push({ port });
+    const pending = this.#pending.get(port);
+    if (pending === undefined) return;
+    this.#pending.delete(port);
+    for (const connection of pending) this.#deliver(connection);
   }
 
-  #onListenClose(frame) {
-    const info = parseJsonPayload(frame.payload);
-    const id = Number(info.listener ?? frame.stream);
-    const state = this.#listeners.get(id);
-    if (state !== undefined) {
-      state.closed = true;
-      this.#listeners.delete(id);
-    }
-    this.#bridge.muxListensClosed.push(id);
-    const listener = this.#bridge.listeners.get(id);
-    if (listener !== undefined) listener.pending.length = 0;
-  }
-
-  /** guest 侧连到一个被收养的 listener：把连接作为一条新流交给宿主。 */
-  #deliver(state, connection) {
-    const stream = this.#nextStreamId;
-    // 服务端 id 从 `0x8000_0001` 递增（最高位标识"服务端分配"），永远不与客户端 id 撞车。
-    this.#nextStreamId += 1;
-    this.#streams.set(stream, { remote: connection.guestClient, listener: state.id });
-    this.#bridge.accepts.push({ stream, listener: state.id, connection });
-    this.sendJson(stream, MUX_ACCEPT, 0, {
-      listener: state.id,
-      peer: `127.0.0.1:${connection.remotePort}`,
-      local: `127.0.0.1:${state.port}`,
-      window: MUX_WINDOW,
-    });
-    // 先发 ACCEPT 再绑定（绑定会把 guest 已经写出的字节立刻发出来；客户端在收到 ACCEPT
-    // 之前没有这条流，DATA 会被丢掉）。
-    connection.guestClient.bindChannel(createMuxChannel(this, stream));
-  }
-
-  /** 控制面把一条新连接交给某个 listener 时由 bridge 调用。 */
+  /** guest 侧有人连到 listener：按推送交给运行时（等价 capd 的 netproxy::forward）。 */
   deliver(connection) {
-    const listener = connection.listener;
-    if (listener === undefined || listener === null) return;
-    const state = listener.id === null ? undefined : this.#listeners.get(listener.id);
-    if (state === undefined || state.closed) {
-      listener.pending.push(connection);
+    const port = connection.listener?.port;
+    if (port === undefined) return;
+    if (!this.#listening.has(port)) {
+      const pending = this.#pending.get(port) ?? [];
+      pending.push(connection);
+      this.#pending.set(port, pending);
       return;
     }
-    this.#deliver(state, connection);
+    this.#deliver(connection);
   }
 
-  #onData(frame) {
-    const stream = this.#streams.get(frame.stream);
-    if (stream === undefined || frame.payload.byteLength === 0) return;
-    stream.remote.receive(new Uint8Array(frame.payload));
-    // 写入 guest socket 之后回信用（客户端据此放行写回调）。
-    const credit = new Uint8Array(4);
-    new DataView(credit.buffer).setUint32(0, frame.payload.byteLength, true);
-    this.sendFrame(frame.stream, MUX_CREDIT, 0, credit);
-  }
-
-  #onFin(frame) {
-    const stream = this.#streams.get(frame.stream);
-    if (stream === undefined) return;
-    stream.remote.receiveEnd();
-  }
-
-  #onStreamEnd(frame, isError) {
-    const stream = this.#streams.get(frame.stream);
-    if (stream === undefined) return;
-    this.#streams.delete(frame.stream);
-    // 没走过 FIN 就关 = RST（与真 socket 的 destroy 语义一致）。
-    stream.remote.receiveClose(isError || stream.remote.ended !== true);
+  #deliver(connection) {
+    const channel = new MessageChannel();
+    channel.port1.unref?.();
+    channel.port2.unref?.();
+    this.#bridge.accepts.push({
+      localPort: connection.listener.port,
+      peerPort: connection.remotePort,
+    });
+    this.send(
+      {
+        type: "accept",
+        localPort: connection.listener.port,
+        peerPort: connection.remotePort,
+        peerAddress: connection.remoteAddress.split(".").map(Number),
+        port: channel.port2,
+      },
+      [channel.port2],
+    );
+    bindPort(connection.guestServer, channel.port1);
   }
 }
-
-/** 一个连接：guest 侧的两个端点（出站连接对 / 入站连接对）。 */
 export function createMockCapdBridge(_options = {}) {
   const bridge = {
     /** 测试可改：下一次 OPEN 直接返回这个错误（等价 guest connect 失败）。 */
@@ -568,14 +498,13 @@ export function createMockCapdBridge(_options = {}) {
     connections: [],
     /** 控制面收到过的请求（断言"没有走 /tcp-connect"之类）。 */
     requests: [],
-    /** mux 记账：OPEN 帧、被收养/关闭的 listener、ACCEPT 帧、ACCEPT_OK 计数。 */
-    opens: [],
+    /** 数据面记账：出站 connect、入站 accept、登记/注销的监听端口。 */
+    connects: [],
     accepts: [],
-    muxListens: [],
-    muxListensClosed: [],
-    muxServers: [],
-    muxChannels: [],
-    acceptOks: 0,
+    listens: [],
+    unlistens: [],
+    netServers: [],
+    netChannels: [],
     closed: false,
   };
   let nextListenerId = 1;
@@ -586,6 +515,25 @@ export function createMockCapdBridge(_options = {}) {
     listenerByPort(port) {
       const id = bridge.ports.get(port);
       return id === undefined ? undefined : bridge.listeners.get(id);
+    },
+    /** 出站 connect：测试扮演 guest 侧的服务端（`connection.guestServer`）。 */
+    createOutbound(host, port) {
+      connectionSerial += 1;
+      const id = connectionSerial;
+      const guestServer = new MockRemote();
+      const connection = {
+        id,
+        listener: null,
+        localPort: 40_000 + id,
+        remotePort: port,
+        remoteAddress: host,
+        guestServer,
+        guestClient: null,
+        closed: false,
+      };
+      bridge.connections.push(connection);
+      bridge.connects.push({ host, port });
+      return connection;
     },
     createConnection(listener, { remotePort, remoteAddress = "127.0.0.1" } = {}) {
       connectionSerial += 1;
@@ -607,7 +555,7 @@ export function createMockCapdBridge(_options = {}) {
         // 这条连接落在 capd 自己的 listener 上：guest 内核里两个 socket 直连（回环）。
         guestServer.setLoopbackPeer(guestClient);
         guestClient.setLoopbackPeer(guestServer);
-        const active = bridge.muxServers.at(-1);
+        const active = bridge.netServers.at(-1);
         if (active === undefined) {
           listener.pending.push(connection);
         } else {
@@ -618,8 +566,9 @@ export function createMockCapdBridge(_options = {}) {
     },
   };
 
-  // MuxServer 通过 bridge 读状态；把内部函数挂到 bridge 上供它调用。
+  // MockNetServer 通过 bridge 读状态；把内部函数挂到 bridge 上供它调用。
   bridge.listenerByPort = bridgeInternal.listenerByPort;
+  bridge.createOutbound = bridgeInternal.createOutbound;
   bridge.createConnection = bridgeInternal.createConnection;
 
   const handleSync = (request) => {
@@ -678,18 +627,18 @@ export function createMockCapdBridge(_options = {}) {
       return emptyResponse();
     }
     if (request.path === "/tcp-stats") {
-      const active = bridge.muxServers.at(-1);
+      const active = bridge.netServers.at(-1);
       return okResponse({
         listeners: bridge.listeners.size,
         liveConnections: active === undefined ? 0 : active.openStreams,
-        muxStreams: bridge.opens.length + bridge.accepts.length,
+        streams: bridge.connects.length + bridge.accepts.length,
       });
     }
     throw new Error(`mock capd: requestSync does not support ${request.path}`);
   };
 
   const handleAsync = (request) => {
-    // mux 平面下没有长轮询的 accept：所有端点都走同步实现（mock 里没有真实 IO）。
+    // 数据面下没有长轮询的 accept：所有端点都走同步实现（mock 里没有真实 IO）。
     return Promise.resolve(handleSync(request));
   };
 
@@ -702,18 +651,20 @@ export function createMockCapdBridge(_options = {}) {
     },
   };
 
-  /** 建一条 mux 数据面（VM Worker 的 `net-mux` 等价物）：返回客户端端口，服务端在另一端。 */
-  const openMux = async () => {
-    if (bridge.closed) throw new Error("mock capd: the mux data plane is closed");
+  /** 建一条数据面（VM Worker 的 `net-control` 等价物）：返回控制端口，服务端在另一端。 */
+  const openNet = () => {
+    if (bridge.closed) throw new Error("mock capd: the data plane is closed");
+    const server = new MockNetServer(bridge);
+    const port = server.open();
+    bridge.netServers.push(server);
+    return port;
+  };
+
+  /** 每条连接一对端口（`CapdTransportOptions.createChannel`）。 */
+  const createChannel = () => {
     const channel = new MessageChannel();
-    const server = new MockMuxServer(bridge);
-    server.attach(channel.port1);
-    bridge.muxServers.push(server);
-    // VM Worker 接上 vsock 后先回一条 mux-ready（见 `waitForMuxReady`）。服务端端口是
-    // port1，客户端拿 port2，所以这条消息必须从 port1 发。
-    channel.port1.postMessage({ type: "mux-ready" });
-    bridge.muxChannels.push(channel);
-    return channel.port2;
+    bridge.netChannels.push(channel);
+    return { port: channel.port1, other: channel.port2 };
   };
 
   /** 模拟 guest 进程 connect 到某个 listener（入站方向）。 */
@@ -736,13 +687,14 @@ export function createMockCapdBridge(_options = {}) {
   };
 
   bridge.control = control;
-  bridge.openMux = openMux;
+  bridge.openNet = openNet;
+  bridge.createChannel = createChannel;
   bridge.guestConnect = guestConnect;
   bridge.close = () => {
     bridge.closed = true;
-    for (const server of bridge.muxServers) server.close();
-    bridge.muxServers.length = 0;
-    for (const channel of bridge.muxChannels) {
+    for (const server of bridge.netServers) server.close();
+    bridge.netServers.length = 0;
+    for (const channel of bridge.netChannels) {
       try {
         channel.port1.close();
       } catch {
@@ -775,7 +727,7 @@ export function createMockCapdBridge(_options = {}) {
 }
 
 /**
- * 把 mux 的 `MessageDuplexHandlers` 接到真 `node:stream` 的 `Duplex`。
+ * 把 `GuestDuplexHandlers` 接到真 `node:stream` 的 `Duplex`。
  *
  * 与 `packages/app/src/runtime-extensions.ts` 里的 `createDuplex` 同形：测试里用它把
  * `CapdTransportOptions.createDuplex` 补上。
@@ -786,7 +738,7 @@ export function createNodeDuplex(handlers) {
     write: handlers.write,
     final: handlers.final,
     destroy: handlers.destroy,
-    // 与生产一致：Duplex 自身缓冲 64 KiB，信用窗口 256 KiB（见 mux.ts）。
+    // 与生产一致：Duplex 自身缓冲 64 KiB。
     readableHighWaterMark: 64 * 1024,
     writableHighWaterMark: 64 * 1024,
   });

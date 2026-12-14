@@ -106,13 +106,12 @@ export interface DshCapabilityClient {
   /** 同步 lane 单次能带的 body 上限（字节）：fs 宿主按它把大 write 分片。 */
   readonly syncBodyLimit: number;
   /**
-   * 打开一条**多路复用**数据面（capd `--mux-port`）：一个运行时一条，之后所有
-   * `net.connect`/`net.Server.listen` 都在它上面开流（帧由 node 运行时自己编解码）。
+   * 打开数据面的**控制端口**（一个运行时一条）：`connect` / `listen` / `unlisten` 都走它。
    *
-   * 不等待任何握手：VM Worker 把端口接到 capd 的 mux vsock 上；打不开时会在端口上回一帧
-   * `stream=0` 的 mux ERROR，客户端据此让整条链路失败。
+   * 每条 TCP 连接另有自己的 MessagePort（随 `connect` 消息 transfer），所以控制端口上
+   * 只有请求/应答和入站通知，没有字节流。
    */
-  openMux(): MessagePort;
+  openNet(): MessagePort;
   /** 是否已经拿到 Broker 端口（主客户端在页面投递之后才为 true）。 */
   readonly connected: boolean;
   /** 本客户端两条 lane 的只读诊断（p50/p95/p99、超时次数）。 */
@@ -334,10 +333,10 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
     }
   };
 
-  const openMux: DshCapabilityClient["openMux"] = () => {
+  const openNet: DshCapabilityClient["openNet"] = () => {
     const target = requirePort();
     const channel = new MessageChannel();
-    target.postMessage({ type: "net-mux", id: nextId++, port: channel.port2 }, [channel.port2]);
+    target.postMessage({ type: "net-control", id: nextId++, port: channel.port2 }, [channel.port2]);
     return channel.port1;
   };
 
@@ -348,7 +347,7 @@ function createCapabilityClient(options: DshCapabilityClientOptions = {}): Attac
     get syncBodyLimit(): number {
       return Math.max(0, dataBytes - SYNC_FRAME_RESERVE_BYTES);
     },
-    openMux,
+    openNet,
     get connected(): boolean {
       return port !== null;
     },

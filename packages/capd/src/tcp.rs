@@ -1,4 +1,4 @@
-//! guest TCP 桥的控制面与入站队列：guest 进程连上的是 capd 在 guest 里真实 bind 的端口。
+//! guest TCP 桥的控制面：guest 进程连上的是 capd 在 guest 里真实 bind 的端口。
 //!
 //! 必须在 capd：只有 guest 里的用户态进程有真内核 socket，与 guest 里的 curl / pnpm 同在
 //! 一个网络命名空间；`listen` 真 bind（port=0 返回内核分配的端口，冲突是真实 EADDRINUSE）。
@@ -6,34 +6,25 @@
 //!
 //! 控制面复用 vsock 控制端口（与文件能力同一套帧与错误形状），只剩三个 op：
 //! `/tcp-listen`、`/tcp-unlisten`、`/tcp-stats`（外加同属网络能力的 `/dns-resolve`）。
-//! 数据面**只有** `mux`（`--mux-port`）：宿主在 mux 连接上发 `LISTEN` 收养这里已经 bind 好的
-//! listener，capd 每 accept 到一条连接就发 `ACCEPT` 帧，宿主回 `ACCEPT_OK` 后才开始搬字节。
-//! 本模块只负责"accept 进队列"，不碰任何 vsock 字节流。
-//!
-//! accept 线程把连接直接放进该 listener 的队列（[`Accepted`]，上限 [`MAX_ACCEPT_QUEUE`]）：
-//! 队列满或 listener 已关就 `stats.dropped += 1` 并立刻关掉 socket —— guest 进程看到连接被
-//! 重置，而不是永远等一个没人接的 accept。队列里的连接超过 [`ACCEPT_TTL`] 没人取走同样丢弃。
-//!
-//! mux reactor 在自己的 `poll(2)` 里睡觉，accept 线程收进新连接后必须叫醒它：reactor 用
-//! [`TcpService::register_wake`] 登记自己的 self-pipe 写端，入队成功后往里写一个字节；reactor
-//! 在退出/析构时 [`TcpService::unregister_wake`]，否则注册表里会留一个没人读的 fd。
 
-// 非 linux 宿主（Windows 单测）只编译控制面骨架：mux 数据面整体是 linux-only，所以
-// 队列/唤醒这一组入口在宿主上没有调用者。linux（生产与 aarch64-musl）上仍然严格检查。
+// 非 linux 宿主（Windows 单测）只编译控制面骨架：数据面整体是 linux-only。
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::fs::{json_string, CapError, Reply};
 use crate::ops::Op;
 use crate::request::{Params, Request};
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
+// 只有非 linux（宿主单测）用"自己连一次"叫醒 accept 线程。
+#[cfg(not(target_os = "linux"))]
+use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 非 unix 宿主（Windows 单测）没有 fd 概念：唤醒登记本来就是空操作，这里只需要一个可以
 /// 比较/存储的整数，让 `TcpService` 的字段与方法在宿主上也能编译。
@@ -42,15 +33,6 @@ type RawFd = i32;
 
 /// 同时存在的 listener 上限。
 pub const MAX_LISTENERS: usize = 64;
-
-/// 单个 listener 的 accept 队列上限（mux 来不及取走时在这里排队）。
-pub const MAX_ACCEPT_QUEUE: usize = 128;
-
-/// 队列里一条连接的最长等待时间。
-///
-/// 正常情况下 mux 立刻取走，10 s 是异常兜底（页面卡顿 / mux 连接正在重连）：不能无限占着
-/// guest 进程已经等在那里的一条连接。
-pub const ACCEPT_TTL: Duration = Duration::from_secs(10);
 
 /// `std::io::Error` → Node 风格 errno 名。
 ///
@@ -111,7 +93,6 @@ fn cap_error(error: io::Error) -> CapError {
 pub struct TcpStats {
     pub listens: AtomicU64,
     pub accepted: AtomicU64,
-    pub dropped: AtomicU64,
 }
 
 impl TcpStats {
@@ -123,26 +104,17 @@ impl TcpStats {
     fn snapshot(&self) -> String {
         use Ordering::Relaxed;
         format!(
-            "{{\"connectRequests\":0,\"connectFailures\":0,\"listens\":{},\"accepted\":{},\"attached\":0,\"handshakeFailures\":0,\"dropped\":{},\"spliceEnds\":0,\"spliceErrors\":0,\"bytesToGuest\":0,\"bytesFromGuest\":0}}",
+            "{{\"connectRequests\":0,\"connectFailures\":0,\"listens\":{},\"accepted\":{},\"attached\":0,\"handshakeFailures\":0,\"dropped\":0,\"spliceEnds\":0,\"spliceErrors\":0,\"bytesToGuest\":0,\"bytesFromGuest\":0}}",
             self.listens.load(Relaxed),
             self.accepted.load(Relaxed),
-            self.dropped.load(Relaxed),
         )
     }
 }
 
-/// listener 上一条已 accept、等 mux 取走的连接。
-struct Accepted {
-    stream: TcpStream,
-    peer: SocketAddr,
-    created: Instant,
-}
-
 /// listener 上 accept 线程与关闭逻辑共享的状态。
 struct ListenerRuntime {
-    id: u32,
-    /// 监听地址。`listener_port` 从它取真实端口；非 linux 的宿主单测也靠它"自己连自己"
-    /// 把阻塞在 accept 的线程叫醒。
+    /// 监听地址。accept 线程用它回报本地端口；非 linux 的宿主单测靠它"自己连自己"把阻塞
+    /// 在 accept 的线程叫醒。
     address: SocketAddr,
     closed: AtomicBool,
     /// 用来从别的线程 `shutdown(2)` 这个 listening socket，把阻塞在 accept 的线程叫醒。
@@ -150,25 +122,15 @@ struct ListenerRuntime {
     raw_fd: RawFd,
 }
 
-/// listener 在全局状态里的部分。
-struct ListenerData {
-    runtime: Arc<ListenerRuntime>,
-    /// 已 accept、等 mux 取走的连接（可能因超时/listener 关闭失效）。
-    queue: VecDeque<Accepted>,
-}
-
 #[derive(Default)]
 struct State {
-    listeners: HashMap<u32, ListenerData>,
+    listeners: HashMap<u32, Arc<ListenerRuntime>>,
     next_listener: u32,
 }
 
 /// guest TCP 桥的共享状态，挂在 capd 上（控制面的每个连接线程都会用到）。
 pub struct TcpService {
     state: Mutex<State>,
-    /// mux reactor 登记的唤醒 fd（它的 self-pipe 写端）。
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    wake: Mutex<Vec<RawFd>>,
     stats: TcpStats,
 }
 
@@ -179,61 +141,8 @@ impl TcpService {
                 next_listener: 1,
                 ..State::default()
             }),
-            wake: Mutex::new(Vec::new()),
             stats: TcpStats::default(),
         })
-    }
-
-    /// 登记一个唤醒 fd（mux reactor 的 self-pipe 写端）。
-    ///
-    /// 非 linux 目标没有 vsock/mux 数据面，登记是空操作。调用方必须保证这个 fd 在
-    /// [`Self::unregister_wake`] 之后才关闭：accept 线程会一直往登记的 fd 里写。
-    pub fn register_wake(&self, fd: RawFd) {
-        #[cfg(target_os = "linux")]
-        {
-            let mut registered = self.wake.lock().expect("tcp wake fds");
-            if !registered.contains(&fd) {
-                registered.push(fd);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = fd;
-        }
-    }
-
-    /// 注销唤醒 fd（reactor 退出/析构时调用；重复注销是空操作）。
-    pub fn unregister_wake(&self, fd: RawFd) {
-        #[cfg(target_os = "linux")]
-        {
-            let mut registered = self.wake.lock().expect("tcp wake fds");
-            registered.retain(|registered| *registered != fd);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = fd;
-        }
-    }
-
-    /// 叫醒所有已登记的 reactor。
-    ///
-    /// 写失败（对端已经关掉管道，reactor 正在退出）直接忽略；先拷出 fd 再写，避免拿着锁做
-    /// 系统调用。
-    fn wake_reactors(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            let registered: Vec<RawFd> = {
-                let registered = self.wake.lock().expect("tcp wake fds");
-                registered.clone()
-            };
-            for fd in registered {
-                let byte = 1u8;
-                // SAFETY: fd 由 reactor 在注销之后才关闭；这里只写 1 个字节，失败也不吞数据。
-                unsafe {
-                    libc::write(fd, std::ptr::addr_of!(byte).cast(), 1);
-                }
-            }
-        }
     }
 
     /// 在 guest 内 bind/listen 一个真实 TCP 端口（port=0 → 内核分配）。
@@ -263,24 +172,16 @@ impl TcpService {
             state.next_listener = state.next_listener.wrapping_add(1).max(1);
             #[cfg(target_os = "linux")]
             let runtime = Arc::new(ListenerRuntime {
-                id,
                 address,
                 closed: AtomicBool::new(false),
                 raw_fd,
             });
             #[cfg(not(target_os = "linux"))]
             let runtime = Arc::new(ListenerRuntime {
-                id,
                 address,
                 closed: AtomicBool::new(false),
             });
-            state.listeners.insert(
-                id,
-                ListenerData {
-                    runtime: Arc::clone(&runtime),
-                    queue: VecDeque::new(),
-                },
-            );
+            state.listeners.insert(id, Arc::clone(&runtime));
             (id, runtime)
         };
 
@@ -295,7 +196,9 @@ impl TcpService {
                             if accept_runtime.closed.load(Ordering::Relaxed) {
                                 break;
                             }
-                            service.accept_into_queue(&accept_runtime, stream, peer);
+                            service.stats.accepted.fetch_add(1, Ordering::Relaxed);
+                            #[cfg(target_os = "linux")]
+                            crate::netproxy::forward(stream, peer, accept_runtime.address.port());
                         }
                         Err(error) => {
                             if accept_runtime.closed.load(Ordering::Relaxed) {
@@ -322,98 +225,17 @@ impl TcpService {
         Ok((id, address))
     }
 
-    /// accept 线程把一条新连接放进该 listener 的队列。
-    fn accept_into_queue(
-        &self,
-        runtime: &Arc<ListenerRuntime>,
-        stream: TcpStream,
-        peer: SocketAddr,
-    ) {
-        // 入站 nodelay 由运行时通过服务端语义决定；这里先关掉 Nagle（桥接低延迟优先）。
-        let _ = stream.set_nodelay(true);
-
-        let mut state = self.state.lock().expect("tcp state");
-        let still_open = state
-            .listeners
-            .get(&runtime.id)
-            .map(|data| !data.runtime.closed.load(Ordering::Relaxed))
-            .unwrap_or(false);
-        let queue_full = state
-            .listeners
-            .get(&runtime.id)
-            .map(|data| data.queue.len() >= MAX_ACCEPT_QUEUE)
-            .unwrap_or(true);
-        if !still_open || queue_full {
-            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-            drop(state);
-            // 关掉：guest 进程看到连接被重置，而不是永远等一个没人接的 accept。
-            drop(stream);
-            return;
-        }
-        self.stats.accepted.fetch_add(1, Ordering::Relaxed);
-        if let Some(data) = state.listeners.get_mut(&runtime.id) {
-            data.queue.push_back(Accepted {
-                stream,
-                peer,
-                created: Instant::now(),
-            });
-        }
-        drop(state);
-        // 队列里多了一条：叫醒 mux reactor，它会把连接取走并发 ACCEPT 帧。
-        self.wake_reactors();
-    }
-
-    /// 取走该 listener 上最早的一条连接；没有就返回 `None`。
-    ///
-    /// 顺手丢掉已经等太久的（宿主没能及时取走）：guest 进程早就在等应答，交出去只会让对端
-    /// 看到一个已经半死的连接。过期条目计一次 `dropped`。
-    pub fn take_accepted(&self, listener: u32) -> Option<(TcpStream, SocketAddr)> {
-        let mut state = self.state.lock().expect("tcp state");
-        let data = state.listeners.get_mut(&listener)?;
-        loop {
-            let expired = match data.queue.front() {
-                Some(accepted) => accepted.created.elapsed() >= ACCEPT_TTL,
-                None => return None,
-            };
-            if expired {
-                data.queue.pop_front();
-                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let accepted = data.queue.pop_front()?;
-            return Some((accepted.stream, accepted.peer));
-        }
-    }
-
-    /// listener 的真实本地端口（mux 的 `LISTEN_OK` 用它回报宿主）。
-    pub fn listener_port(&self, listener: u32) -> Option<u16> {
-        let state = self.state.lock().expect("tcp state");
-        state
-            .listeners
-            .get(&listener)
-            .map(|data| data.runtime.address.port())
-    }
-
-    /// listener 是否还存在（mux 收养前的校验）。
-    pub fn listener_exists(&self, listener: u32) -> bool {
-        let state = self.state.lock().expect("tcp state");
-        state.listeners.contains_key(&listener)
-    }
-
     /// 关闭 listener（`shutdown(2)` 叫醒 accept 线程、释放端口）。返回 false 表示没有这个 listener。
     fn raw_unlisten(&self, listener: u32) -> bool {
         let runtime = {
             let mut state = self.state.lock().expect("tcp state");
             match state.listeners.remove(&listener) {
-                Some(data) => data.runtime,
+                Some(runtime) => runtime,
                 None => return false,
             }
         };
         runtime.closed.store(true, Ordering::Relaxed);
         wake_listener(&runtime);
-        // 叫醒 mux reactor：它登记的 listener 可能已经被控制面关掉（宿主漏发 LISTEN_CLOSE），
-        // 让它摘掉死条目，而不是永远以为自己还有事可做。
-        self.wake_reactors();
         true
     }
 
@@ -597,16 +419,8 @@ mod tests {
     use crate::json::{self, Value};
     use std::io::{Read, Write};
     use std::net::IpAddr;
-
-    /// 回环上的一对已连接 socket：`(客户端, 服务端)`。
-    fn connected_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind pair");
-        let address = listener.local_addr().expect("pair addr");
-        let accepted = std::thread::spawn(move || listener.accept().expect("accept pair").0);
-        let client = TcpStream::connect(address).expect("connect pair");
-        let server = accepted.join().expect("join accept");
-        (client, server)
-    }
+    use std::net::TcpStream;
+    use std::time::Instant;
 
     /// 一条请求的测试夹具：params JSON 与 body 都是拥有的，`request()` 借用它们。
     struct Fixture {
@@ -683,29 +497,6 @@ mod tests {
         }
     }
 
-    /// 长轮询式等待：mux 用 `take_accepted` 取连接，测试里等 accept 线程把连接排上队。
-    fn wait_for_accepted(service: &TcpService, listener: u32) -> Option<(TcpStream, SocketAddr)> {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(pair) = service.take_accepted(listener) {
-                return Some(pair);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn queue_len(service: &TcpService, listener: u32) -> usize {
-        let state = service.state.lock().expect("tcp state");
-        state
-            .listeners
-            .get(&listener)
-            .map(|data| data.queue.len())
-            .unwrap_or(0)
-    }
-
     #[test]
     fn io_errors_map_to_node_errno_names() {
         let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
@@ -735,73 +526,6 @@ mod tests {
             Some("127.0.0.1"),
             "listen defaults to the guest loopback"
         );
-        assert!(service.listener_exists(listener));
-        assert_eq!(service.listener_port(listener), Some(port));
-
-        let listener_text = listener.to_string();
-        let reply = service.handle(
-            &make_request(
-                Op::TcpUnlisten,
-                &[("listener", listener_text.as_str())],
-                b"",
-            )
-            .request(),
-        );
-        assert_empty(&reply);
-        assert!(!service.listener_exists(listener));
-        assert_eq!(service.listener_port(listener), None);
-        assert!(service.take_accepted(listener).is_none());
-    }
-
-    #[test]
-    fn listen_take_accepted_and_read_write_end_to_end() {
-        let service = TcpService::new();
-        let reply = service.handle(&make_request(Op::TcpListen, &[("port", "0")], b"").request());
-        assert_ok(&reply);
-        let body = reply_json(&reply);
-        let listener = number_field(&body, "listener") as u32;
-        let port = number_field(&body, "port") as u16;
-
-        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("guest connect");
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("read timeout");
-        let request = b"GET /inbound HTTP/1.1\r\nHost: capd\r\n\r\n";
-        client.write_all(request).expect("write request");
-
-        let (mut stream, peer) = wait_for_accepted(&service, listener).expect("accepted");
-        assert_eq!(
-            peer.port(),
-            client.local_addr().expect("client local").port()
-        );
-
-        // 请求可能分多次 read 到达，累计到整条请求头再比对。
-        let mut got = Vec::new();
-        while got.len() < request.len() {
-            let mut buffer = [0u8; 64];
-            let read = stream.read(&mut buffer).expect("read request");
-            assert!(read > 0, "incomplete request header: {got:?}");
-            got.extend_from_slice(&buffer[..read]);
-        }
-        assert_eq!(&got[..request.len()], request);
-
-        stream
-            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-            .expect("write response");
-        let mut response = [0u8; 26];
-        client.read_exact(&mut response).expect("client read");
-        assert!(response.starts_with(b"HTTP/1.1 204"));
-
-        // 连接已经被取走：队列为空，stats 记下这次 listen/accept。
-        assert!(service.take_accepted(listener).is_none());
-        let stats = reply_json(&service.handle(&make_request(Op::TcpStats, &[], b"").request()));
-        let stats = reply_field(&stats, "stats");
-        assert_eq!(number_field(stats, "listens"), 1);
-        assert_eq!(number_field(stats, "accepted"), 1);
-        assert_eq!(number_field(stats, "dropped"), 0);
-
-        drop(client);
-        drop(stream);
         let listener_text = listener.to_string();
         let reply = service.handle(
             &make_request(
@@ -883,9 +607,6 @@ mod tests {
     #[test]
     fn unlisten_unknown_listener_reports_enoent() {
         let service = TcpService::new();
-        assert!(!service.listener_exists(424242));
-        assert_eq!(service.listener_port(424242), None);
-        assert!(service.take_accepted(424242).is_none());
         let reply = service
             .handle(&make_request(Op::TcpUnlisten, &[("listener", "424242")], b"").request());
         assert_failed(&reply);
@@ -913,125 +634,6 @@ mod tests {
         for (listener, _address) in listeners {
             let _ = service.raw_unlisten(listener);
         }
-    }
-
-    #[test]
-    fn accept_queue_limit_drops_connections() {
-        let service = TcpService::new();
-        let (listener, address) = service
-            .raw_listen(Ipv4Addr::LOCALHOST, 0, 8)
-            .expect("listen");
-        let runtime = {
-            let state = service.state.lock().expect("tcp state");
-            Arc::clone(&state.listeners.get(&listener).expect("listener").runtime)
-        };
-
-        // 用真实的入队路径把队列灌满：直接连 128 条时序上不可控，这里直接调 accept_into_queue。
-        let mut held = Vec::with_capacity(MAX_ACCEPT_QUEUE);
-        for _ in 0..MAX_ACCEPT_QUEUE {
-            let (client, server) = connected_pair();
-            let peer = server.peer_addr().expect("peer");
-            held.push(client);
-            service.accept_into_queue(&runtime, server, peer);
-        }
-        assert_eq!(queue_len(&service, listener), MAX_ACCEPT_QUEUE);
-        assert_eq!(
-            service.stats.accepted.load(Ordering::Relaxed),
-            MAX_ACCEPT_QUEUE as u64
-        );
-
-        // 队列已满：再来的连接被 accept 线程关掉，并计一次 dropped。
-        let _overflow = TcpStream::connect(address).expect("connect");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while service.stats.dropped.load(Ordering::Relaxed) == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "a full queue must drop the overflow connection"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(queue_len(&service, listener), MAX_ACCEPT_QUEUE);
-
-        drop(held);
-        let _ = service.raw_unlisten(listener);
-    }
-
-    #[test]
-    fn expired_accepted_is_dropped_on_take() {
-        let service = TcpService::new();
-        let (listener, _address) = service
-            .raw_listen(Ipv4Addr::LOCALHOST, 0, 8)
-            .expect("listen");
-        let (client, server) = connected_pair();
-        {
-            let mut state = service.state.lock().expect("tcp state");
-            let data = state.listeners.get_mut(&listener).expect("listener");
-            data.queue.push_back(Accepted {
-                stream: server,
-                peer: client.peer_addr().expect("peer"),
-                created: Instant::now() - ACCEPT_TTL - Duration::from_secs(1),
-            });
-        }
-        assert!(
-            service.take_accepted(listener).is_none(),
-            "an entry older than ACCEPT_TTL must never be handed out"
-        );
-        assert_eq!(service.stats.dropped.load(Ordering::Relaxed), 1);
-        assert_eq!(queue_len(&service, listener), 0);
-        drop(client);
-        let _ = service.raw_unlisten(listener);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn accept_thread_wakes_registered_fds() {
-        use std::os::unix::io::AsRawFd;
-        use std::os::unix::net::UnixStream;
-
-        let service = TcpService::new();
-        let (mut reader, writer) = UnixStream::pair().expect("socketpair");
-        reader
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("read timeout");
-        service.register_wake(writer.as_raw_fd());
-
-        let (listener, address) = service
-            .raw_listen(Ipv4Addr::LOCALHOST, 0, 8)
-            .expect("listen");
-        let _client = TcpStream::connect(address).expect("connect");
-        let mut byte = [0u8; 1];
-        reader
-            .read_exact(&mut byte)
-            .expect("the accept thread must wake every registered fd");
-        assert_eq!(byte, [1u8]);
-
-        // 注销之后不再写：真实 reactor 随后会关掉这个管道，继续写只会撞到复用出去的 fd。
-        service.unregister_wake(writer.as_raw_fd());
-        let _second = TcpStream::connect(address).expect("connect again");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while queue_len(&service, listener) < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "the accept thread did not queue the second connection"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // 入队之后才写唤醒字节：等它走完那一步再断言没有新字节。
-        std::thread::sleep(Duration::from_millis(50));
-        reader
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .expect("read timeout");
-        let mut extra = [0u8; 1];
-        match reader.read(&mut extra) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            other => panic!("a wake byte was written after unregister_wake: {other:?}"),
-        }
-
-        let _ = service.raw_unlisten(listener);
     }
 
     #[test]

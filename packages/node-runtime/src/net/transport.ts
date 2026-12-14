@@ -112,6 +112,24 @@ export interface NetStream {
   removeListener(event: string, listener: (...args: never[]) => void): unknown;
 }
 
+/** 宿主构造 Duplex 时拿到的四个钩子（与 Node 的 `DuplexOptions` 同形）。 */
+export interface GuestDuplexHandlers {
+  read(size?: number): void;
+  /** Node 的 `_write(chunk, encoding, callback)` 三参形态（字节模式下 encoding 恒 `"buffer"`）。 */
+  write(chunk: Uint8Array, encoding: string, callback: (error?: Error | null) => void): void;
+  final(callback: (error?: Error | null) => void): void;
+  destroy(error: Error | null, callback: (error: Error | null) => void): void;
+}
+
+/** 宿主注入的 Duplex（真实对象是 `node:stream` 的 Duplex）。 */
+export interface GuestDuplex extends NetStream {
+  push(chunk: Uint8Array | null): boolean;
+  unshift(chunk: Uint8Array): void;
+  readableEnded?: boolean;
+  /** `null` = 还没决定流模式；false = 暂停态；true = flowing。 */
+  readonly readableFlowing?: boolean | null;
+}
+
 /**
  * 出站传输。宿主实现一个（如 `createWispTransport`），通过 `installNetTransport`
  * 注册；`node:net` / `node:dns` 假面从注册表取。

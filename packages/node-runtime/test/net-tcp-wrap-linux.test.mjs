@@ -30,7 +30,8 @@ test("linux 平台：server.listen(0) + guest 回显 + net.connect 默认 host=l
   const bridge = createMockCapdBridge();
   const transport = createCapdTransport({
     control: bridge.control,
-    openMux: bridge.openMux,
+    openNet: bridge.openNet,
+    createChannel: bridge.createChannel,
     createDuplex: createNodeDuplex,
   });
   const router = createNetworkRouter({ guest: transport });
@@ -65,9 +66,9 @@ test("linux 平台：server.listen(0) + guest 回显 + net.connect 默认 host=l
 
   // 入站：guest 进程写 → server 回显 → guest 读到
   const guest = bridge.guestConnect(serverAddress.port);
-  guest.remote.write("linux");
+  guest.connection.guestServer.write("linux");
   await waitUntil(
-    () => guest.remote.bytes.toString() === "echo:linux",
+    () => guest.connection.guestServer.bytes.toString() === "echo:linux",
     2000,
     "guest 收到 server 回显",
   );

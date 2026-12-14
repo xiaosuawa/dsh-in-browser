@@ -29,6 +29,7 @@
     "packages/image/dsh/**",
     "packages/image/.work/**",
     "packages/node-runtime/vendor/**",
+    "packages/runtime/src/guest-http/vendor/**",
     "packages/node-runtime/test/upstream/**",
     "packages/app/public/**",
     "packages/plugin-*/lib/**",

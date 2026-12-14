@@ -126,54 +126,38 @@ const startServer = async (t) => {
   return { server, errors, connections };
 };
 
-test("瞬时 accept 失败：退避重试后照常接受连接，且不上报 'error'", async (t) => {
-  const { state } = withFakeGuest(t, async (current) => {
-    if (current.calls <= 2) {
-      const error = new Error("connection pool exhausted on guest port 1017");
-      error.code = "ETIMEDOUT";
-      throw error;
-    }
-    if (current.calls === 3) return acceptedStream(10001);
-    // 之后模拟长轮询的"没有新连接"：必须等一小会儿，否则就是热循环。
-    await delay(25);
-    return null;
-  });
-  const { errors, connections } = await startServer(t);
-
-  await waitUntil(() => connections.length === 1, 3000, "两次瞬时失败后 server 仍应接受连接");
-  assert.ok(state.calls >= 3, `accept 应被重试（calls=${String(state.calls)}）`);
-  assert.equal(errors.length, 0, "瞬时失败已经由循环接管，不应上报 server 'error'");
-});
-
-test("永久 accept 失败：停止重试并上报一次 'error'", async (t) => {
+test("accept 失败：停止接受并上报一次 'error'（没有重试、没有退避定时器）", async (t) => {
   const { state } = withFakeGuest(t, async () => {
-    const error = new Error("the host injected no guest TCP bridge");
-    error.code = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
-    throw error;
-  });
-  const { errors, connections } = await startServer(t);
-
-  await waitUntil(() => errors.length >= 1, 2000, "永久失败应上报 server 'error'");
-  const callsAfterError = state.calls;
-  await delay(200);
-  assert.equal(state.calls, callsAfterError, "永久失败后不应继续重试");
-  assert.equal(connections.length, 0);
-  assert.equal(errors.length, 1, "同一个永久失败只上报一次");
-  assert.match(errors[0].message, /accept/u);
-});
-
-test("退避等待期间 close()：立刻结束等待，不等完退避", async (t) => {
-  withFakeGuest(t, async () => {
-    const error = new Error("accept timed out");
+    const error = new Error("accept failed on the guest data plane");
     error.code = "ETIMEDOUT";
     throw error;
   });
-  const { server } = await startServer(t);
-  // 让至少一次 accept 失败（第一次退避 50 ms，随后翻倍；等到 2 次就进入更长的等待）。
-  await delay(120);
+  const { errors, connections } = await startServer(t);
+
+  await waitUntil(() => errors.length >= 1, 2000, "accept 失败应上报 server 'error'");
+  const callsAfterError = state.calls;
+  await delay(200);
+  assert.equal(state.calls, callsAfterError, "推送式数据面没有瞬时失败，不应该重试");
+  assert.equal(connections.length, 0);
+  assert.equal(errors.length, 1, "同一个失败只上报一次");
+  assert.match(errors[0].message, /accept/u);
+});
+
+test("失败之后 close() 立刻完成，accept 不再被调用", async (t) => {
+  const { state } = withFakeGuest(t, async () => {
+    const error = new Error("accept failed on the guest data plane");
+    error.code = "ETIMEDOUT";
+    throw error;
+  });
+  const { server, errors } = await startServer(t);
+  await waitUntil(() => errors.length >= 1, 2000, "先让 accept 失败一次");
+
   const started = Date.now();
   const closed = onceEvent(server, "close");
   server.close();
   await closed;
-  assert.ok(Date.now() - started < 1000, "close 必须唤醒退避等待，不能干等定时器");
+  assert.ok(Date.now() - started < 1000, "close 不能被定时器拖住");
+  const callsAtClose = state.calls;
+  await delay(100);
+  assert.equal(state.calls, callsAtClose, "关闭之后不应再有 accept 调用");
 });

@@ -8,6 +8,7 @@ packages/image/.work/
 packages/image/dsh/
 packages/image/third-party/
 packages/node-runtime/vendor/
+packages/runtime/src/guest-http/vendor/
 packages/node-runtime/test/upstream/
 packages/node-runtime/test/fixtures/
 packages/app/public/

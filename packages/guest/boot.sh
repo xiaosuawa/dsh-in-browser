@@ -1,6 +1,6 @@
 #!/bin/sh
 # guest 启动脚本：补齐 node/pnpm 的绝对路径链接，然后 exec capd。
-# capd 用 `##dshweb ready {"capabilityPort":N,"muxPort":M}` 行报告两个 vsock 端口。
+# capd 用 `##dshweb ready {"capabilityPort":N,"netPort":M}` 行报告两个 vsock 端口。
 #
 # 本脚本以 **root** 运行（VM Worker spawn 时指定 `user: "root"`）：capd 需要在 1024 以下的
 # vsock 端口监听（1017 控制面 / 1019 数据面，避开页面/宿主的端口抢占），而且 guest 里可能执行
@@ -27,10 +27,11 @@ chmod 755 /tmp/capd
 
 # 两个 vsock 端口：
 #   --vsock-port    控制面（二进制帧：文件能力 + tcp-listen/tcp-unlisten/tcp-stats）
-#   --mux-port      唯一的数据面（一条连接多路复用全部 TCP 流；旧的逐连接 token 平面已删除）
-# 两者必须不同；端口号由 VM Worker 经 DSHWEB_CAP_PORT / DSHWEB_MUX_PORT 传入。
-# muxPort 必须出现在 ready 行里，VM Worker 没有它就无法建数据面连接。
+#   --net-port      数据面（一个 TCP socket 一条 vsock 连接；宿主连它拨号，入站由 capd
+#                   连宿主 1020）
+# 两者必须不同；端口号由 VM Worker 经 DSHWEB_CAP_PORT / DSHWEB_NET_PORT 传入。
+# netPort 必须出现在 ready 行里，VM Worker 没有它就无法建数据面连接。
 exec /tmp/capd \
   --vsock-port "${DSHWEB_CAP_PORT:-1017}" \
-  --mux-port "${DSHWEB_MUX_PORT:-1019}" \
+  --net-port "${DSHWEB_NET_PORT:-1019}" \
   --root /

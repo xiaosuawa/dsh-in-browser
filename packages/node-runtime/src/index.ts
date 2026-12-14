@@ -883,13 +883,16 @@ export {
   type CapdTransportStats,
 } from "./net/capd-transport.ts";
 export { createCapdCapabilityControl, type CapdCapabilityClient } from "./net/capd-control.ts";
-// mux 数据面的公共类型：宿主用它把 `node:stream` 的 Duplex 递给 transport（`createDuplex`）。
+// 数据面的公共类型：宿主用它把 `node:stream` 的 Duplex 递给 transport（`createDuplex`），
+// 以及两端共用的线上消息（`guest-wire.ts`）。
+export type { GuestDuplex, GuestDuplexHandlers } from "./net/transport.ts";
 export type {
-  MessageDuplex,
-  MessageDuplexHandlers,
-  MessagePortLike,
-  MuxStream,
-} from "./net/mux.ts";
+  GuestNetControlIn,
+  GuestNetControlOut,
+  GuestPortIn,
+  GuestPortLike,
+  GuestPortOut,
+} from "./net/guest-wire.ts";
 export {
   createNetworkRouter,
   getActiveNetworkRouter,

@@ -48,30 +48,6 @@ const TCP_CONSTANTS = {
 const MODE_SOCKET = 0;
 const MODE_SERVER = 1;
 
-/**
- * accept 失败后的重试节奏：50 ms 起、翻倍、封顶 2 s。
- *
- * 为什么需要重试：accept 走的是 mux 的 ACCEPT 帧（listener 由 `tcp-listen` 在 guest 里
- * bind、再被 mux 收养），一次超时、池满或数据面抖动都是**瞬时**的；把一次瞬时失败当成
- * 终止条件会让 `http.Server` 永久停止接收新连接（表现是整页不可用，只能刷新恢复）。
- */
-const ACCEPT_RETRY_BASE_MS = 50;
-const ACCEPT_RETRY_MAX_MS = 2_000;
-/** 退避翻倍的次数上限（2^6 × 50 ms 已经超过封顶值）。 */
-const ACCEPT_RETRY_MAX_SHIFT = 6;
-/**
- * 这些错误码说明平台/传输本身不可用，重试只会空转：停下并上报 `'error'`。
- *
- * 其余错误（`ETIMEDOUT`/`ECONNRESET`/`ENODEV`/池满…）都按瞬时处理。
- */
-const ACCEPT_FATAL_CODES: ReadonlySet<string> = new Set([
-  "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
-  "ERR_TRANSPORT_CLOSED",
-  "EBADF",
-  "EINVAL",
-  "ENOTSUP",
-]);
-
 /** `TCPConnectWrap`：net.js 只当数据容器用（`oncomplete` 由 native 回调）。 */
 class TCPConnectWrap {
   oncomplete: unknown = null;
@@ -132,7 +108,7 @@ function addressFamilyOf(address: string | undefined): "IPv4" | "IPv6" {
  * 创建 `tcp_wrap` binding。
  *
  * `provider.getRouter()` 在**每个句柄构造时**取一次：运行时先建好、路由后安装的时序是
- * 常态（页面/VM 启动早于 capd mux 数据面就绪）。未安装时构造即抛可读错误，不是 TypeError。
+ * 常态（页面/VM 启动早于 capd 数据面就绪）。未安装时构造即抛可读错误，不是 TypeError。
  */
 export function createTcpWrap(provider: TcpWrapProvider): {
   TCP: new (mode?: unknown, internal?: unknown) => object;
@@ -160,9 +136,7 @@ export function createTcpWrap(provider: TcpWrapProvider): {
     #listener: CapdListener | null = null;
     #accepting = false;
     /** 连续 accept 失败次数（一次成功/超时归零）；退避时长按它翻倍。 */
-    #acceptFailures = 0;
     /** 退避等待的唤醒入口（`close()`/`reset()` 用它立刻结束等待，循环才能退出）。 */
-    #acceptRetryWake: (() => void) | null = null;
     #pendingReads: PendingRead[] = [];
     #eofQueued = false;
     #errorQueued = false;
@@ -347,7 +321,6 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       const listener = this.#listener;
       this.#listener = null;
       this.#accepting = false;
-      this.#wakeAcceptRetry();
       if (listener !== null) {
         try {
           this.#router?.unlisten(listener);
@@ -369,7 +342,6 @@ export function createTcpWrap(provider: TcpWrapProvider): {
       this.#active = false;
       this.#syncActivity();
       this.#accepting = false;
-      this.#wakeAcceptRetry();
       const stream = this.#stream;
       this.#stream = null;
       if (stream !== null) {
@@ -701,31 +673,15 @@ export function createTcpWrap(provider: TcpWrapProvider): {
             this.#accepting = false;
             return;
           }
-          const code = errorCodeOf(error);
-          this.#acceptFailures += 1;
-          if (code !== null && ACCEPT_FATAL_CODES.has(code)) {
-            // 平台/传输已经不可用：继续重试只会空转，停下并如实上报（与真 Node 的
-            // `server.emit('error')` 一致）。
-            this.#accepting = false;
-            console.warn(
-              `[net] TCP accept failed permanently (${describeError(error)}); the server stops accepting new connections`,
-            );
-            this.#deliverAcceptError(errnoFromThrown(error));
-            return;
-          }
-          // 瞬时失败（控制面超时 / capability 池满 / 数据面抖动）：**必须重试**。
-          // 旧实现把一次这样的失败当成终止条件，server 从此再也不 accept —— 页面整体
-          // 不可用，只能刷新恢复。这里接管恢复，且**不上报** 'error'：'error' 只留给
-          // "真的停了"的永久失败，免得把宿主进程拖崩。
-          if (this.#acceptFailures === 1 || this.#acceptFailures % 15 === 0) {
-            console.warn(
-              `[net] TCP accept failed (${describeError(error)}); retrying (attempt ${String(this.#acceptFailures)})`,
-            );
-          }
-          await this.#waitAcceptRetry();
-          continue;
+          // 数据面是推送式的：`accept` 只会因为"真的坏了"而抛错，没有可重试的瞬时失败。
+          // 停下并如实上报（与真 Node 的 `server.emit('error')` 一致）。
+          this.#accepting = false;
+          console.warn(
+            `[net] TCP accept failed (${describeError(error)}); the server stops accepting`,
+          );
+          this.#deliverAcceptError(errnoFromThrown(error));
+          return;
         }
-        this.#acceptFailures = 0;
         if (this.#closed || !this.#accepting || this.#listener !== listener) {
           destroyQuietly(stream);
           return;
@@ -755,35 +711,6 @@ export function createTcpWrap(provider: TcpWrapProvider): {
           return;
         }
       }
-    }
-
-    /**
-     * accept 失败后的退避等待（50 ms 起、翻倍、封顶 2 s）。
-     *
-     * 退避必须可被 `close()`/`reset()` 立刻唤醒：否则 server 已经关了，循环还要多睡
-     * 最多 2 s，期间定时器会把事件循环吊住（短命 guest `node` 命令退不出去）。
-     */
-    #waitAcceptRetry(): Promise<void> {
-      const delay = Math.min(
-        ACCEPT_RETRY_MAX_MS,
-        ACCEPT_RETRY_BASE_MS * 2 ** Math.min(this.#acceptFailures - 1, ACCEPT_RETRY_MAX_SHIFT),
-      );
-      return new Promise<void>((resolve) => {
-        const finish = (): void => {
-          this.#acceptRetryWake = null;
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(finish, delay);
-        this.#acceptRetryWake = finish;
-      });
-    }
-
-    /** 立刻结束退避等待（`close()`/`reset()` 用；没有等待时无副作用）。 */
-    #wakeAcceptRetry(): void {
-      const wake = this.#acceptRetryWake;
-      this.#acceptRetryWake = null;
-      wake?.();
     }
 
     #deliverAcceptError(errno: number): void {

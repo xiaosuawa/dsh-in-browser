@@ -30,7 +30,6 @@ packages/app/public/multi-tab-broker.js
 public/webclient/
 
 # 只读参考物，不属于本仓库
-vendor/
 ref/
 
 # 本地包的构建产物（client:build 生成的 lib/client.js 等）。
@@ -67,3 +66,7 @@ target
 
 # Wrangler 本地构建产物（pages functions build / dev）
 .wrangler/
+
+# `packages/runtime/src/guest-http/vendor/` 是**入库的源码**（上游 unkernel 的 MIT 逐字副本），
+# 不是构建产物：显式否定，避免将来有人加 `vendor/` 通配时把源码一起吞掉。
+!packages/runtime/src/guest-http/vendor/

@@ -181,7 +181,8 @@ test("listen：只能落在 guest 传输；非 loopback 地址诚实拒绝", asy
   const bridge = createMockCapdBridge();
   const guest = createCapdTransport({
     control: bridge.control,
-    openMux: bridge.openMux,
+    openNet: bridge.openNet,
+    createChannel: bridge.createChannel,
     createDuplex: createNodeDuplex,
   });
   const router = createNetworkRouter({ guest });

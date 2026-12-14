@@ -454,12 +454,12 @@ export type CapabilityResponse =
     }
   | { readonly type: "cap-error"; readonly id: number; readonly message: string };
 
-// capd TCP 的数据面只有 mux 一条：控制面复用上面的 capability 通道
-// （`tcp-listen`/`tcp-unlisten`/`tcp-stats` 等 op），数据面是 capd 的 mux vsock 端口
-// （`--mux-port`）。运行时把自己的一条 MessagePort（`MessageChannel` 的一端）交给 Broker，
-// Broker 只做一次**端口转交**给 VM Worker；之后 mux 帧在两个端点之间直接走，不经过
-// Broker、也不经过页面主线程。帧的编解码、流表、信用窗口全在
-// `node-runtime/src/net/mux.ts`（协议常量 `MUX_*`），本文件不再维护第二份数据面帧定义。
+// capd TCP 的数据面：控制面复用上面的 capability 通道（`tcp-listen`/`tcp-unlisten`/
+// `tcp-stats` 等 op），数据面是 capd 的 `--net-port`（**一个 socket 一条 vsock 连接**）。
+// 运行时把一条控制端口（`MessageChannel` 的一端）交给 Broker，Broker 只做一次**端口转交**
+// 给 VM Worker；之后 `connect` 要来的每条连接各自带一个端口，字节只在那条端口上走，不经过
+// Broker、也不经过页面主线程。线上类型在 `node-runtime/src/net/guest-wire.ts`，本文件不再
+// 维护第二份数据面定义。
 //
 // 不让 Broker 转字节：能力通道是同步 SAB lane + 请求/响应语义，长连接的原始字节流
 // 会把两条 lane 的时序搅在一起（一个 SSE/大文件就会饿死 fs 调用）。

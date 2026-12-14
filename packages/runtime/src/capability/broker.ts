@@ -51,18 +51,18 @@ export interface CapabilityCallRequest {
 }
 
 /**
- * 多路复用数据面：一条端口承载某个运行时的全部 TCP 流（帧由 node 运行时自己编解码）。
+ * 数据面的控制端口：一条端口承载某个运行时的 `connect` / `listen` / `unlisten` 请求。
  *
- * 这是**唯一**的数据面：没有 token、也不逐连接建。VM Worker 只把这条端口接到 capd 的
- * mux vsock 上，之后整条链路是一条长连接。
+ * 每条 TCP 连接另有自己的 MessagePort（随 `connect` 消息 transfer），所以这里不搬字节：
+ * 只把端口转交给 VM Worker，之后那条连接的字节流在两个端点之间直接走。
  */
-export interface CapabilityNetMux {
-  readonly type: "net-mux";
+export interface CapabilityNetControl {
+  readonly type: "net-control";
   readonly id: number;
   readonly port: MessagePort;
 }
 
-export type DshToBroker = CapabilitySyncInit | CapabilityCallRequest | CapabilityNetMux;
+export type DshToBroker = CapabilitySyncInit | CapabilityCallRequest | CapabilityNetControl;
 
 /** Broker → client. */
 export type BrokerToDsh =
@@ -88,8 +88,8 @@ export type CapabilityFrameHandler = (
 export interface CapabilityBrokerOptions {
   /** 能力帧处理器（Broker 所在线程自己处理）。 */
   readonly handle: CapabilityFrameHandler;
-  /** mux 数据面端口转交；缺省时 `net-mux` 立刻回可读错误。 */
-  readonly handleNetMux?: (port: MessagePort) => void;
+  /** 数据面控制端口转交；缺省时 `net-control` 立刻回可读错误。 */
+  readonly handleNetControl?: (port: MessagePort) => void;
   /** 诊断用：Broker 不做任何文件/网络语义，日志只报注册/超时这类传输事实。 */
   readonly onLog?: (message: string) => void;
 }
@@ -168,7 +168,7 @@ const waitForRequest = async (control: Int32Array, isClosed: () => boolean): Pro
 export class CapabilityBroker {
   /** 能力帧处理器（Broker 所在线程自己处理）。 */
   private readonly handle: CapabilityFrameHandler;
-  private readonly handleNetMux: ((port: MessagePort) => void) | undefined;
+  private readonly handleNetControl: ((port: MessagePort) => void) | undefined;
   private readonly onLog: (message: string) => void;
   private readonly vmPending = new Map<number, PendingVmRequest>();
   /** clientId → lane。lane 全部由宿主注册（宿主建端口、宿主注销）。 */
@@ -178,7 +178,7 @@ export class CapabilityBroker {
   constructor(options: CapabilityBrokerOptions) {
     this.onLog = options.onLog ?? (() => {});
     this.handle = options.handle;
-    this.handleNetMux = options.handleNetMux;
+    this.handleNetControl = options.handleNetControl;
   }
 
   /**
@@ -240,8 +240,8 @@ export class CapabilityBroker {
       case "cap-call":
         void this.handleCall(lane, message);
         return;
-      case "net-mux":
-        this.forwardNetMux(message);
+      case "net-control":
+        this.forwardNetControl(message);
         return;
       default:
         return;
@@ -257,41 +257,36 @@ export class CapabilityBroker {
     }
   }
 
-  /**
-   * 把一条 mux 端口转交给 VM Worker。
-   *
-   * 失败时在端口上回一帧 `stream=0` 的 mux ERROR（12 字节头 + JSON），客户端据此立刻让
-   * 整条链路失败；这里不 import node 运行时，帧头就在本地拼。
-   */
-  private forwardNetMux(message: CapabilityNetMux): void {
+  /** 把一条数据面控制端口转交给 VM Worker。 */
+  private forwardNetControl(message: CapabilityNetControl): void {
     const port = message.port;
     if (!(port instanceof MessagePort)) {
-      this.onLog("[net] net-mux is missing a MessagePort; ignoring");
+      this.onLog("[net] net-control is missing a MessagePort; ignoring");
       return;
     }
-    const handler = this.handleNetMux;
+    const handler = this.handleNetControl;
     if (handler === undefined) {
-      this.failNetMux(
+      this.failNetControl(
         port,
         "ENODEV",
-        "the capability broker runs in the VM Worker but has no mux data-plane handler",
+        "the capability broker runs in the VM Worker but has no data-plane handler",
       );
       return;
     }
     try {
       handler(port);
     } catch (error) {
-      this.failNetMux(
+      this.failNetControl(
         port,
         "ENODEV",
-        `cannot hand the mux endpoint to the VM Worker: ${errorText(error)}`,
+        `cannot hand the data-plane endpoint to the VM Worker: ${errorText(error)}`,
       );
     }
   }
 
-  private failNetMux(port: MessagePort, code: string, message: string): void {
+  private failNetControl(port: MessagePort, code: string, message: string): void {
     try {
-      port.postMessage({ type: "mux-error", code, message });
+      port.postMessage({ type: "error", code, message });
     } catch {
       // 端口已经坏了：客户端自己的超时会给出可读错误。
     }

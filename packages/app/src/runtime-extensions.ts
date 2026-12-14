@@ -16,9 +16,9 @@ import {
   createWorkerThreadsModule,
   installNetworkRouter,
   type BrowserMessagePortLike,
-  type MessageDuplex,
-  type MessageDuplexHandlers,
-  type MessagePortLike,
+  type GuestDuplex,
+  type GuestDuplexHandlers,
+  type GuestPortLike,
   type NodeRuntime,
   type RuntimeExtension,
   type RuntimeMessagePort,
@@ -35,8 +35,8 @@ const LOCK_NB = 4;
 /**
  * 把 capd TCP 桥接成这个子运行时的真 `node:net` / `node:dns`。
  *
- * 控制面走 `createCapdCapabilityTransport`（fetch + 同步 SAB lane）；数据面走 capd 的 mux
- * 端口（一条连接承载所有流）。出网策略来自页面配置：
+ * 控制面走 `createCapdCapabilityTransport`（fetch + 同步 SAB lane）；数据面走 capd 的 `--net-port`
+ * （一个 socket 一条 vsock 连接）。出网策略来自页面配置：
  *   - `allGuest`（wisp / tailnet 路径）：所有地址都交给 guest 内核，页面侧不再有 wisp 传输；
  *   - 否则只有 loopback + `guestCidrs`（tailnet 网段）走 guest，其余交给浏览器的
  *     fetch 兜底（`pageFetchFallback`）或如实失败。
@@ -51,21 +51,29 @@ function installGuestNetwork(
     Duplex: new (options: Record<string, unknown>) => unknown;
   };
   const control = createCapdCapabilityControl(client);
-  /** mux 流的 Duplex 构造：背压/半关闭语义只实现一次。 */
-  const createDuplex = (handlers: MessageDuplexHandlers): MessageDuplex =>
+  /** 连接的 Duplex 构造：背压/半关闭语义只实现一次。 */
+  const createDuplex = (handlers: GuestDuplexHandlers): GuestDuplex =>
     new stream.Duplex({
       read: handlers.read,
       write: handlers.write,
       final: handlers.final,
       destroy: handlers.destroy,
-      // Duplex 自身缓冲 64 KiB；信用窗口 256 KiB（见 mux.ts）。
+      // Duplex 自身缓冲 64 KiB（与生产一致）。
       readableHighWaterMark: 64 * 1024,
       writableHighWaterMark: 64 * 1024,
-    }) as unknown as MessageDuplex;
+    }) as unknown as GuestDuplex;
   const transport = createCapdTransport({
     control,
-    // mux 数据面：一条连接承载全部 TCP 流（出站 connect + 入站 accept）。
-    openMux: async () => client.openMux() as unknown as MessagePortLike,
+    // 数据面：控制端口一个运行时一条，每条 TCP 连接另有一个端口。
+    // DOM 的 `MessagePort` 与这里的结构化类型是同一件东西（本包没有 DOM 类型）。
+    openNet: () => client.openNet() as unknown as GuestPortLike,
+    createChannel: () => {
+      const channel = new MessageChannel();
+      return {
+        port: channel.port1 as unknown as GuestPortLike,
+        other: channel.port2 as unknown as GuestPortLike,
+      };
+    },
     createDuplex,
   });
   const allGuest = network?.allGuest === true;

@@ -34,7 +34,8 @@ const withNetwork = (t, options = {}) => {
   const bridge = createMockCapdBridge(options);
   const transport = createCapdTransport({
     control: bridge.control,
-    openMux: bridge.openMux,
+    openNet: bridge.openNet,
+    createChannel: bridge.createChannel,
     createDuplex: createNodeDuplex,
   });
   const router = createNetworkRouter({ guest: transport, external: options.external });
@@ -116,7 +117,7 @@ test("net.connect：双向数据 + 半关闭（Node end → guest EOF，反向�
 
   const connection = bridge.connections.at(-1);
   assert.ok(connection, "guest 侧应看到一条连接");
-  const guest = connection.guestServer;
+  const guest = connection.guestClient;
 
   socket.write("ping");
   await guest.waitForBytes(4);
@@ -187,15 +188,15 @@ test("net.Server.listen(0)/address()/connection 回环 + EADDRINUSE + close", as
   const received = collect(socket);
   assert.equal(socket.remoteAddress, "127.0.0.1");
 
-  guest.remote.write("hello-from-guest");
+  guest.connection.guestServer.write("hello-from-guest");
   await waitUntil(
     () => received.text === "hello-from-guest",
     2000,
     "server socket 收到 guest 数据",
   );
   socket.write("hello-from-node");
-  await guest.remote.waitForBytes(15);
-  assert.equal(guest.remote.bytes.toString(), "hello-from-node");
+  await guest.connection.guestServer.waitForBytes(15);
+  assert.equal(guest.connection.guestServer.bytes.toString(), "hello-from-node");
 
   // 端口冲突：真实 EADDRINUSE（capd 的 /tcp-listen 在 guest 里真 bind）
   const second = net.createServer();
@@ -237,10 +238,10 @@ test("net.Server：多条连接各自独立 + 长轮询 accept 不串线", async
     bridge.guestConnect(server.address().port),
   ];
   await waitUntil(() => connections.length === 2, 2000, "两条 connection");
-  guests[0].remote.write("one");
-  guests[1].remote.write("two");
-  await waitUntil(() => guests[0].remote.bytes.toString() === "echo:one", 2000, "第一条回显");
-  await waitUntil(() => guests[1].remote.bytes.toString() === "echo:two", 2000, "第二条回显");
+  guests[0].connection.guestServer.write("one");
+  guests[1].connection.guestServer.write("two");
+  await waitUntil(() => guests[0].connection.guestServer.bytes.toString() === "echo:one", 2000, "第一条回显");
+  await waitUntil(() => guests[1].connection.guestServer.bytes.toString() === "echo:two", 2000, "第二条回显");
 
   const closed = onceEvent(server, "close");
   for (const socket of connections) socket.destroy();

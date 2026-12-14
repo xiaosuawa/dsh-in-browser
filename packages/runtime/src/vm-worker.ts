@@ -20,19 +20,18 @@ import {
 } from "unkernel/web";
 import type { Pty, PtyEnd } from "unkernel";
 import { RUNTIME_ASSETS } from "virtual:runtime-assets";
+import { GuestConnectionPool, type GuestSocket } from "./bridge.ts";
 import {
-  guestFetch,
-  GuestConnectionPool,
-  rawResponseHeaders,
-  type GuestConnect,
-  type GuestSocket,
-} from "./bridge.ts";
-import { MuxConnection, waitForMuxReady } from "@dshweb/node-runtime/net/mux";
-import type {
-  MessageDuplexHandlers,
-  MessagePortLike,
-  MuxStream,
-} from "@dshweb/node-runtime/net/mux";
+  NET_ACCEPT_PORT,
+  GuestNetError,
+  bridgeConnection,
+  openGuestConnection,
+  readAcceptHeader,
+  type GuestConnection,
+  type GuestVsock,
+} from "./guest-net.ts";
+import { fetchOver, type ByteDuplex } from "./guest-http/vendor/http.ts";
+import { withRawHeaders, type RawHead } from "./guest-http/raw.ts";
 import { clearTailscaleState, loadTailscaleState, saveTailscaleState } from "./tailscale-state.ts";
 import {
   createPageAssetsReceiver,
@@ -54,7 +53,6 @@ import {
   type NetworkConfig,
   type PreviewFetchFrame,
   type PreviewFetchReply,
-  type PreviewSocketFrame,
   previewHeadTimeoutMs,
   type TailscaleSnapshot,
   type TerminalInput,
@@ -63,6 +61,7 @@ import {
   type WorkerToMain,
 } from "./protocol.ts";
 import { createGuestProcessService } from "./guest-process.ts";
+import { pumpPreviewConnect } from "./preview-connect.ts";
 import { createGuestNetworkSpec } from "./guest-network.ts";
 import { CapabilityBroker } from "./capability/broker.ts";
 import { readWireFrame, writeWireFrame } from "./capability/wire-io.ts";
@@ -102,15 +101,15 @@ createPageAssetsReceiver(scope, {
 /** guest 里 capability server 的监听端口；由启动器 ready 行给出。 */
 let capabilityPort = 1017;
 /**
- * capd 多路复用数据面的 vsock 端口（ready 行的 `muxPort`，capd `--mux-port`）。
+ * capd 数据面的 vsock 端口（ready 行的 `netPort`，capd `--net-port`）。
  *
- * 0 = 没起 mux：此时 guest TCP 不可用，`net-mux` / 预览连接都如实报错（mux 是唯一的数据面）。
+ * 0 = 没起数据面：此时 guest TCP 不可用，运行时和预览都如实报错。
  */
-let muxPort = 0;
+let netPort = 0;
 /** 当前 guest 启动器输出的 ready 行（冷启动期间有效）。 */
 let bootReady: {
-  readonly promise: Promise<{ capabilityPort: number; muxPort?: number }>;
-  readonly resolve: (value: { capabilityPort: number; muxPort?: number }) => void;
+  readonly promise: Promise<{ capabilityPort: number; netPort?: number }>;
+  readonly resolve: (value: { capabilityPort: number; netPort?: number }) => void;
   readonly reject: (error: Error) => void;
 } | null = null;
 
@@ -2068,7 +2067,7 @@ function recordGuestLine(line: string): void {
     bootReady?.reject(new Error(`launcher ready line is missing capabilityPort: ${line}`));
     return;
   }
-  const info = payload as { capabilityPort: unknown; muxPort?: unknown };
+  const info = payload as { capabilityPort: unknown; netPort?: unknown };
   if (
     typeof info.capabilityPort !== "number" ||
     !Number.isInteger(info.capabilityPort) ||
@@ -2078,17 +2077,17 @@ function recordGuestLine(line: string): void {
     return;
   }
   capabilityPort = info.capabilityPort;
-  // 唯一的数据面（capd `--mux-port`）：没有这个字段就保持 0，用它时给可读错误（不是静默失败）。
-  muxPort =
-    typeof info.muxPort === "number" &&
-    Number.isInteger(info.muxPort) &&
-    info.muxPort > 0 &&
-    info.muxPort < 65536
-      ? info.muxPort
+  // 数据面（capd `--net-port`）：没有这个字段就保持 0，用它时给可读错误（不是静默失败）。
+  netPort =
+    typeof info.netPort === "number" &&
+    Number.isInteger(info.netPort) &&
+    info.netPort > 0 &&
+    info.netPort < 65536
+      ? info.netPort
       : 0;
   bootReady?.resolve({
     capabilityPort,
-    ...(muxPort > 0 ? { muxPort } : {}),
+    ...(netPort > 0 ? { netPort } : {}),
   });
 }
 
@@ -2403,7 +2402,7 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   await prepareNodeCommandLinks();
 
   capabilityPort = 1017;
-  muxPort = 0;
+  netPort = 0;
   bootReady = createBootReady();
   // `/opt/dsh` 必须先挂上：boot.sh 就在那块盘里，spawn 时 `/bin/sh` 要能打开它。
   progress("挂载 /opt/dsh");
@@ -2453,9 +2452,9 @@ async function coldBoot(memoryMiB: number, cpus: number): Promise<void> {
   readWorkerDataDiskState();
   progress("等待操作服务就绪");
   log(
-    muxPort > 0
-      ? `[net] capd mux data plane is ready: vsock:${String(muxPort)} (control plane :${String(capabilityPort)})`
-      : "[net] capd ready line has no muxPort: net.connect/listen and previews will report the data plane as unavailable (capd must start with --mux-port)",
+    netPort > 0
+      ? `[net] capd data plane is ready: vsock:${String(netPort)} (control plane :${String(capabilityPort)})`
+      : "[net] capd ready line has no netPort: net.connect/listen and previews will report the data plane as unavailable (capd must start with --net-port)",
   );
 }
 
@@ -2513,7 +2512,7 @@ function ensureCapabilityBroker(): CapabilityBroker {
   if (capabilityBroker !== null) return capabilityBroker;
   const broker = new CapabilityBroker({
     handle: handleCapabilityRequest,
-    handleNetMux,
+    handleNetControl,
     onLog: (message) => log(message),
   });
   capabilityBroker = broker;
@@ -2558,7 +2557,7 @@ function attachLaneRelay(port: MessagePort): void {
  *
  * 必须 ≥ 子运行时的 fs 异步并发（`fs/async-transport.ts` 的 `ASYNC_CONCURRENCY = 16`）：
  * 装插件/解包时是 16 路并发 fs。池只有 6 格时多出来的调用会在 `connect()` 里等 5 s 后抛
- * "connection pool exhausted"——其中一次落到 mux 的 ACCEPT 上就会让 server 永久停止接受
+ * "connection pool exhausted"——其中一次落到 accept 上就会让 server 永久停止接受
  * 连接（见 node-runtime 的 tcp-wrap）。多出来的连接在 guest 里只是多几个 capd 线程，
  * 空闲 15 s 自动回收。
  */
@@ -2598,391 +2597,186 @@ const capabilityPool = new GuestConnectionPool({
   idleMs: CAPABILITY_POOL_IDLE_MS,
 });
 
-// capd 的数据面：Broker 转交的 MessagePort ↔ capd 的 mux vsock 端口。
+// 数据面：一个 socket 一条 vsock 连接（见 `guest-net.ts`）。这里没有帧协议、没有流表、
+// 没有信用窗口 —— 多路复用由 vsock 自己承担。
 //
-// 这里只搬字节、不解析帧：帧的编解码、流表、credit 全在 node 运行时（`net/mux.ts`）与
-// 预览连接器（本文件的 `createPreviewStream` + `MuxConnection`）里。
+// 运行时（node-host-worker）通过 Broker 转交来的一条控制端口提需求：`connect` 带一个
+// 这条连接专用的新端口，`listen` 只登记 guest 端口。入站连接由宿主在 `NET_ACCEPT_PORT`
+// 上统一 listen，按头里的 `localPort` 路由回注册过它的运行时。
 
-/** 打开数据面的超时（vsock 建连本身是毫秒级；5 s 只兜"VM 卡住/端口没起"）。 */
-const NET_OPEN_TIMEOUT_MS = 5_000;
+/** 已注册的 guest 端口 → 控制端口（同一个端口可能被多个运行时监听，按注册顺序试）。 */
+const acceptRoutes = new Map<number, MessagePort[]>();
+/** 宿主侧入站 listener（懒建：`vsock.listen` 一个端口就够）。 */
+let acceptListener: { close(): void } | null = null;
 
-/**
- * 处理 `net-mux`：把一条 MessagePort 接到 capd 的 mux vsock 上。
- *
- * 这一层只搬字节、不解析帧：帧的编解码、流表、credit 全在 node 运行时里
- * （`node-runtime/src/net/mux.ts`）。失败时在端口上回一帧 `stream=0` 的 ERROR 帧，
- * 客户端据此让整条链路立刻失败，而不是让每条流各自等 5 s 超时。
- */
-function handleNetMux(port: MessagePort): void {
-  const sendFrame = (bytes: Uint8Array): void => {
-    try {
-      port.postMessage(bytes, [bytes.buffer as ArrayBuffer]);
-    } catch {
-      /* 端口已经关了 */
-    }
-  };
-  const fail = (code: string, message: string): void => {
-    try {
-      port.postMessage({ type: "mux-error", code, message });
-    } catch {
-      /* 端口已经关了 */
-    }
-    try {
-      port.close();
-    } catch {
-      /* 已经关了 */
-    }
-  };
-  if (vm === null) {
-    fail("ENODEV", "VM is not running: the capd mux data plane is unavailable");
-    return;
-  }
-  if (muxPort <= 0) {
-    fail(
-      "ENODEV",
-      "the launcher reported no muxPort: capd needs --mux-port and must start before ready",
-    );
-    return;
-  }
-  const host = vm.vsock;
-  if (host === undefined) {
-    fail("ENODEV", "this machine has no vsock: the capd mux data plane only runs over AF_VSOCK");
-    return;
-  }
-  void (async () => {
-    let connection: Awaited<ReturnType<typeof host.connect>>;
-    try {
-      connection = await Promise.race([
-        host.connect(muxPort),
-        new Promise<never>((_resolve, reject) => {
-          setTimeout(
-            () =>
-              reject(
-                new Error(
-                  `timed out connecting to the vsock mux plane :${String(muxPort)} (${String(NET_OPEN_TIMEOUT_MS)} ms)`,
-                ),
-              ),
-            NET_OPEN_TIMEOUT_MS,
-          );
-        }),
-      ]);
-    } catch (error) {
-      fail("ETIMEDOUT", `failed to open the capd mux data plane: ${errorText(error)}`);
-      return;
-    }
-    const reader = connection.readable.getReader();
-    const writer = connection.writable.getWriter();
-    // 握手：客户端等到 mux-ready 才建帧解码器（见 node-runtime 的 waitForMuxReady）。
-    try {
-      port.postMessage({ type: "mux-ready" });
-    } catch {
-      try {
-        connection.close();
-      } catch {
-        /* 已经关了 */
-      }
-      return;
-    }
-    let closed = false;
-    /** 已经给客户端发过终止信号：只发一次（`mux-error` 之后端口就关了）。 */
-    let notified = false;
-    let writes: Promise<void> = Promise.resolve();
-    /**
-     * 对端（capd）断开 mux vsock 时通知客户端。
-     *
-     * 为什么必须有：capd 在"最后一个 LISTEN_CLOSE + 没有活动流"时会主动断开这条 vsock。
-     * 只关端口的话 `MuxConnection` 收不到任何信号，pending 的 connect/listen 只能等 5 s
-     * 超时；一条 `mux-error` 能让它立刻失败并把 `closed` 置位（下次会重新建连）。
-     */
-    const notifyClosed = (): void => {
-      if (closed || notified) return;
-      notified = true;
-      try {
-        port.postMessage({
-          type: "mux-error",
-          code: "ECONNRESET",
-          message: "capd closed the mux data plane",
-        });
-      } catch {
-        /* 端口已经关了：客户端自己会从网关/超时看到 */
-      }
-    };
-    const shutdown = (): void => {
-      if (closed) return;
-      closed = true;
-      port.onmessage = null;
-      try {
-        port.close();
-      } catch {
-        /* 已经关了 */
-      }
-      void writer.close().catch(() => {});
-      void reader.cancel().catch(() => {});
-      try {
-        connection.close();
-      } catch {
-        /* 已经关了 */
-      }
-    };
-    port.onmessage = (event: MessageEvent<unknown>): void => {
-      const data = event.data;
-      let bytes: Uint8Array | null = null;
-      if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
-      else if (data instanceof Uint8Array) bytes = data;
-      if (bytes === null || bytes.byteLength === 0) return;
-      writes = writes.then(async () => {
-        if (closed) return;
-        try {
-          await writer.write(bytes);
-        } catch {
-          // vsock 写失败 = 整条 mux 链路断了：先告知客户端，再收端口。
-          notifyClosed();
-          shutdown();
-        }
-      });
-    };
+/** 确保入站 listener 在跑；每条 guest 连进来的连接按 `localPort` 路由。 */
+function ensureAcceptListener(vsock: GuestVsock): void {
+  if (acceptListener !== null) return;
+  acceptListener = vsock.listen(NET_ACCEPT_PORT, (connection) => {
     void (async () => {
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value !== undefined && value.byteLength > 0) sendFrame(value.slice());
-        }
-      } catch {
-        /* reader 被 cancel */
-      } finally {
-        // capd 主动断开（EOF/错误）：客户端必须收到 mux-error，不能让它挂到超时。
-        notifyClosed();
-        shutdown();
+      const header = await readAcceptHeader(connection).catch(() => null);
+      if (header === null) return;
+      const control = acceptRoutes.get(header.localPort)?.[0];
+      if (control === undefined) {
+        log(
+          `[net] dropping an inbound connection for guest port ${String(header.localPort)}: nobody listens on it`,
+        );
+        header.connection.reset();
+        return;
       }
+      const channel = new MessageChannel();
+      try {
+        control.postMessage(
+          {
+            type: "accept",
+            localPort: header.localPort,
+            peerPort: header.peerPort,
+            peerAddress: header.peerAddress,
+            port: channel.port2,
+          },
+          [channel.port2],
+        );
+      } catch {
+        header.connection.reset();
+        return;
+      }
+      bridgeConnection(header.connection, channel.port1);
     })();
-    log(`[net] mux data plane attached (vsock :${String(muxPort)})`);
-  })();
+  });
+  log(`[net] inbound listener ready on vsock :${String(NET_ACCEPT_PORT)}`);
 }
-
-// 预览路由的 guest 后端（`/proxy/<port>` 的唯一数据面）：capd 的 **mux 平面**。
-//
-// VM Worker 自己拥有一条 mux 连接（和 node 运行时各用一条互不影响）：在它上面 `OPEN`
-// guest 的 `127.0.0.1:<port>`，拿到的流就是预览连接池要的 `GuestSocket`。
-// 不再有 `/tcp-connect` + token 握手：那条旧数据面已经删除。
-
-/** 预览连接池：每端口最多 12 条（成本已从"fork 进程"降到"两条 capd 线程"）。 */
-const PREVIEW_POOL_MAX_PER_PORT = 12;
-/** 预览连接的空闲回收时间；必须**小于** guest 的 keep-alive（DSH 回 `timeout=5`）。 */
-const PREVIEW_POOL_IDLE_MS = 3_000;
 
 /**
- * 把 mux 的 `MessageDuplexHandlers` 适配成 Web Streams。
+ * 运行时的控制端口：`connect` / `listen` / `unlisten`。
  *
- * mux 客户端只要求 `push`/`destroy`/`readableFlowing`（`MuxStream`），这里额外把
- * `readable`/`writable`/`closed` 暴露出来 —— 预览连接池消费的是 `GuestSocket`，不是 Node 流。
+ * 每条连接一个 MessagePort（随消息 transfer），所以同一个运行时的多个 socket 互不影响：
+ * 一条连接卡住只卡住它自己的端口。
  */
-function createPreviewStream(handlers: MessageDuplexHandlers): MuxStream & {
-  readonly readable: ReadableStream<Uint8Array>;
-  readonly writable: WritableStream<Uint8Array>;
-  readonly closed: Promise<void>;
-  close(): void;
-} {
-  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
-  let ended = false;
-  /** 已经给 capd 发过 CLOSE（整条流作废）；与 `ended`（读端结束）是两件事。 */
-  let torn = false;
-  let resolveClosed = (): void => {};
-  const closed = new Promise<void>((resolve) => {
-    resolveClosed = resolve;
-  });
-  const end = (): void => {
-    if (ended) return;
-    ended = true;
-    try {
-      controller?.close();
-    } catch {
-      /* 已经关了 */
+function handleNetControl(control: MessagePort): void {
+  control.onmessage = (event: MessageEvent<unknown>): void => {
+    const message = event.data as
+      | {
+          readonly type: "connect";
+          readonly id: number;
+          readonly host: string;
+          readonly port: number;
+          readonly channel: MessagePort;
+        }
+      | { readonly type: "listen"; readonly port: number }
+      | { readonly type: "unlisten"; readonly port: number }
+      | undefined;
+    if (message === undefined) return;
+    const machine = vm;
+    const vsock = machine === null ? undefined : machine.vsock;
+    if (vsock === undefined) {
+      if (message.type === "connect") {
+        try {
+          message.channel.postMessage({
+            type: "error",
+            code: "ENODEV",
+            message: "this machine has no vsock: the guest data plane is unavailable",
+          });
+          message.channel.close();
+        } catch {
+          // 端口已经关了。
+        }
+      }
+      return;
     }
-    resolveClosed();
-  };
-  /**
-   * 整条流作废：先结束读端，再让 mux 侧发 `CLOSE`。
-   *
-   * **必须真的发 CLOSE**：`MuxConnection` 里"流关闭"只有 `handlers.destroy` 一条路
-   * （`mux.ts` 的 `#createStreamDuplex`）。以前这里只 `end()`，于是池子回收一条预览连接
-   * （空闲 3 s / 淘汰 / 失败）之后 capd 那边的流永远留着：guest fd 泄漏、`MAX_STREAMS`
-   * 逐个被吃掉，而且 capd 的"没有活动流就断开 vsock"永远不会成立 —— 预览 mux 的连接
-   * 生命周期跟文档里写的完全不一样。
-   */
-  const tear = (error: Error | null): void => {
-    if (torn) return;
-    torn = true;
-    end();
-    handlers.destroy(error, () => {
-      /* mux 侧只把错误回给调用方；这里没有调用方需要它 */
-    });
-  };
-  const readable = new ReadableStream<Uint8Array>({
-    start: (c) => {
-      controller = c;
-    },
-    pull: () => {
-      handlers.read();
-    },
-    cancel: () => {
-      end();
-    },
-  });
-  const writable = new WritableStream<Uint8Array>({
-    write: (chunk) =>
-      new Promise<void>((resolve, reject) => {
-        handlers.write(chunk, "buffer", (error?: Error | null) => {
-          if (error === null || error === undefined) resolve();
-          else reject(error);
-        });
-      }),
-    close: () =>
-      new Promise<void>((resolve) => {
-        handlers.final(() => {
-          resolve();
-        });
-      }),
-    abort: (reason) => {
-      tear(reason instanceof Error ? reason : null);
-    },
-  });
-  return {
-    readable,
-    writable,
-    closed,
-    // 不要在这里声明"一直在 flowing"：`readableFlowing !== false` 会让 mux 一收到 DATA 就
-    // 立刻回 credit，那边就会一直推——消费者不读时内存无上限。设成 false 后 credit 只在
-    // `pull()`（消费者真的要数据）时补，背压才真正生效。
-    readableFlowing: false,
-    push(chunk: Uint8Array | null): boolean {
-      if (chunk === null) {
-        end();
-        return false;
-      }
-      try {
-        controller?.enqueue(chunk);
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    destroy: (error?: Error) => {
-      tear(error ?? null);
-    },
-    close: () => {
-      tear(null);
-    },
+    if (message.type === "connect") {
+      const channel = message.channel;
+      void (async () => {
+        try {
+          const connection = await openGuestConnection(vsock, netPort, message.host, message.port);
+          control.postMessage({ type: "connected", id: message.id });
+          bridgeConnection(connection, channel);
+        } catch (error) {
+          const code = error instanceof GuestNetError ? error.code : "EIO";
+          try {
+            control.postMessage({
+              type: "connect-error",
+              id: message.id,
+              code,
+              message: errorText(error),
+            });
+            channel.close();
+          } catch {
+            // 端口已经关了。
+          }
+        }
+      })();
+      return;
+    }
+    if (message.type === "listen") {
+      const routes = acceptRoutes.get(message.port) ?? [];
+      if (!routes.includes(control)) routes.push(control);
+      acceptRoutes.set(message.port, routes);
+      ensureAcceptListener(vsock);
+      return;
+    }
+    const routes = acceptRoutes.get(message.port);
+    if (routes !== undefined) {
+      const remaining = routes.filter((port) => port !== control);
+      if (remaining.length === 0) acceptRoutes.delete(message.port);
+      else acceptRoutes.set(message.port, remaining);
+    }
   };
 }
 
-/** 预览用的 mux 连接：一条 vsock，懒建；失败时如实报错（不退回任何旧路径）。 */
-let previewMux: Promise<MuxConnection> | null = null;
-/** 已建好的预览 mux（用来发现 capd 主动断开：断掉的连接不能复用）。 */
-let previewMuxReady: MuxConnection | null = null;
-function previewMuxConnection(): Promise<MuxConnection> {
-  // capd 在"最后一个 LISTEN_CLOSE + 没有活动流"时会主动断开 vsock；`MuxConnection` 收到
-  // `mux-error` 后会把 `closed` 置位。不重连的话之后每条预览请求都只会得到"连接已关闭"。
-  if (previewMuxReady !== null && !previewMuxReady.closed) return Promise.resolve(previewMuxReady);
-  if (previewMux !== null && previewMuxReady === null) return previewMux; // 首次建连还在进行
-  previewMux = null;
-  previewMuxReady = null;
-  if (vm === null) {
-    return Promise.reject(new Error("VM is not running: the preview data plane is unavailable"));
-  }
-  if (muxPort <= 0) {
-    return Promise.reject(
-      new Error(
-        "the launcher reported no muxPort: capd needs --mux-port before preview requests can work",
-      ),
+// 预览路由的 guest 后端（`/proxy/<port>` 的唯一数据面）：和运行时同一条路 ——
+// capd 的 `--net-port`，一个 socket 一条 vsock 连接（见 `guest-net.ts`）。
+//
+// 连接的生命周期就是这条 TCP 连接的生命周期：没有池、没有空闲回收参数、没有共享的
+// 多路复用连接需要保活。
+
+/** 预览连接：`readable`/`writable` 就是 `fetchOver` 要的 `ByteDuplex`。 */
+type PreviewSocket = GuestConnection;
+
+
+
+/**
+ * 请求方向不写 FIN（写端 `close()` 吞掉不发半关闭）。
+ *
+ * 实测（本轮逐项去掉后各跑一次 e2e）：
+ *   - 只去掉这一层（`Connection: keep-alive` 仍保留）：`502 POST /api/settings/describe`，
+ *     说明 guest 里的 DSH 在 POST 正文之后收到 FIN 就不再回响应；
+ *   - 只去掉 keep-alive：`GET /` 的响应尾部丢失（`fetchOver: the connection closed before
+ *     the end of the response body`）。
+ * 两条都是必需，不是历史包袱。请求边界照旧由 `content-length` / chunked 终止符表达，
+ * 响应读完后由调用方的 `finally` 关整条连接。
+ */
+function withoutHalfClose(target: WritableStream<Uint8Array>): WritableStream<Uint8Array> {
+  const writer = target.getWriter();
+  return new WritableStream<Uint8Array>({
+    write: (chunk) => writer.write(chunk),
+    close: () => {
+      // 故意不发 FIN：见上面的注释。
+    },
+    abort: (reason) => writer.abort(reason),
+  });
+}
+
+/** 打开一条到 guest `127.0.0.1:<port>` 的字节流（`fetchOver` / `websocketOver` 的连接器）。 */
+async function connectPreview(
+  port: number,
+  opts: { signal?: AbortSignal } = {},
+): Promise<PreviewSocket> {
+  if (vm === null) throw new Error("machine is not running; cannot reach the guest port");
+  const vsock = vm.vsock;
+  if (vsock === undefined) {
+    throw new GuestNetError(
+      "ENODEV",
+      "this machine has no vsock: the guest data plane is unavailable",
     );
   }
-  const channel = new MessageChannel();
-  handleNetMux(channel.port1);
-  previewMux = (async () => {
-    await waitForMuxReady(channel.port2 as unknown as MessagePortLike, NET_OPEN_TIMEOUT_MS);
-    const connection = new MuxConnection({
-      port: channel.port2 as unknown as MessagePortLike,
-      createStream: createPreviewStream,
-    });
-    previewMuxReady = connection;
-    return connection;
-  })().catch((error: unknown) => {
-    previewMux = null;
-    previewMuxReady = null;
-    throw error;
-  });
-  return previewMux;
-}
-
-/** 预览连接器：在 mux 上 OPEN guest 的 `127.0.0.1:<port>`，池负责借还。 */
-const connectPreview: GuestConnect = async (port) => {
-  const open = async (): Promise<GuestSocket> => {
-    const mux = await previewMuxConnection();
-    return (await mux.connect("127.0.0.1", port)) as unknown as GuestSocket;
+  const connection = await openGuestConnection(vsock, netPort, "127.0.0.1", port, opts);
+  return {
+    readable: connection.readable,
+    writable: withoutHalfClose(connection.writable),
+    close: () => connection.close(),
+    reset: () => connection.reset(),
   };
-  try {
-    return await open();
-  } catch (error) {
-    if (!isPreviewConnectRetryable(error)) throw error;
-    // 请求一个字节都没写出去（OPEN 都没成功），换一条新数据面重试是安全的。
-    dropPreviewMux(`OPEN 127.0.0.1:${String(port)} failed: ${errorText(error)}`);
-    return await open();
-  }
-};
-
-/**
- * 这些建连失败说明"这条 mux 已经不可信，但请求肯定没到 guest"，可以重试一次。
- *
- * 典型来源：`MuxConnection.connect` 的 5 s 超时（`ETIMEDOUT`）与连接级失败
- * （`ERR_TRANSPORT_CLOSED`/`ECONNRESET`/`EPIPE`）。`ECONNREFUSED` 之类是 guest 真的拒绝，
- * 重试没有意义，原样上报。
- */
-const PREVIEW_CONNECT_RETRY_CODES: ReadonlySet<string> = new Set([
-  "ETIMEDOUT",
-  "ERR_TRANSPORT_CLOSED",
-  "ECONNRESET",
-  "EPIPE",
-]);
-
-function isPreviewConnectRetryable(error: unknown): boolean {
-  const code: unknown =
-    error !== null && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
-  return typeof code === "string" && PREVIEW_CONNECT_RETRY_CODES.has(code);
 }
-
-/**
- * 作废整条预览 mux 数据面（下次请求重新建 vsock + 重新握手）。
- *
- * 为什么必须整体作废：`MuxConnection.connect` 超时只清 `#pending`，连接对象**仍然是
- * "活的"**（`closed` 为 false）。capd 已经消失时（空闲拆除、guest 重启、页面冻结后对端
- * 没了），之后的每个 OPEN 帧都 post 进那条死管道 —— `MessagePort` 对已关闭端口是**静默
- * 丢弃**，于是每个请求都要干等 5 s 再 502，直到那条迟到的 `mux-error` 终于被处理。
- * 作废之后第一次失败仍然会付 5 s（那是唯一能发现对端消失的手段），但请求本身会重试成功。
- */
-function dropPreviewMux(reason: string): void {
-  const stale = previewMuxReady;
-  // 在建连中的 promise 也一并丢掉：它的握手同样属于那条已经不可信的数据面。
-  previewMux = null;
-  previewMuxReady = null;
-  if (stale === null) return;
-  log(`[proxy] dropping the preview mux data plane: ${reason}`);
-  try {
-    stale.close();
-  } catch {
-    // 已经关了。
-  }
-}
-
-const previewPool = new GuestConnectionPool({
-  connect: connectPreview,
-  maxPerPort: PREVIEW_POOL_MAX_PER_PORT,
-  // 必须**小于** DSH HTTP server 的 keep-alive（它给 `keep-alive: timeout=5`）：空闲太久的
-  // 连接会被 guest 端关掉，下一次借出去写请求会"响应头之前就关了（0 B）"。3 s 留 2 s 余量。
-  // mux 流把对端 EOF 并进 `closed`，池子通常在这之前就已经把它回收了；这条定时器只是兜底
-  // （另有借出前的墙钟复核，页面冻结时定时器不可信）。
-  idleMs: PREVIEW_POOL_IDLE_MS,
-});
 
 /**
  * 预览请求不应透传给 guest 的请求头：hop-by-hop、由 guestFetch 自己写的
@@ -3116,29 +2910,68 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
   }, PREVIEW_PEER_CHECK_MS);
 
   void (async () => {
+    /** 这条请求独占的那条 kwtty 连接（收尾要显式关：会话跟着连接结束）。 */
+    let opened: PreviewSocket | null = null;
     try {
       if (vm === null) throw new Error("machine is not running; cannot reach the guest port");
       const requestHeaders: Record<string, string> = {};
+      const rawLines: [string, string][] = [["Connection", "keep-alive"]];
       for (const [name, value] of headers) {
         const normalized = name.toLowerCase();
+        // 这两个是 Fetch 的禁止请求头（`new Request()` 会静默丢掉），只能从字节层走（raw.ts）。
+        if (normalized === "cookie" || normalized === "origin") {
+          rawLines.push([name, value]);
+          continue;
+        }
         if (PREVIEW_SKIP_REQUEST_HEADERS.has(normalized) || normalized.startsWith("sec-")) continue;
         requestHeaders[name] = value;
       }
-      const response = await guestFetch((p, options) => previewPool.connect(p, options), port, {
-        method,
-        path,
-        headers: requestHeaders,
-        ...(body === undefined || body.byteLength === 0 ? {} : { body: new Uint8Array(body) }),
-        signal: controller.signal,
-        timeoutMs: previewHeadTimeoutMs(method, path),
-      });
+      const payload =
+        body === undefined || body.byteLength === 0 ? undefined : new Uint8Array(body);
+      const headTimeoutMs = previewHeadTimeoutMs(method, path);
+      // 只兜"响应头"这一段：head 到手就清掉，SSE 那种长正文不受影响。
+      const headTimer = setTimeout(() => {
+        controller.abort(new Error(`no response head within ${String(headTimeoutMs / 1000)} s`));
+      }, headTimeoutMs);
+      let rawHead: RawHead | null = null;
+      let response: Response;
+      try {
+        response = await fetchOver(
+          withRawHeaders(
+            async (target) => {
+              opened = await connectPreview(target);
+              return opened;
+            },
+            {
+              // 实测（新 vsock 链路、请求侧不发 FIN）：让 `fetchOver` 的 `Connection: close` 生效时，
+              // 响应尾部仍会丢（`fetchOver: the connection closed before the end of the response body`），
+              // 所以这两行不是历史包袱，而是当前链路的必需：从字节层删掉 `close`、写 `keep-alive`。
+              dropRequestHeaders: ["connection"],
+              requestLines: rawLines,
+              onHead: (head) => {
+                rawHead = head;
+              },
+            },
+          ),
+          `http://127.0.0.1:${String(port)}${path.startsWith("/") ? path : `/${path}`}`,
+          {
+            method,
+            headers: requestHeaders,
+            ...(payload === undefined ? {} : { body: payload }),
+            signal: controller.signal,
+          },
+        );
+      } finally {
+        clearTimeout(headTimer);
+      }
       if (cancelled) return;
-      // 原始响应头：浏览器 Response 会丢掉 Fetch 规范的禁止头（最关键是 `set-cookie`，
-      // DSH 的 token 交换就靠它）。framing 头不再转发（body 已重新分帧）。
-      const rawHeaders =
-        rawResponseHeaders(response) ?? Object.fromEntries(response.headers.entries());
+      // 原始响应头：`new Response()` 会丢掉 Fetch 规范的禁止响应头（最关键是 `set-cookie`,
+      // DSH 的 token 交换就靠它），所以用旁路捕获的那一份。framing 头不再转发（body 已重新分帧）。
+      const captured = rawHead as RawHead | null;
+      const rawHeaders: readonly (readonly [string, string])[] =
+        captured === null ? [...response.headers] : captured.headers;
       const headerEntries: (readonly [string, string])[] = [];
-      for (const [name, value] of Object.entries(rawHeaders)) {
+      for (const [name, value] of rawHeaders) {
         const normalized = name.toLowerCase();
         if (normalized === "transfer-encoding" || normalized === "content-length") continue;
         if (normalized === "connection" || normalized === "keep-alive") continue;
@@ -3165,7 +2998,7 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
           const { done, value } = await reader.read();
           if (done === true) break;
           if (value === undefined || value.byteLength === 0) continue;
-          // value 可能是宿主/复用的视图：复制成独立 buffer 再 transfer（Buffer 池的坑，见 mux.ts 的写端）。
+          // value 可能是宿主/复用的视图：复制成独立 buffer 再 transfer（Buffer 池的坑，Buffer 池可能复用同一块内存）。
           const copy = new Uint8Array(value.byteLength);
           copy.set(value);
           inFlight += 1;
@@ -3174,9 +3007,16 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
       }
       if (!cancelled) send({ t: "end" });
     } catch (error) {
+      log(`[proxy] preview ${method} ${path} failed: ${errorText(error)}`);
       if (!cancelled) send({ t: "error", message: errorText(error) });
     } finally {
       clearInterval(peerWatchdog);
+      // 关掉这条请求独占的连接（kwtty 会话随之结束）。
+      try {
+        (opened as PreviewSocket | null)?.close?.();
+      } catch {
+        // 已经关了。
+      }
       try {
         channel.close();
       } catch {
@@ -3196,145 +3036,26 @@ function handlePreviewFetch(message: Extract<MainToWorker, { type: "preview-fetc
  * 任何特殊之处，capd 的 splice 两个方向各一个线程，也不需要知道这是 WebSocket。
  */
 function handlePreviewConnect(message: Extract<MainToWorker, { type: "preview-connect" }>): void {
-  const { port, channel } = message;
-  void (async () => {
-    let socket: GuestSocket;
-    try {
-      if (vm === null) throw new Error("machine is not running; cannot reach the guest port");
-      socket = await connectPreview(port);
-    } catch (error) {
-      log(`[proxy] ws connect to guest port ${String(port)} failed: ${errorText(error)}`);
-      try {
-        channel.postMessage({
-          t: "error",
-          message: errorText(error),
-        } satisfies PreviewSocketFrame);
-      } catch {
-        // 页面已放弃。
-      }
-      try {
-        channel.close();
-      } catch {
-        // 已经关了。
-      }
-      return;
-    }
-    let closed = false;
-    const writer = socket.writable.getWriter();
-    const reader = socket.readable.getReader();
-    const finish = (): void => {
-      if (closed) return;
-      closed = true;
-      clearInterval(peerWatchdog);
-      void writer.abort().catch(() => {});
-      void reader.cancel().catch(() => {});
-      try {
-        socket.close();
-      } catch {
-        // 已经关了。
-      }
-      try {
-        channel.close();
-      } catch {
-        // 已经关了。
-      }
-    };
-    /**
-     * 页面消失的兜底：它每 15 s 打一拍 `ping`（页面是唯一消费者，没有别的通道告诉我们它
-     * 还在）。收不到就按"消费者已消失"收掉 —— 否则 guest 里那条 TCP 连接会跟着一个没人读
-     * 的 WebSocket 一直挂着，capd 那边的 splice 线程也不会退出。阈值见
-     * `PREVIEW_PEER_TIMEOUT_MS`；页面在 `visibilitychange` 里发 `visibility(hidden)` 时暂停。
-     */
-    let lastPeerFrameAt = Date.now();
-    let peerHidden = false;
-    let hiddenSince = 0;
-    const peerWatchdog = setInterval(() => {
-      if (closed) return;
-      if (peerHidden) {
-        if (Date.now() - hiddenSince > PREVIEW_HIDDEN_MAX_MS) {
-          log(
-            `[proxy] ws to guest port ${String(port)} closed: page stayed hidden for ` +
-              `${String(Math.round((Date.now() - hiddenSince) / 1000))} s`,
-          );
-          finish();
-        }
-        return;
-      }
-      const silentMs = Date.now() - lastPeerFrameAt;
-      if (silentMs <= PREVIEW_PEER_TIMEOUT_MS) return;
-      log(
-        `[proxy] ws to guest port ${String(port)} closed: no frame from the page for ` +
-          `${String(Math.round(silentMs))} ms (consumer is gone)`,
-      );
-      finish();
-    }, PREVIEW_PEER_CHECK_MS);
-    // 心跳是页面发起的请求/响应：页面 `ping`，这里回 `pong`。VM 不再自己起定时器。
-    const sendPong = (): void => {
-      if (closed) return;
-      try {
-        channel.postMessage({ t: "pong", at: Date.now() } satisfies PreviewSocketFrame);
-      } catch {
-        finish();
-      }
-    };
-    channel.onmessage = (event: MessageEvent<PreviewSocketFrame>): void => {
-      const frame = event.data;
-      // 任何帧都算"页面还活着"（`ping` 的唯一作用就是它）。
-      lastPeerFrameAt = Date.now();
-      if (frame?.t === "visibility") {
-        peerHidden = frame.hidden;
-        hiddenSince = frame.hidden ? Date.now() : 0;
-        return;
-      }
-      if (frame?.t === "ping") {
-        // 页面 probe：立刻回一帧带"现在"的心跳，证明 VM 还活着。
-        sendPong();
-        return;
-      }
-      if (frame?.t === "data") {
-        void writer.write(new Uint8Array(frame.data)).catch(finish);
-        return;
-      }
-      if (frame?.t === "close") finish();
-    };
-    // 读循环：guest → 页面。transfer 前复制成独立 buffer（readable 给出的 value 可能是
-    // 复用视图，transfer 后原视图失效）。
-    let downstreamSeq = 0;
-    void (async () => {
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done === true) break;
-          if (value === undefined || value.byteLength === 0) continue;
-          // value 可能是宿主/复用的视图：复制成独立 buffer 再 transfer（Buffer 池的坑，见 mux.ts 的写端）。
-          const copy = new Uint8Array(value.byteLength);
-          copy.set(value);
-          channel.postMessage(
-            {
-              t: "data",
-              data: copy.buffer,
-              seq: downstreamSeq++,
-            } satisfies PreviewSocketFrame,
-            [copy.buffer],
-          );
-        }
-      } catch (error) {
-        log(`[proxy] ws stream from guest port ${String(port)} failed: ${errorText(error)}`);
-        if (!closed) {
-          try {
-            channel.postMessage({
-              t: "error",
-              message: errorText(error),
-            } satisfies PreviewSocketFrame);
-          } catch {
-            // 页面已放弃。
-          }
-        }
-      } finally {
-        finish();
-      }
-    })();
-  })();
+  pumpPreviewConnect({
+    port: message.port,
+    channel: message.channel,
+    connect: async (target) => {
+      const socket = await connectPreview(target);
+      return {
+        readable: socket.readable,
+        writable: socket.writable,
+        // 字节泵只关心"发出去"：关闭是同步的（vsock 连接）。
+        close: () => {
+          socket.close?.();
+        },
+      };
+    },
+    log,
+    peerTimeoutMs: PREVIEW_PEER_TIMEOUT_MS,
+    peerCheckMs: PREVIEW_PEER_CHECK_MS,
+    hiddenMaxMs: PREVIEW_HIDDEN_MAX_MS,
+    describeError: errorText,
+  });
 }
 
 /**
@@ -3349,7 +3070,6 @@ async function start(message: Extract<MainToWorker, { type: "start" }>): Promise
   resetMetrics();
   // 上一轮机器（stop → start）留下的空闲 vsock 连接已经随 VM 消失；清空池子再起。
   capabilityPool.reset();
-  previewPool.reset();
   guestProcess.reset();
   dataDiskSizeMiB =
     message.dataDiskSizeMiB !== undefined &&
@@ -3652,7 +3372,6 @@ scope.onmessage = (event: MessageEvent<MainToWorker>): void => {
     stopCommandHeartbeat();
     // 空闲的 vsock 连接跟着 VM 一起没意义了：现在关掉，别让回调在 vm.stop() 之后跑。
     capabilityPool.reset();
-    previewPool.reset();
     guestProcess.disposeAll();
     // 还在跑的 guest 进程：先让 DSH 收掉子 Worker，本地记录一并结束（不留 dangling promise）。
     for (const proc of [...guestNodeProcs.values()]) {

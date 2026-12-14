@@ -26,7 +26,7 @@
   },
   "exports": {
     ".": "./src/index.ts",
-    "./net/mux": "./src/net/mux.ts",
+    "./net/guest-wire": "./src/net/guest-wire.ts",
     "./package.json": "./package.json"
   },
   "license": "GPL-3.0-or-later"
