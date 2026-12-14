@@ -75,6 +75,14 @@ jobs:
           timeout 300 "$NODE" --test-timeout=120000 --test packages/plugin-files/test/*.test.mjs
           (cd packages/node-runtime && timeout 600 "$NODE" --test-timeout=120000 --test test/*.test.mjs)
 
+      # vendored Node 用例（adapted 24 + vendored 100）
+      - name: Node vendored tests
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          NODE="$ROOT/node_modules/.bin/node"
+          (cd packages/node-runtime && timeout 600 "$NODE" test/upstream/runner.mjs)
+
       # capd 的 Rust 代码有一半在 `#[cfg(target_os = "linux")]` / `#[cfg(unix)]` 里：
       # 在 Windows 上 `cargo check` / `cargo test` 根本不编译那些分支，v3 协议重写时
       # 就漏掉了一处对已删函数的调用（`fs.rs` 的 `kill_request`），直到交叉编译才暴露。
