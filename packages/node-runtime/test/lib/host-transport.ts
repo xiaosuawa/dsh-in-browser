@@ -68,6 +68,18 @@ export function createHostTransport(): CapabilitySyncTransport {
       case "fd-truncate":
         hostFs.ftruncateSync(params.fd, params.length);
         return { value: null, body: empty };
+      // 按 fd 的元数据操作：宿主 fd 由 `fd-open` 直接透传，所以这里能落到真 `fs.*Sync`。
+      // 少了它们，POSIX 分支的用例（uptream 的 test-fs-chmod 等）会在宿主上差分出
+      // "unexpected capability method"，而 Windows 宿主根本走不到这些分支，问题一直藏着。
+      case "fd-chmod":
+        hostFs.fchmodSync(params.fd, params.mode);
+        return { value: null, body: empty };
+      case "fd-chown":
+        hostFs.fchownSync(params.fd, params.uid, params.gid);
+        return { value: null, body: empty };
+      case "fd-futimes":
+        hostFs.futimesSync(params.fd, params.atime, params.mtime);
+        return { value: null, body: empty };
       case "fd-sync":
         hostFs.fsyncSync(params.fd);
         return { value: null, body: empty };

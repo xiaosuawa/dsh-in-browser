@@ -1,5 +1,5 @@
 {
-  "$comment": "当前已知的运行时语义差异：文件失败但原因已知，算 XFAIL（不拦 CI）。每条必须带 source（adapted|vendored，防止两种来源同名串档）+ 一行 reason；可选 match 是对首个失败行（name + message）的正则，原因变化时会被报成未预期失败，避免理由烂掉。修好后 runner 会报 XPASS，把条目删掉即可。tier=unsupported 的文件不在这里记（它们在 manifest 里就跳过）。shim 档（url/crypto/zlib）只算 conformance，逐字节差异不记。",
+  "$comment": "当前已知的运行时语义差异：文件失败但原因已知，算 XFAIL（不拦 CI）。每条必须带 source（adapted|vendored，防止两种来源同名串档）+ 一行 reason；可选 match 是对首个失败行（name + message）的正则，原因变化时会被报成未预期失败，避免理由烂掉。可选 platform（win32|linux|darwin）把条目限定在某个宿主平台：用例跑在宿主 fs 上，同一份代码在 Windows/Linux 上结果会不同（mode 位、定时器粒度），不写就是所有平台都算。修好后 runner 会报 XPASS，把条目删掉即可。tier=unsupported 的文件不在这里记（它们在 manifest 里就跳过）。shim 档（url/crypto/zlib）只算 conformance，逐字节差异不记。",
   "expectedFailures": [
     {
       "source": "vendored",
@@ -52,7 +52,8 @@
     {
       "source": "vendored",
       "file": "test/parallel/test-stream-backpressure.js",
-      "reason": "Readable 贪婪填充/highWaterMark 背压调度与 Node 不同：_read/write 回调次数不足，5s 未满足 mustCall 账本",
+      "platform": "win32",
+      "reason": "Windows 宿主定时器粒度（~15 ms）放大了运行时的一个已知差异：setImmediate 是 setTimeout(0)（Worker 里没有原生 check 阶段），本例 410 次写回调排不进 5 s 的 mustCall 账本；Linux 宿主上同一用例通过。",
       "match": "mustCall 期望的回调没有"
     },
     {
@@ -82,24 +83,28 @@
     {
       "source": "vendored",
       "file": "test/parallel/test-fs-chmod.js",
+      "platform": "win32",
       "reason": "平台限制（非运行时缺口）：upstream 回归的宿主是 Windows 而运行时按 platform=linux 跑 POSIX 分支；Windows 的 chmod 只能切只读位，POSIX 分支要求的精确 mode 断言（438 !== 511）在宿主上无法满足。浏览器里 guest/capd 是真 Linux，同一用例应通过。",
       "match": "438 !== 511"
     },
     {
       "source": "vendored",
       "file": "test/parallel/test-fs-chmod-mask.js",
+      "platform": "win32",
       "reason": "平台限制（非运行时缺口）：Windows 宿主的 chmod 只映射只读属性，不保留 0o777 的 mode 位；用例在 POSIX 分支断言精确 mode（438 !== 511）。浏览器里 guest/capd 是真 Linux。",
       "match": "438 !== 511"
     },
     {
       "source": "vendored",
       "file": "test/parallel/test-fs-mkdir-mode-mask.js",
+      "platform": "win32",
       "reason": "平台限制（非运行时缺口）：Windows 宿主 mkdir 不应用 POSIX mode（目录恒 drwxrwxrwx 0o777），用例期望 0o644（438 !== 420）。浏览器里 guest/capd 是真 Linux，mkdir 会按 mode 落位。",
       "match": "438 !== 420"
     },
     {
       "source": "vendored",
       "file": "test/parallel/test-fs-read-file-sync.js",
+      "platform": "win32",
       "reason": "平台限制（非运行时缺口）：文件内容是通的，只剩 mode 断言 —— Windows 宿主不应用 umask（新建文件恒 0o666），而运行时 process.umask 是 POSIX 默认 0o22、期望 0o644（438 !== 420）。浏览器里 guest/capd 是真 Linux。",
       "match": "file permissions for|438 !== 420"
     },

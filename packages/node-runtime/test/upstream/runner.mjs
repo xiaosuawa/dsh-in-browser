@@ -118,6 +118,8 @@ const MOUNTS = [
 
 const EMPTY = new Uint8Array(0);
 const IS_WINDOWS = process.platform === "win32";
+/** expected-failures.json 里 platform 允许的取值（宿主平台，见文件头注释）。 */
+const KNOWN_PLATFORMS = new Set(["win32", "linux", "darwin"]);
 
 /** 真实路径 => 虚拟 posix 路径（可能没有挂载点，返回 undefined）。 */
 function toVirtual(realPath) {
@@ -724,6 +726,15 @@ async function main() {
     if (entry.source !== "adapted" && entry.source !== "vendored") {
       console.error(`[upstream] expected-failures.json 的条目缺 source（adapted|vendored）：${JSON.stringify(entry)}`);
       process.exit(2);
+    }
+    // 用例跑在**宿主 fs** 上（host 模式），同一份代码在 Windows/Linux 上结果会不同（mode
+    // 位、定时器粒度）。条目可以只对某个宿主平台生效；不写就是所有平台。
+    if (entry.platform !== undefined) {
+      if (!KNOWN_PLATFORMS.has(entry.platform)) {
+        console.error(`[upstream] expected-failures.json 的 platform 不认识：${String(entry.platform)}`);
+        process.exit(2);
+      }
+      if (entry.platform !== process.platform) continue;
     }
     expected.set(expectedKey(entry.source, entry.file), entry);
   }
