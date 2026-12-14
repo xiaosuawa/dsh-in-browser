@@ -475,6 +475,14 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
           return;
       }
     };
+    // 这条 Duplex 在交给 TCPHandle（`tcp-wrap` 的 `#attachStream`）之前没有任何 `error`
+    // 监听器。数据面是推送式的：入站连接还排在 `inboundQueue` 里没被 accept、或出站连接刚
+    // 解析完还没 attach 时，对端 RST 就会走到上面那个 `destroy(error)`——没有监听器的
+    // `error` 事件会变成 uncaughtException，把整个 Node runtime（浏览器里就是 DSH 进程）
+    // 打掉。这里挂一个只负责消费的监听器兜住这个窗口；attach 之后 TCPHandle 自己的监听器
+    // 照常收到同一个错误，`net.Socket` 的语义不变（无 error 的 `destroy()` 不发 `error`，
+    // 已销毁的流再 `destroy()` 也不会重复发，所以这个兜底不会多出事件）。
+    stream.on("error", () => {});
     return stream;
   };
 
@@ -699,8 +707,15 @@ export function createCapdTransport(options: CapdTransportOptions): CapdTranspor
       if (acceptOptions.signal?.aborted === true) return null;
       const port = listener.port;
       const queued = inboundQueue.get(port);
-      if (queued !== undefined && queued.length > 0) {
-        return queued.shift() ?? null;
+      if (queued !== undefined) {
+        // 排队期间被对端 RST 的入站连接已经销毁：不能当成活连接交给 server（socket 会
+        // 永远等不到数据，也不会收到 EOF）。guest 内核在 accept 之前就被重置的连接本来
+        // 就不会被 accept 到，丢掉它就是真实语义。
+        for (;;) {
+          const stream = queued.shift();
+          if (stream === undefined) break;
+          if (!stream.destroyed) return stream;
+        }
       }
       return new Promise<NetStream | null>((resolve) => {
         const waiters = inboundWaiters.get(port) ?? [];

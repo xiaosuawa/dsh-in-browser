@@ -135,6 +135,24 @@ test("accept 排队：连接先到，accept 后到也不丢", async (t) => {
   await waitUntil(() => received.text === "queued", 1000, "排队的连接仍可读");
 });
 
+test("入站连接在交给消费者之前被 RST：transport 自己消费 error，不把 runtime 打掉", async (t) => {
+  const { bridge, transport } = newBridge();
+  t.after(() => {
+    transport.close();
+    bridge.close();
+  });
+  const listener = transport.listen({ host: "127.0.0.1", port: 0 });
+  await waitUntil(() => bridge.listens.length === 1, 1000, "端口登记");
+  const guest = bridge.guestConnect(listener.port).connection.guestServer;
+  await waitUntil(() => bridge.accepts.length === 1, 1000, "推送到达");
+  // accept 出来的流还没有 `error` 监听器（TCPHandle 接手时才挂）：这期间对端 RST 的
+  // `error` 必须由 transport 自己消费，否则就是一条 uncaughtException。
+  const stream = await transport.accept(listener);
+  assert.notEqual(stream, null);
+  guest.reset();
+  await waitUntil(() => stream.destroyed, 1000, "流被 RST 拆掉");
+});
+
 test("unlisten：注销登记 + /tcp-unlisten，accept 返回 null，排队连接被关掉", async (t) => {
   const { bridge, transport } = newBridge();
   t.after(() => {
